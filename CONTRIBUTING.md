@@ -163,7 +163,7 @@ Runs the hygiene hooks plus `ruff`. CI enforces the same things.
 ## Tests and CI
 
 `.github/workflows/test.yml` runs lint and the non-JVM suite on Python 3.10
-through 3.14 for every push and pull request.
+through 3.15 for every push and pull request.
 
 Please add a test with any behaviour change. For a bug fix, a test that fails
 before the fix is the most useful thing you can include.

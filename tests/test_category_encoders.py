@@ -271,3 +271,86 @@ class TestLeaveOneOutEncoderRuntime:
         from category_encoders import LeaveOneOutEncoder
         native, rt_pred = _pipe_predict(LeaveOneOutEncoder, {}, cat_df)
         np.testing.assert_allclose(rt_pred, native, rtol=1e-4, atol=1e-4)
+
+
+# ── Encoders that leave other columns alone ───────────────────────────────────
+#
+# category_encoders transforms only ``cols``, in place, and passes every other
+# column through in its original position. The converter used to feed the
+# encoder every column, so a frame with numeric columns beside the categorical
+# ones came out with the lookup tables applied to the wrong columns (wrong
+# predictions) or, with the categorical columns first, read past the end of a
+# table in the runtime (segfault). Every frame above is categorical-only, which
+# is why none of those tests caught it.
+
+_ALL_ENCODERS = [
+    "TargetEncoder", "MEstimateEncoder", "WOEEncoder", "JamesSteinEncoder",
+    "QuantileEncoder", "SummaryEncoder", "CountEncoder", "CatBoostEncoder",
+    "LeaveOneOutEncoder",
+]
+
+
+def _mixed_frame():
+    rng = np.random.default_rng(1)
+    n = 200
+    df = pd.DataFrame({
+        "a": rng.normal(size=n),
+        "low": rng.choice(["p", "q"], n),
+        "b": rng.normal(size=n),
+        "high": rng.choice([f"c{i}" for i in range(12)], n),
+        "const": ["k"] * n,
+    })
+    y = (df.a + (df.low == "p") * 2 + df.high.isin(["c1", "c2"])
+         + rng.normal(scale=0.1, size=n))
+    return df, y.to_numpy()
+
+
+_LAYOUTS = {
+    # name: (columns of the frame, columns to encode, extra encoder kwargs)
+    "numeric_first": (["a", "low", "high"], ["low", "high"], {}),
+    "categorical_first": (["low", "high", "a"], ["low", "high"], {}),
+    "interleaved": (["a", "low", "b", "high"], ["low", "high"], {}),
+    "cols_reordered": (["low", "high"], ["high", "low"], {}),
+    "drop_invariant": (["a", "low", "const", "high"], ["low", "const", "high"],
+                       {"drop_invariant": True}),
+}
+
+
+@pytest.mark.parametrize("layout", list(_LAYOUTS))
+@pytest.mark.parametrize("enc_name", _ALL_ENCODERS)
+def test_encoder_beside_other_columns_matches(enc_name, layout):
+    import category_encoders as ce
+    from sklearn.ensemble import GradientBoostingRegressor
+
+    frame_cols, cols, kwargs = _LAYOUTS[layout]
+    df, y = _mixed_frame()
+    X = df[frame_cols]
+    if enc_name == "WOEEncoder":  # binary targets only
+        y = (y > np.median(y)).astype(int)
+    pipe = Pipeline([
+        ("enc", getattr(ce, enc_name)(cols=cols, **kwargs)),
+        ("reg", GradientBoostingRegressor(n_estimators=20, random_state=0)),
+    ]).fit(X, y)
+    rt = _load_runtime(from_sklearn(pipe, X=X))
+    np.testing.assert_allclose(rt.predict(X), pipe.predict(X), rtol=1e-6, atol=1e-6)
+
+
+@pytest.mark.parametrize("enc_name", _ALL_ENCODERS)
+def test_encoder_on_flat_tensor_matches(enc_name):
+    """A uniform-dtype frame reaches the encoder as one flat "X" tensor."""
+    import category_encoders as ce
+    from sklearn.ensemble import GradientBoostingRegressor
+
+    rng = np.random.default_rng(2)
+    n = 200
+    X = pd.DataFrame({"n1": rng.integers(0, 50, n), "code": rng.integers(0, 5, n),
+                      "n2": rng.integers(0, 50, n)})
+    y = X.n1 * 0.1 + (X.code == 2) * 3 + rng.normal(scale=0.1, size=n)
+    if enc_name == "WOEEncoder":
+        y = (y > y.median()).astype(int)
+    pipe = Pipeline([
+        ("enc", getattr(ce, enc_name)(cols=["code"])),
+        ("reg", GradientBoostingRegressor(n_estimators=20, random_state=0)),
+    ]).fit(X, y)
+    rt = _load_runtime(from_sklearn(pipe, X=X))
+    np.testing.assert_allclose(rt.predict(X), pipe.predict(X), rtol=1e-6, atol=1e-6)

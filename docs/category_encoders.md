@@ -17,15 +17,15 @@ stays free of it.
 | `WOEEncoder` | `OrdinalEncoder` (with values) | Ordinal-code-keyed mapping |
 | `JamesSteinEncoder` | `OrdinalEncoder` (with values) | Ordinal-code-keyed mapping |
 | `QuantileEncoder` | `OrdinalEncoder` (with values) | Ordinal-code-keyed mapping |
-| `SummaryEncoder` | `OrdinalEncoder` (with values) | Ordinal-code-keyed mapping |
+| `SummaryEncoder` | One `OrdinalEncoder` (with values) per quantile + `Concat` | Ordinal-code-keyed mapping from each internal `QuantileEncoder`; outputs `<col>_<q>` columns |
 | `CountEncoder` | `OrdinalEncoder` (with values) | String-keyed mapping |
 | `CatBoostEncoder` | `OrdinalEncoder` (with values) | Ordered-statistics values from the fitted sum/count frame |
 | `LeaveOneOutEncoder` | `OrdinalEncoder` (with values) | Per-category means from the fitted sum/count frame |
 
 ## Why they collapse to one operator
 
-Eight of the nine lower to a single `OrdinalEncoder` node carrying an explicit
-value table. The encoders differ entirely in how they *derive* their numbers
+Eight of the nine lower to `OrdinalEncoder` nodes carrying an explicit value
+table: one node each, except `SummaryEncoder`, which is one per quantile. The encoders differ entirely in how they *derive* their numbers
 during `fit` — m-estimate smoothing, weight of evidence, James-Stein shrinkage,
 quantiles, ordered target statistics, leave-one-out means. At inference time each
 one is the same thing: a fitted category → float lookup. Preserving the training
@@ -52,6 +52,17 @@ Unseen categories resolve to `default_values[col]`, which is taken from the
 encoder's code `-1` mapping where it has one and otherwise from the global target
 mean (`enc._mean`). Categories that are `NaN`, or that carry a negative ordinal
 code, are dropped during extraction rather than encoded.
+
+## Columns outside `cols`
+
+category_encoders transforms only the columns in `cols`, in place. Every other
+column passes through unchanged and keeps its position, and `drop_invariant`
+removes encoded columns that turned out constant. When `cols` is every input
+column, the lookup node above is the whole conversion. Otherwise the converter
+feeds the lookup node only the `cols` columns, concatenates its output with the
+untouched columns, and reorders the result with `TakeSlots` to match
+`feature_names_out_`. This works whether the input reaches the encoder as
+per-column tensors (a mixed-dtype DataFrame) or as one flat tensor.
 
 ## Extraction groups
 

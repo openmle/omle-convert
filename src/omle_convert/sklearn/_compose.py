@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import re
 
+import numpy as np
+
 import omle
 
 from ._builder import Builder, out_type
@@ -45,7 +47,16 @@ def _column_transformer(ct, input_name, prefix: str, builder: Builder) -> str:
 
         if is_list:
             # Per-column named tensors (mixed-type DataFrame): reference them directly.
-            group_cols = cols_list
+            # A group can still list integer positions: scikit-learn < 1.7 records
+            # the remainder='passthrough' columns that way even when fitted on a
+            # DataFrame (force_int_remainder_cols). The tensors are named after the
+            # columns, so map positions to names.
+            fitted_names = getattr(ct, "feature_names_in_", None)
+            names_in = list(fitted_names) if fitted_names is not None else []
+            group_cols = [
+                str(names_in[c]) if isinstance(c, (int, np.integer)) and
+                not isinstance(c, bool) and c < len(names_in) else c
+                for c in cols_list]
             if not group_cols:
                 continue
             has_strings = any(c in builder.str_columns for c in group_cols)

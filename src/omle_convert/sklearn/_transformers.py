@@ -178,7 +178,11 @@ def convert_transformer(transformer, input_name, prefix: str, builder: Builder) 
     if isinstance(input_name, list):
         if transformer == "passthrough":
             return input_name[0] if len(input_name) == 1 else _merge_columns(input_name, prefix, builder)
-        if cls_name not in {"ColumnTransformer", "Pipeline"} | _MULTI_INPUT_TRANSFORMERS:
+        # category_encoders encoders take the list too: they select their own
+        # cols from it (see _category_encoders._category_encoder), and merging
+        # first would push string columns through a numeric Concat.
+        is_ce = type(transformer).__module__.startswith("category_encoders")
+        if not is_ce and cls_name not in {"ColumnTransformer", "Pipeline"} | _MULTI_INPUT_TRANSFORMERS:
             input_name = _merge_columns(input_name, prefix, builder)
 
     if transformer == "passthrough":

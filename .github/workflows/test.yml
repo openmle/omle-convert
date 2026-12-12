@@ -45,18 +45,27 @@ jobs:
         # worth a CI slot. Revisit when a pinned series goes stale.
         #
         # Collectively: scikit-learn 1.7-1.9, xgboost 3.0-3.4, lightgbm 4.7,
-        # category_encoders 2.8-2.11, Spark 3.5 and 4.x, plus one unpinned row.
+        # catboost 1.2.8-1.2.10, category_encoders 2.8-2.11, Spark 3.5 and 4.x,
+        # plus two unpinned rows.
         #
         # The dev-extra floors in pyproject.toml (scikit-learn 1.6, xgboost 2.1,
-        # lightgbm 4.6, catboost 1.2.7, category_encoders 2.6.4) all sit below
-        # the oldest row here, so no row exercises them. Raise them to match
-        # this matrix, or accept that the declared minimums are untested.
+        # lightgbm 4.6, category_encoders 2.6.4) sit below the oldest row here,
+        # so no row exercises them. Raise them to match this matrix, or accept
+        # that the declared minimums are untested. catboost's floor, 1.2.8, is
+        # the exception: the oldest row pins it.
         #
         # catboost is pinned by PATCH, not minor: it ships one long-lived series
         # (1.1 is 47 months stale, so 1.2 is effectively the only one) but that
         # series has 11 releases spanning 41 months, which is more drift than
         # lightgbm has across its minors. Wheel coverage bounds the choices:
-        # cp312 needs >=1.2.3, cp313 needs >=1.2.8, cp314 needs >=1.2.9.
+        # cp312 needs >=1.2.3, cp313 needs >=1.2.8, cp314 needs >=1.2.9. There
+        # is no cp315 wheel yet, so pyproject.toml leaves catboost out on 3.15.
+        # The pinned rows cover each release from the floor up: 1.2.8, 1.2.9 and
+        # 1.2.10. The floor is 1.2.8 rather than 1.2.7 because 1.2.7 requires
+        # numpy < 2, which the pyarrow the dev install pulls refuses to import
+        # with. 1.2.8 also lacks __sklearn_tags__, so with scikit-learn >= 1.6 a
+        # Pipeline ending in CatBoost cannot predict; the delegation tests skip
+        # on that row (tests/test_catboost.py).
         #
         # category_encoders is pinned by PATCH for the same reason its series
         # boundaries are interpreter-driven: 2.8.1 is the ceiling on Python 3.10
@@ -109,10 +118,17 @@ jobs:
               xgboost==3.4.*
               category_encoders==2.11.*
 
-          # Deliberately unpinned: the canary that catches a new upstream release
-          # breaking us before anyone has pinned it.
-          - label: "py3.14 / all latest"
+          # Unpinned like the canary below, but the newest interpreter that can
+          # still install catboost, so the latest catboost is tested here.
+          - label: "py3.14 / all latest, with catboost"
             python-version: "3.14"
+
+          # Deliberately unpinned: the canary that catches a new upstream release
+          # breaking us before anyone has pinned it. No catboost (no cp315
+          # wheel), and pyspark does not list 3.15 yet, so a Spark failure on
+          # this row may be upstream rather than ours.
+          - label: "py3.15 / all latest"
+            python-version: "3.15"
 
     steps:
       - uses: actions/checkout@v4.2.2

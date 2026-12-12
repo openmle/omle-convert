@@ -21,8 +21,13 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-from ._builder import Builder
-from ._preprocessing import _attr, _feature_node, _ordinal_encoder_with_values
+from ._builder import Builder, out_type
+from ._preprocessing import (
+    _attr,
+    _core_node,
+    _feature_node,
+    _ordinal_encoder_with_values,
+)
 
 
 def _extract_ordinal_code_keyed(enc) -> tuple[list, list, list]:
@@ -209,11 +214,101 @@ _ALL_CE_CLASSES = {"TargetEncoder"} | set(_EXTRACTOR)
 
 
 def _category_encoder(enc, input_name, prefix: str, builder: Builder) -> str:
-    """Convert any supported category_encoders encoder to an OMLE node."""
+    """Convert any supported category_encoders encoder to OMLE nodes.
+
+    category_encoders transforms only ``enc.cols``, in place: every other
+    column passes through unchanged, and the output keeps the input's column
+    order (minus any ``drop_invariant`` columns). The lookup tables below cover
+    ``cols`` alone, so when ``cols`` is not every input column the encoder node
+    is given just those columns, and the output is reassembled around it:
+
+        encoded = Encoder(cols)                     # k columns
+        merged  = Concat(encoded, passthrough...)   # cols first, then the rest
+        out     = TakeSlots(merged, permutation)    # back to the native order
+
+    Feeding the encoder every column instead applies its tables to the wrong
+    columns and drops the rest — and with more input columns than tables the
+    runtime reads past the end of the table.
+    """
+    names_in = [str(c) for c in (getattr(enc, "feature_names_in_", None) or [])]
+    cols = [str(c) for c in enc.cols]
+    names_out = getattr(enc, "feature_names_out_", None)
+    names_out = [str(c) for c in names_out] if names_out is not None else names_in
+    if not names_in or names_in == cols == names_out:
+        return _encode_cols(enc, input_name, prefix, builder)[0]
+
+    missing = [c for c in cols if c not in names_in]
+    if missing:
+        raise NotImplementedError(
+            f"{type(enc).__name__}: encoded columns {missing} are not among its "
+            f"input columns {names_in}.")
+    others = [c for c in names_in if c not in cols]
+
+    if isinstance(input_name, list):
+        # Per-column tensors, named after the DataFrame columns, in order.
+        by_name = dict(zip(names_in, input_name, strict=True))
+        enc_in = [by_name[c] for c in cols]
+        pass_through = [by_name[c] for c in others]
+    else:
+        # One flat tensor: select by position.
+        enc_in = builder.unique_name(f"{prefix}_cols")
+        _core_node("TakeSlots", [input_name], enc_in,
+                   [_attr("indices", ints=[names_in.index(c) for c in cols])],
+                   builder, output_type=out_type(len(cols)))
+        pass_through = []
+        if others:
+            rest = builder.unique_name(f"{prefix}_passthrough")
+            _core_node("TakeSlots", [input_name], rest,
+                       [_attr("indices", ints=[names_in.index(c) for c in others])],
+                       builder, output_type=out_type(len(others)))
+            pass_through = [rest]
+
+    encoded, encoded_names = _encode_cols(enc, enc_in, prefix, builder)
+    merged_order = encoded_names + others
+    merged = encoded
+    if others:
+        merged = builder.unique_name(f"{prefix}_merged")
+        _core_node("Concat", [encoded] + pass_through, merged, [], builder,
+                   output_type=out_type(len(merged_order)))
+
+    perm = [merged_order.index(c) for c in names_out]
+    if perm == list(range(len(merged_order))):
+        return merged
+    out = builder.unique_name(f"{prefix}_reordered")
+    _core_node("TakeSlots", [merged], out, [_attr("indices", ints=perm)],
+               builder, output_type=out_type(len(perm)))
+    return out
+
+
+def _encode_cols(enc, input_name, prefix: str,
+                 builder: Builder) -> tuple[str, list[str]]:
+    """Emit the lookup node(s) for ``enc.cols``; input_name holds exactly those.
+
+    Returns the output tensor and its column names, in the native naming:
+    ``cols`` for the one-column-per-input encoders, ``<col>_<q>`` for
+    SummaryEncoder.
+    """
     cls_name = type(enc).__name__
+    cols = [str(c) for c in enc.cols]
 
     if cls_name == "TargetEncoder":
-        return _ce_target_encoder(enc, input_name, prefix, builder)
+        return _ce_target_encoder(enc, input_name, prefix, builder), cols
+
+    if cls_name == "SummaryEncoder":
+        # One QuantileEncoder per quantile, each over all of cols: emit one
+        # lookup node per quantile and concatenate the blocks.
+        blocks, names = [], []
+        for i, sub in enumerate(enc.encoder_list):
+            cats, vals, unk = _extract_ordinal_code_keyed(sub)
+            blocks.append(_ordinal_encoder_with_values(
+                cats, vals, unk, input_name, f"{prefix}_q{i}", builder))
+            names += [str(enc._get_col_name(c, sub.quantile)) for c in enc.cols]
+        if len(blocks) == 1:
+            return blocks[0], names
+        out = builder.unique_name(f"{prefix}_summary")
+        _core_node("Concat", blocks, out, [], builder,
+                   output_type=out_type(len(names)))
+        return out, names
 
     extractor = _EXTRACTOR.get(cls_name)
     if extractor is None:
@@ -226,4 +321,4 @@ def _category_encoder(enc, input_name, prefix: str, builder: Builder) -> str:
     return _ordinal_encoder_with_values(
         categories_per_feat, values_per_feat, unknown_values,
         input_name, prefix, builder,
-    )
+    ), cols

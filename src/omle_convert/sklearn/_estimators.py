@@ -41,17 +41,20 @@ from ._neural_network import _NN_CLASSES, _convert_mlp
 from ._svm import _SVM_CLASSES, _convert_svm
 from ._tree import _TREE_CLASSES, _decision_tree
 from ._xgboost_lgbm import (
+    _CB_CLASSES,
     _LGB_CLASSES,
     _XGB_CLASSES,
+    _convert_cb,
     _convert_lgb,
     _convert_xgb,
 )
 
 _ISOTONIC_CLASSES: frozenset[str] = frozenset({"IsotonicRegression"})
 
-# Only XGBoost converts inputs to float32 internally.
-# sklearn trees (DT, RF, GB, HGB) store thresholds and leaf values as float64.
-_SKLEARN_FLOAT32_CLASSES: frozenset[str] = _XGB_CLASSES
+# XGBoost and CatBoost convert inputs to float32 internally (from_catboost
+# declares FLOAT32 features for the same reason). sklearn trees (DT, RF, GB,
+# HGB) store thresholds and leaf values as float64.
+_SKLEARN_FLOAT32_CLASSES: frozenset[str] = _XGB_CLASSES | _CB_CLASSES
 
 def cls_snake(estimator) -> str:
     """Return the estimator class name in snake_case, e.g. RandomForestClassifier → random_forest_classifier."""
@@ -128,6 +131,8 @@ def convert_estimator_to_node(
         _convert_xgb(estimator, input_name, task, n_classes, builder)
     elif cls_name in _LGB_CLASSES:
         _convert_lgb(estimator, input_name, task, n_classes, builder)
+    elif cls_name in _CB_CLASSES:
+        _convert_cb(estimator, input_name, task, n_classes, builder)
     elif cls_name in _ANOMALY_DETECTION_CLASSES:
         _convert_anomaly_detection(estimator, input_name, builder)
     elif cls_name in _ISOTONIC_CLASSES:
@@ -139,7 +144,8 @@ def convert_estimator_to_node(
             _LINEAR_ESTIMATOR_CLASSES | _CLUSTERING_CLASSES |
             _NAIVE_BAYES_CLASSES | _VOTING_CLASSES | _STACKING_CLASSES |
             _MULTICLASS_CLASSES | _MULTIOUTPUT_CLASSES | _BAGGING_CLASSES | _ADABOOST_CLASSES |
-            _XGB_CLASSES | _LGB_CLASSES | _ANOMALY_DETECTION_CLASSES | _ISOTONIC_CLASSES
+            _XGB_CLASSES | _LGB_CLASSES | _CB_CLASSES |
+            _ANOMALY_DETECTION_CLASSES | _ISOTONIC_CLASSES
         )
         raise NotImplementedError(
             f"Unsupported estimator type: {cls_name}. "

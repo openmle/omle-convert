@@ -85,7 +85,7 @@ from ._estimators import (
     convert_estimator_to_node,
 )
 from ._transformers import convert_transformer
-from ._xgboost_lgbm import _LGB_CLASSES, _XGB_CLASSES
+from ._xgboost_lgbm import _CB_CLASSES, _LGB_CLASSES, _XGB_CLASSES
 
 # ── Public API ────────────────────────────────────────────────────────────────
 
@@ -453,6 +453,12 @@ def _secondary_framework(estimator) -> Optional[tuple[str, str]]:
         try:
             import lightgbm
             return ("lightgbm", lightgbm.__version__)
+        except ImportError:
+            pass
+    if cls in _CB_CLASSES:
+        try:
+            import catboost
+            return ("catboost", catboost.__version__)
         except ImportError:
             pass
     return None

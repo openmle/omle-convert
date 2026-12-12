@@ -97,16 +97,16 @@ supported.
 
 | Framework | Entry points | Estimators | Preprocessing | Reference |
 |---|---|---|---|---|
-| scikit-learn | `from_sklearn` | **75** — 58 direct, 13 meta (voting, stacking, bagging, boosting, multi-output, OVR), 4 delegated to the xgboost/lightgbm converters | **51** — 29 transformers, 10 selectors, 9 `category_encoders` (last row), 4 text vectorizers | [docs/sklearn.md](https://github.com/openmle/omle-convert/blob/main/docs/sklearn.md) |
+| scikit-learn | `from_sklearn` | **77** — 58 direct, 13 meta (voting, stacking, bagging, boosting, multi-output, OVR), 6 delegated to the xgboost/lightgbm/catboost converters | **51** — 29 transformers, 10 selectors, 9 `category_encoders` (last row), 4 text vectorizers | [docs/sklearn.md](https://github.com/openmle/omle-convert/blob/main/docs/sklearn.md) |
 | Spark ML | `from_spark`, `from_spark_live` | **25** — 21 direct (6 of them third-party: `xgboost.spark`, XGBoost4J, SynapseML LightGBM), 4 meta (`PipelineModel`, `CrossValidatorModel`, `TrainValidationSplitModel`, `OneVsRestModel`) | **25** — 17 feature transformers, 8 text; `SQLTransformer` compiles to `Derive` nodes via `sqlglot` | [docs/spark.md](https://github.com/openmle/omle-convert/blob/main/docs/spark.md) |
 | XGBoost | `from_xgboost`, `from_xgboost_json` | **5** sklearn wrappers (incl. `XGBRF*`, `XGBRanker`), plus `xgb.Booster` and `.json` | categorical columns only — a `LabelEncoder` or `OrdinalEncoder` node per column | [docs/xgboost.md](https://github.com/openmle/omle-convert/blob/main/docs/xgboost.md) |
 | LightGBM | `from_lightgbm`, `from_lightgbm_text` | **3** sklearn wrappers (incl. `LGBMRanker`), plus `lgb.Booster` and `.txt` | categorical columns only — a `LabelEncoder` node per column | [docs/lightgbm.md](https://github.com/openmle/omle-convert/blob/main/docs/lightgbm.md) |
-| CatBoost | `from_catboost`, `from_catboost_file` | **3** — `CatBoostClassifier`, `CatBoostRegressor`, bare `CatBoost`, plus `.cbm` and `.json` | not applicable — CTR categorical splits are unsupported | [docs/catboost.md](https://github.com/openmle/omle-convert/blob/main/docs/catboost.md) |
+| CatBoost | `from_catboost`, `from_catboost_file` | **3** — `CatBoostClassifier`, `CatBoostRegressor`, bare `CatBoost`, plus `.cbm` and `.json` | `cat_features`: one-hot splits and CTRs, single-feature and over combinations of categorical, numeric and one-hot conditions, as `OrdinalEncoder` value tables; needs the training categories (`X` or `categories=`) | [docs/catboost.md](https://github.com/openmle/omle-convert/blob/main/docs/catboost.md) |
 | category_encoders | via `from_sklearn` | not applicable — encoders only | **9** target-statistic and lookup encoders; 8 lower to `OrdinalEncoder` with an explicit value table, `TargetEncoder` to its own op | [docs/category_encoders.md](https://github.com/openmle/omle-convert/blob/main/docs/category_encoders.md) |
 
-XGBoost, LightGBM and CatBoost have no preprocessing of their own — put them inside
-an sklearn `Pipeline` or a Spark `PipelineModel` and the surrounding stages convert
-through those converters. `category_encoders` is the mirror image: not an entry
+XGBoost, LightGBM and CatBoost have no general preprocessing of their own (beyond
+their native categorical handling above) — put them inside an sklearn `Pipeline` or
+a Spark `PipelineModel` and the surrounding stages convert through those converters. `category_encoders` is the mirror image: not an entry
 point at all, its transformers convert as pipeline stages via `from_sklearn`.
 
 ## Common parameters

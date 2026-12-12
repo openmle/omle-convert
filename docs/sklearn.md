@@ -62,6 +62,8 @@
 | `XGBRegressor` | Regression | `TreeEnsemble` | Same dispatch as `XGBClassifier` |
 | `LGBMClassifier` | Binary, Multiclass | `TreeEnsemble` | Delegates to the LightGBM converter; works in any sklearn Pipeline or meta-estimator; emits two `SourceFramework` entries (sklearn + lightgbm) |
 | `LGBMRegressor` | Regression | `TreeEnsemble` | Same dispatch as `LGBMClassifier` |
+| `CatBoostClassifier` | Binary, Multiclass | `TreeEnsemble` | Delegates to the CatBoost converter; works in any sklearn Pipeline or meta-estimator; emits two `SourceFramework` entries (sklearn + catboost). Encode categorical columns in an earlier pipeline stage: models trained with `cat_features` raise `NotImplementedError` |
+| `CatBoostRegressor` | Regression | `TreeEnsemble` | Same dispatch as `CatBoostClassifier` |
 | `OneVsRestClassifier` | Binary, Multiclass | child binary nodes + `TakeSlots` + `SoftVote` | Each binary child's single positive-class probability column is extracted via `TakeSlots`; `SoftVote` stacks the columns and normalises to sum-1 per row, so no `Concat` is needed. Multiclass probabilities are close but not bit-exact to sklearn due to L1 vs softmax normalisation differences |
 | `MultiOutputClassifier` | Binary, Multiclass | child classifier nodes + `Concat` | One classifier node per output; `y_pred` outputs concatenated |
 | `MultiOutputRegressor` | Regression | child regressor nodes + `Concat` | One regressor node per output; `y_pred` outputs concatenated |
@@ -90,7 +92,7 @@ When `X` is a pandas DataFrame and the model has no preprocessing pipeline, `fro
 
 Most operators — preprocessing, estimators, and meta-estimators like `StackingClassifier` — accept multiple inputs directly, so no intermediate `Concat` node is emitted. `StackingClassifier` base-estimator outputs feed straight into the final estimator, including the `passthrough=True` case where raw features are appended.
 
-`XGBClassifier` and `LGBMClassifier` inside a `Pipeline` are handled transparently by delegation to the xgboost and lightgbm converters.
+`XGBClassifier`, `LGBMClassifier` and `CatBoostClassifier` inside a `Pipeline` are handled transparently by delegation to the xgboost, lightgbm and catboost converters.
 
 When a `ColumnTransformer` selects columns by string name (i.e. the pipeline was fitted on a pandas DataFrame), the converter emits `TakeSlots` with a `names` attribute (e.g. `names=["feat_a", "feat_b"]`) instead of integer `indices`. The runtime resolves names to indices at model load time using the model schema, so the graph stays self-describing while execution remains index-based. Integer-indexed `ColumnTransformer` groups emit `TakeSlots` with `indices` as before.
 
