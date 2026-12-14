@@ -1002,8 +1002,12 @@ def _make_input_entries(
                     continue
                 te_id = f"{prefix}_{col}"
                 series = chunk[col]
+                first  = series.iloc[0] if len(series) else None
+                # A vector column (a Spark feature vector) is object-typed too.
+                is_vec = first is not None and (hasattr(first, "toArray")
+                                                or isinstance(first, (list, np.ndarray)))
                 is_str = (spec.type is not None and spec.type.dtype == omle.DataType.STRING) \
-                         or _is_str_dtype(series.dtype)
+                         or (_is_str_dtype(series.dtype) and not is_vec)
                 if is_str:
                     rows_in = series.tolist()
                     first_in = rows_in[0] if rows_in else None
@@ -1024,7 +1028,12 @@ def _make_input_entries(
                     )
                 else:
                     dt     = _spec_dtype(spec)
-                    tensor = _numeric_tensor(col, series.to_numpy()[:, np.newaxis], dt)
+                    if is_vec:
+                        arr = np.stack([np.asarray(v.toArray() if hasattr(v, "toArray") else v,
+                                                   dtype=np.float64) for v in series])
+                    else:
+                        arr = series.to_numpy()[:, np.newaxis]
+                    tensor = _numeric_tensor(col, arr, dt)
                 entries.append(omle.TensorEntry(id=te_id, dense=tensor))
                 refs.append(omle.TensorRef(id=te_id))
     else:

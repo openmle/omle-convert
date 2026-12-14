@@ -95,7 +95,7 @@ omle-convert model.tar.gz output.omle
 | `LogisticRegressionModel` | `Linear` | SIGMOID (binary) / SOFTMAX (multiclass); `numClasses` read from parquet data |
 | `LinearRegressionModel` | `Linear` | |
 | `LinearSVCModel` | `SVM` | linear kernel |
-| `GeneralizedLinearRegressionModel` | `Linear` | link→PostTransform (log, logit, cloglog, …) |
+| `GeneralizedLinearRegressionModel` | `Linear` + `Derive` | Every family and link. Spark's family default link is used when `link` is unset (log for poisson, logit for binomial, inverse for gamma), and tweedie's `linkPower` (default 1 − `variancePower`). Identity, log, logit, probit and cloglog are the Linear node's post_transform; inverse, sqrt and power links are in the Derive, which also clamps the mean to the family's range as Spark does. `offsetCol` becomes a model input added to the linear predictor. `linkPredictionCol` is not output. Probit is the normal CDF to full precision, where Spark's has none left below about 1e-8 (the absolute difference stays under 1e-16) |
 | `DecisionTreeClassificationModel` | `TreeEnsemble` | binary: single tree; multiclass: one tree per class via SOFT_VOTE (no post-transform; per-class fractions already sum to 1) |
 | `DecisionTreeRegressionModel` | `TreeEnsemble` | |
 | `RandomForestClassificationModel` | `TreeEnsemble` | binary: AVERAGE over trees; multiclass: one tree per (RF-tree, class) pair via SOFT_VOTE |

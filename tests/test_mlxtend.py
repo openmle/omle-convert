@@ -10,7 +10,11 @@ from omle_convert import from_mlxtend_rules, to_omle
 mlxtend = pytest.importorskip("mlxtend")
 pd = pytest.importorskip("pandas")
 
-from mlxtend.frequent_patterns import apriori, association_rules, fpgrowth  # noqa: E402
+from mlxtend.frequent_patterns import (  # noqa: E402
+    apriori,
+    association_rules,
+    fpgrowth,
+)
 from mlxtend.preprocessing import TransactionEncoder  # noqa: E402
 
 

@@ -158,7 +158,7 @@ pip install pre-commit
 pre-commit install
 ```
 
-Runs the hygiene hooks plus `ruff`. CI enforces the same things.
+Runs the hygiene hooks plus `ruff`. CI enforces the same things. The dev extra pins `ruff` to the version of the `ruff-pre-commit` hook in `.pre-commit-config.yaml`, so a local `ruff check` and CI agree; change the two together.
 
 ## Tests and CI
 

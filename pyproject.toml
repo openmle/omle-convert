@@ -13,7 +13,7 @@ requires-python = ">=3.10"
 authors = [{ name = "OMLE" }]
 keywords = [
     "machine learning", "model conversion", "omle", "scikit-learn",
-    "xgboost", "lightgbm", "catboost", "spark ml", "inference",
+    "xgboost", "lightgbm", "catboost", "spark ml", "statsmodels", "inference",
 ]
 classifiers = [
     "Development Status :: 4 - Beta",
@@ -47,7 +47,7 @@ Issues = "https://github.com/openmle/omle-convert/issues"
 # The ML frameworks are intentionally absent — see the dependencies note above.
 dev = [
     "pytest>=8.0",
-    "ruff>=0.16",
+    "ruff==0.16.7",  # same as the ruff-pre-commit rev in .pre-commit-config.yaml
     # Local enforcement of .pre-commit-config.yaml. The hook lives in
     # .git/hooks/, which no clone inherits, so it needs a one-time
     # `pre-commit install` per checkout; CI runs the same config.
@@ -68,6 +68,10 @@ dev = [
     "category_encoders>=2.6.4",
     # Association rules for from_mlxtend_rules; its tests importorskip it.
     "mlxtend>=0.23",
+    # from_statsmodels; its tests importorskip it, and run each formula under
+    # patsy and, from statsmodels 0.15, formulaic.
+    "statsmodels>=0.14",
+    "formulaic>=1.1",
     "pyspark>=3.5",
     "synapseml",
     # The numerical verification tests load converted models into the real

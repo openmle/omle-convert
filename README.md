@@ -3,7 +3,7 @@
 [![PyPI](https://img.shields.io/pypi/v/omle-convert.svg)](https://pypi.org/project/omle-convert/)
 [![Tests](https://github.com/openmle/omle-convert/actions/workflows/test.yml/badge.svg)](https://github.com/openmle/omle-convert/actions/workflows/test.yml)
 
-Convert trained ML models and pipelines from scikit-learn, Spark ML, XGBoost, LightGBM, and CatBoost, and mlxtend association rules, into the OMLE interchange format (`.omle`).
+Convert trained ML models and pipelines from scikit-learn, Spark ML, XGBoost, LightGBM, CatBoost and statsmodels, and mlxtend association rules, into the OMLE interchange format (`.omle`).
 
 ## Installation
 
@@ -55,6 +55,10 @@ model = to_omle(estimator, X=X_test)
 
 # A live PySpark PipelineModel
 model = to_omle(pipeline_model, dataset=train_df)
+
+# Fitted statsmodels results, the formula included
+model = to_omle(smf.glm("claims ~ C(region) + np.log(age)", df,
+                        family=sm.families.Poisson()).fit(), X=df)
 
 # Pass a file path — extension determines the converter
 model = to_omle("model.json")       # XGBoost (or CatBoost JSON — auto-detected by content)
@@ -116,6 +120,7 @@ supported.
 | LightGBM | `from_lightgbm`, `from_lightgbm_text` | **3** sklearn wrappers (incl. `LGBMRanker`), plus `lgb.Booster` and `.txt` | categorical columns only — a `LabelEncoder` node per column | [docs/lightgbm.md](https://github.com/openmle/omle-convert/blob/main/docs/lightgbm.md) |
 | CatBoost | `from_catboost`, `from_catboost_file` | **3** — `CatBoostClassifier`, `CatBoostRegressor`, bare `CatBoost`, plus `.cbm` and `.json` | `cat_features`: one-hot splits and CTRs, single-feature and over combinations of categorical, numeric and one-hot conditions, as `OrdinalEncoder` value tables; needs the training categories (`X` or `categories=`) | [docs/catboost.md](https://github.com/openmle/omle-convert/blob/main/docs/catboost.md) |
 | mlxtend | `from_mlxtend_rules` | association rules (`association_rules` output from `apriori`/`fpgrowth`/`fpmax`) → `AssociationRules` | — | [docs/mlxtend.md](https://github.com/openmle/omle-convert/blob/main/docs/mlxtend.md) |
+| statsmodels | `from_statsmodels` | **23** — `OLS`, `WLS`, `GLS`, `GLSAR`, `RLM`, `QuantReg`; `GLM`, `GEE` and `GLMGam` with every family and link; `Logit`, `Probit`, `MNLogit`, `OrderedModel`; `Poisson`, `NegativeBinomial`, `NegativeBinomialP`, `GeneralizedPoisson`, the 3 zero-inflated models, `HurdleCountModel`; `MixedLM` (random effects optional); `PHReg`; offset and exposure as inputs; prediction intervals | formulas (patsy and formulaic): numeric and categorical terms, any contrast, interactions, `I()` and numpy functions, `center`/`scale`/`standardize`, `bs`, `cr`/`cc`/`cs` splines, `poly`, column by column as `Derive` nodes | [docs/statsmodels.md](https://github.com/openmle/omle-convert/blob/main/docs/statsmodels.md) |
 | category_encoders | via `from_sklearn` | not applicable — encoders only | **9** target-statistic and lookup encoders; 8 lower to `OrdinalEncoder` with an explicit value table, `TargetEncoder` to its own op | [docs/category_encoders.md](https://github.com/openmle/omle-convert/blob/main/docs/category_encoders.md) |
 
 XGBoost, LightGBM and CatBoost have no general preprocessing of their own (beyond

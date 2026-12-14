@@ -1739,38 +1739,127 @@ def _load_gaussian_mixture(path, input_name, builder, meta):
     return [o.name for o in outputs]
 
 
+# Spark's GLM links. A family supplies its link when `link` is unset, and
+# Spark saves no default for it, so the family's must be looked up.
+_GLM_FAMILY_LINK = {"gaussian": "identity", "binomial": "logit", "poisson": "log",
+                    "gamma": "inverse"}
 _GLM_LINK_TO_POST: dict = {
-    "identity": PostTransform.POST_TRANSFORM_UNSPECIFIED,
+    "identity": PostTransform.IDENTITY,
     "log":      PostTransform.EXP,
-    "logit":    PostTransform.SIGMOID,
+    "logit":    PostTransform.LOGIT,
+    "probit":   PostTransform.PROBIT,
     "cloglog":  PostTransform.CLOGLOG,
-    "loglog":   PostTransform.LOGLOG,
-    "cauchit":  PostTransform.CAUCHIT,
 }
 
 
+def _glm_link(meta) -> tuple:
+    """The link a GeneralizedLinearRegressionModel predicts with, as Spark
+    resolves it: ("name",) or ("power", p) for a tweedie power link."""
+    family = str(_spark_param(meta, "family", "gaussian")).lower()
+    if family == "tweedie":
+        # Tweedie ignores `link`: its link is mu^linkPower, linkPower
+        # defaulting to 1 - variancePower, and 0 meaning log.
+        power = _spark_param(meta, "linkPower")
+        if power is None:
+            power = 1.0 - float(_spark_param(meta, "variancePower", 0.0))
+        power = float(power)
+        return ("log",) if power == 0 else ("identity",) if power == 1 else ("power", power)
+    link = _spark_param(meta, "link") or _GLM_FAMILY_LINK.get(family)
+    if link is None:
+        raise ValueError(f"GeneralizedLinearRegressionModel: unknown family {family!r}")
+    return (str(link).lower(),)
+
+
+def _glm_unlink(link: tuple, eta):
+    """The inverse link applied to the expression eta."""
+    from omle.ir.expression import Expression
+    from omle.ir.types import Scalar
+
+    def fn(name, *args):
+        return Expression.from_apply(f"omle.functions.{name}", *args)
+
+    def num(v):
+        return Expression.from_literal(Scalar.float(v))
+
+    name = link[0]
+    if name == "identity":
+        return eta
+    if name == "log":
+        return fn("exp", eta)
+    if name == "logit":
+        return fn("div", num(1.0), fn("add", num(1.0), fn("exp", fn("neg", eta))))
+    if name == "probit":
+        return fn("stdNormalCDF", eta)
+    if name == "cloglog":
+        return fn("sub", num(1.0), fn("exp", fn("neg", fn("exp", eta))))
+    if name == "inverse":
+        return fn("div", num(1.0), eta)
+    if name == "sqrt":
+        return fn("mul", eta, eta)
+    if name == "power":
+        return fn("pow", eta, num(1.0 / link[1]))
+    raise ValueError(f"GeneralizedLinearRegressionModel: unknown link {name!r}")
+
+
+def _glm_project(family: str, mu):
+    """Spark's Family.project, which every prediction passes through: the
+    mean clamped to the family's range, epsilon = 1e-16 away from its open
+    end, and an infinite one to +-Double.MaxValue."""
+    from omle.ir.expression import Expression
+    from omle.ir.types import Scalar
+
+    eps, big = 1e-16, float(np.finfo(np.float64).max)
+    lo, hi = {"gaussian": (-big, big), "binomial": (eps, 1.0 - eps)}.get(family, (eps, big))
+    return Expression.from_apply("omle.functions.clip", mu, Expression.from_literal(Scalar.float(lo)),
+                                 Expression.from_literal(Scalar.float(hi)))
+
+
 def _load_generalized_linear_regression(path, input_name, builder, meta):
-    pm      = meta.get("paramMap", {})
+    """prediction = project(link^-1(beta . x + b + offset)), the family and
+    link resolved as Spark resolves them and project its Family.project.
+    The Linear node applies the inverse link when it has a post_transform and
+    nothing is added to the score first; a Derive after it applies the rest,
+    an offsetCol becoming a model input."""
+    from omle.ir.expression import Expression
+
     data    = _read_parquet_dict(path)
     coef    = _to_array(data["coefficients"][0])
     if builder.n_features < 0:
         builder.n_features = len(coef)
-    link    = str(pm.get("link", "identity")).lower()
-    post    = _GLM_LINK_TO_POST.get(link, PostTransform.POST_TRANSFORM_UNSPECIFIED)
+    family  = str(_spark_param(meta, "family", "gaussian")).lower()
+    link    = _glm_link(meta)
+    offset  = _spark_param(meta, "offsetCol") or ""
+    post    = None if offset else _GLM_LINK_TO_POST.get(link[0])
+    f64     = omle.DataType.FLOAT64
+    eta     = builder.unique_name("glm_linear_predictor" if post is None else "glm_mean")
     builder.require_namespace("omle.ml")
-    outputs = make_node_outputs(TaskType.REGRESSION)
     builder.add_node(omle.Node(
-        name="generalized_linear_regression_model", domain="omle.ml", op="Linear",
-        inputs=[omle.NodeInput(name=input_name)],
-        outputs=outputs,
+        name=builder.unique_name("generalized_linear_regression_linear"), domain="omle.ml",
+        op="Linear", inputs=[omle.NodeInput(name=input_name)],
+        outputs=[omle.NodeOutput(name=eta, role=omle.OutputRole.INTERMEDIATE,
+                                 type=omle.TensorType(dtype=f64, shape=[-1]))],
         linear=Linear(
             task_type=TaskType.REGRESSION,
             coefficients=builder.body_tensor_value("glm_coef", coef),
             intercept=builder.body_tensor_value("glm_intercept",
                                                 np.array([float(data["intercept"][0])])),
-            post_transform=post,
-        ),
-    ))
+            post_transform=post or PostTransform.IDENTITY,
+        )))
+    inputs = [omle.NodeInput(name=eta)]
+    mu = Expression.from_ref(eta)
+    if post is None:
+        if offset:
+            builder.add_input(omle.InputSpec(name=offset,
+                                             type=omle.TensorType(dtype=f64, shape=[-1])))
+            inputs.append(omle.NodeInput(name=offset))
+            mu = Expression.from_apply("omle.functions.add", mu, Expression.from_ref(offset))
+        mu = _glm_unlink(link, mu)
+    outputs = make_node_outputs(TaskType.REGRESSION)
+    builder.require_namespace("omle.core")
+    builder.add_node(omle.Node(
+        name="generalized_linear_regression_model", domain="omle.core", op="Derive",
+        inputs=inputs, outputs=outputs,
+        attributes=[omle.Attribute(name="expr", expr=_glm_project(family, mu))]))
     return [o.name for o in outputs]
 
 

@@ -1251,6 +1251,67 @@ class TestRuntimeVerification:
         m = self._load_runtime(ir)
         np.testing.assert_allclose(m.predict(X).ravel(), spark_pred, rtol=1e-4, atol=1e-4)
 
+    # A family supplies its link when `link` is unset, and Spark saves no
+    # default for it; inverse, sqrt and tweedie power links have no
+    # post_transform and run as a Derive after the Linear node.
+    @pytest.mark.parametrize("params", [
+        dict(family="poisson"), dict(family="gamma"), dict(family="binomial"),
+        dict(family="binomial", link="probit"), dict(family="binomial", link="cloglog"),
+        dict(family="poisson", link="sqrt"), dict(family="gamma", link="identity"),
+        dict(family="tweedie", variancePower=1.5),
+        dict(family="tweedie", variancePower=1.5, linkPower=0.0),
+        dict(family="tweedie", variancePower=1.2, linkPower=0.5),
+    ], ids=lambda p: "-".join(f"{v}" for v in p.values()))
+    def test_glm_links(self, regression_df, tmp_path, params):
+        from conftest import runtime_has_0_2_fixes
+        from pyspark.sql import functions as SF
+        if params.get("link") == "probit" and not runtime_has_0_2_fixes():
+            pytest.skip("the installed omle-runtime predates OMLE 0.2's fixes")
+        df = regression_df
+        if params["family"] == "binomial":
+            df = df.withColumn("label", (SF.col("label") > 1).cast("double"))
+        model = R.GeneralizedLinearRegression(maxIter=50, **params).fit(df)
+        model.save(str(tmp_path / "glm"))
+        m = self._load_runtime(from_spark(str(tmp_path / "glm")))
+        # atol: Spark's probit is (1 + erf(x/sqrt 2)) / 2, which has no
+        # relative precision left below about 1e-8; OMLE's uses erfc.
+        np.testing.assert_allclose(m.predict(self._to_numpy(df)).ravel(),
+                                   self._spark_pred(model.transform(df)), rtol=1e-12, atol=1e-15)
+
+    def test_glm_offset(self, spark, tmp_path):
+        """offsetCol becomes a model input added to the linear predictor."""
+        import pandas as pd
+        from pyspark.ml import Pipeline
+
+        from omle_convert.spark import from_spark_live
+        rng = np.random.default_rng(3)
+        x, off = rng.uniform(0, 1, (60, 2)), rng.uniform(0, 0.5, 60)
+        y = rng.poisson(np.exp(0.2 + x @ [0.5, -0.3] + off)).astype(float)
+        pdf = pd.DataFrame({"a": x[:, 0], "b": x[:, 1], "off": off, "label": y})
+        df = spark.createDataFrame(pdf)
+        fitted = Pipeline(stages=[
+            F.VectorAssembler(inputCols=["a", "b"], outputCol="features"),
+            R.GeneralizedLinearRegression(family="poisson", offsetCol="off", maxIter=50),
+        ]).fit(df)
+        ir = from_spark_live(fitted, dataset=df)    # its verification cases include off
+        assert [i.name for i in ir.inputs] == ["a", "b", "off"]
+        m = self._load_runtime(ir)
+        np.testing.assert_allclose(m.predict(pdf[["a", "b", "off"]]).ravel(),
+                                   self._spark_pred(fitted.transform(df)), rtol=1e-12)
+
+    def test_glm_link_resolution(self):
+        from omle_convert.spark._reader import _glm_link
+
+        def link(**pm):
+            return _glm_link({"paramMap": pm, "defaultParamMap": {"family": "gaussian",
+                                                                 "variancePower": 0.0}})
+        assert [link(), link(family="poisson"), link(family="binomial"), link(family="gamma"),
+                link(family="gamma", link="log")] == [
+            ("identity",), ("log",), ("logit",), ("inverse",), ("log",)]
+        assert [link(family="tweedie"), link(family="tweedie", variancePower=1.5),
+                link(family="tweedie", variancePower=1.5, linkPower=0.0)] == [
+            ("identity",), ("power", -0.5), ("log",)]
+
     def test_kmeans_prediction(self, binary_df, tmp_path):
         model = CL.KMeans(k=2, seed=42).fit(binary_df)
         model.save(str(tmp_path / "km_rt"))

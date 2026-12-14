@@ -26,6 +26,13 @@ discovered.
   represented.
 - [`spark.md`](spark.md) — conversion modes, supported stages, and the subset of
   SQL that `SQLTransformer` compiles to `Derive` nodes.
+- [`statsmodels.md`](statsmodels.md) — fitted results of the linear, robust,
+  quantile, GLM, GEE, GAM, binary, multinomial, ordinal, count, zero-inflated,
+  hurdle, mixed and proportional-hazards models, from a formula (patsy or
+  formulaic, splines and scaling included) or arrays, with offset and exposure
+  inputs and optional prediction intervals, and where the converted model's
+  handling of missing values, unseen categories and out-of-range splines
+  differs.
 - [`mlxtend.md`](mlxtend.md) — association rules from `association_rules`,
   scored the way Spark's FPGrowth scores, and how to feed baskets.
 

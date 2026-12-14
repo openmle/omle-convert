@@ -26,6 +26,9 @@ class Builder:
         # Tensors Spark would tag as nominal (StringIndexer outputs): tensor name
         # → number of categories. Interaction one-hot encodes those inputs.
         self.nominal_sizes: dict = {}
+        # Model inputs a loader needs besides its own input, such as a GLM's
+        # offsetCol: appended to the model's inputs unless already there.
+        self.extra_inputs: List[omle.InputSpec] = []
 
     def unique_name(self, base: str) -> str:
         name, i = base, 0
@@ -34,6 +37,10 @@ class Builder:
             name = f"{base}_{i}"
         self._used_names.add(name)
         return name
+
+    def add_input(self, spec: omle.InputSpec) -> None:
+        if all(i.name != spec.name for i in self.extra_inputs):
+            self.extra_inputs.append(spec)
 
     def require_namespace(self, ns: str) -> None:
         self._namespaces.add(ns)
@@ -199,10 +206,12 @@ class Builder:
             omle.NamespaceImport(namespace=ns, version=_namespace_version(ns))
             for ns in sorted(self._namespaces)
         ]
+        inputs = list(inputs or [])
+        inputs += [i for i in self.extra_inputs if all(j.name != i.name for j in inputs)]
         return omle.OMLEModel(
             metadata=make_metadata("spark", framework_version, model_name, version=version, timestamp=timestamp, copyright=copyright),
             operator_imports=operator_imports,
-            inputs=inputs or [],
+            inputs=inputs,
             outputs=outputs or [],
             model_schema=model_schema,
             nodes=list(self.nodes),
