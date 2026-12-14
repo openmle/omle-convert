@@ -239,7 +239,14 @@ def from_sklearn(
             type=omle.TensorType(dtype=omle.DataType.STRING, shape=[-1]),
         )]
     else:
-        input_specs = make_input_specs(raw_feat_names, df=_df, feature_dtype=feat_dtype,
+        # The input's dtype is the precision the model computes in. A bare
+        # estimator gets its framework's own (float32 for XGBoost and CatBoost);
+        # behind scikit-learn preprocessing, which computes in float64, the
+        # input is float64, and a booster at the end still compares in float32
+        # because its thresholds are stored as float32.
+        input_specs = make_input_specs(raw_feat_names, df=_df,
+                                       feature_dtype=feat_dtype if not pre_steps
+                                       else omle.DataType.FLOAT64,
                                        input_dtype=numpy_input_dtype(X))
     metadata = make_metadata("sklearn", _sk_version(), model_name, version=model_version, copyright=copyright)
     sec = _secondary_framework(estimator)
@@ -283,6 +290,11 @@ def from_sklearn(
         )]
     else:
         output_specs = make_output_specs(task, n_classes)
+    if task == TaskType.CLUSTERING and type(estimator).__name__ == "GaussianMixture":
+        output_specs.append(omle.OutputSpec(
+            name="probability", role=omle.OutputRole.PROBABILITY,
+            type=omle.TensorType(dtype=omle.DataType.FLOAT64,
+                                 shape=[-1, int(estimator.n_components)])))
 
     omle_model = omle.OMLEModel(
         metadata=metadata,

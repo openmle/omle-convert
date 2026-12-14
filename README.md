@@ -3,7 +3,7 @@
 [![PyPI](https://img.shields.io/pypi/v/omle-convert.svg)](https://pypi.org/project/omle-convert/)
 [![Tests](https://github.com/openmle/omle-convert/actions/workflows/test.yml/badge.svg)](https://github.com/openmle/omle-convert/actions/workflows/test.yml)
 
-Convert trained ML models and pipelines from scikit-learn, Spark ML, XGBoost, LightGBM, and CatBoost into the OMLE interchange format (`.omle`).
+Convert trained ML models and pipelines from scikit-learn, Spark ML, XGBoost, LightGBM, and CatBoost, and mlxtend association rules, into the OMLE interchange format (`.omle`).
 
 ## Installation
 
@@ -20,6 +20,19 @@ conflicts.
 What does get installed is omle-convert's own machinery — `numpy` and
 `pandas`, plus `pyarrow` and `sqlglot` for reading saved Spark ML directories
 without a SparkSession or JVM.
+
+**Versions.** omle-convert states no OMLE versions of its own.
+- **Format version:** a converted model declares the format of the installed
+  `omle` package (`omle.FORMAT_VERSION`, which matches the header of
+  `omle.proto`).
+- **Namespace versions:** its namespace imports carry the versions in `omle`'s
+  registries.
+- **Producer version:** `ModelMetadata.producer_version` and
+  `omle_convert.__version__` are this package's installed version.
+
+Score with an omle-runtime that reads the same format
+(`omle_runtime.FORMAT_VERSION`). An older one still loads the model; without
+verification cases it warns that results may differ.
 
 ---
 
@@ -98,10 +111,11 @@ supported.
 | Framework | Entry points | Estimators | Preprocessing | Reference |
 |---|---|---|---|---|
 | scikit-learn | `from_sklearn` | **77** — 58 direct, 13 meta (voting, stacking, bagging, boosting, multi-output, OVR), 6 delegated to the xgboost/lightgbm/catboost converters | **51** — 29 transformers, 10 selectors, 9 `category_encoders` (last row), 4 text vectorizers | [docs/sklearn.md](https://github.com/openmle/omle-convert/blob/main/docs/sklearn.md) |
-| Spark ML | `from_spark`, `from_spark_live` | **25** — 21 direct (6 of them third-party: `xgboost.spark`, XGBoost4J, SynapseML LightGBM), 4 meta (`PipelineModel`, `CrossValidatorModel`, `TrainValidationSplitModel`, `OneVsRestModel`) | **25** — 17 feature transformers, 8 text; `SQLTransformer` compiles to `Derive` nodes via `sqlglot` | [docs/spark.md](https://github.com/openmle/omle-convert/blob/main/docs/spark.md) |
+| Spark ML | `from_spark`, `from_spark_live` | **33** — 29 direct (every saved Spark ML model class, LDA, ALS, FPGrowth, FM and AFT among them; 6 third-party: `xgboost.spark`, XGBoost4J, SynapseML LightGBM), 4 meta (`PipelineModel`, `CrossValidatorModel`, `TrainValidationSplitModel`, `OneVsRestModel`) | **37** — 29 feature transformers (`RFormula`, `FeatureHasher`, `Interaction`, LSH, `VectorIndexer`, `DCT` among them), 8 text; `SQLTransformer` compiles to `Derive` nodes via `sqlglot` | [docs/spark.md](https://github.com/openmle/omle-convert/blob/main/docs/spark.md) |
 | XGBoost | `from_xgboost`, `from_xgboost_json` | **5** sklearn wrappers (incl. `XGBRF*`, `XGBRanker`), plus `xgb.Booster` and `.json` | categorical columns only — a `LabelEncoder` or `OrdinalEncoder` node per column | [docs/xgboost.md](https://github.com/openmle/omle-convert/blob/main/docs/xgboost.md) |
 | LightGBM | `from_lightgbm`, `from_lightgbm_text` | **3** sklearn wrappers (incl. `LGBMRanker`), plus `lgb.Booster` and `.txt` | categorical columns only — a `LabelEncoder` node per column | [docs/lightgbm.md](https://github.com/openmle/omle-convert/blob/main/docs/lightgbm.md) |
 | CatBoost | `from_catboost`, `from_catboost_file` | **3** — `CatBoostClassifier`, `CatBoostRegressor`, bare `CatBoost`, plus `.cbm` and `.json` | `cat_features`: one-hot splits and CTRs, single-feature and over combinations of categorical, numeric and one-hot conditions, as `OrdinalEncoder` value tables; needs the training categories (`X` or `categories=`) | [docs/catboost.md](https://github.com/openmle/omle-convert/blob/main/docs/catboost.md) |
+| mlxtend | `from_mlxtend_rules` | association rules (`association_rules` output from `apriori`/`fpgrowth`/`fpmax`) → `AssociationRules` | — | [docs/mlxtend.md](https://github.com/openmle/omle-convert/blob/main/docs/mlxtend.md) |
 | category_encoders | via `from_sklearn` | not applicable — encoders only | **9** target-statistic and lookup encoders; 8 lower to `OrdinalEncoder` with an explicit value table, `TargetEncoder` to its own op | [docs/category_encoders.md](https://github.com/openmle/omle-convert/blob/main/docs/category_encoders.md) |
 
 XGBoost, LightGBM and CatBoost have no general preprocessing of their own (beyond
@@ -130,7 +144,7 @@ score, so it takes none of them.
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
-| `X` | array-like \| `None` | `None` | Sample data for schema inference, verification, warmup, and sample inputs. When a DataFrame is provided, per-column `InputSpec`s are generated. Omitting infers inputs from the fitted transformer when possible. |
+| `X` | array-like \| `None` | `None` | Sample data for schema inference, verification, warmup, and sample inputs. When a DataFrame is provided, per-column `InputSpec`s are generated. Omitting infers inputs from the fitted transformer when possible. Its dtype does not set the model's precision: float inputs are declared at the framework's precision. |
 | `dataset` | Spark `DataFrame` \| `None` | `None` | The `from_spark_live` equivalent of `X`. `model.transform(dataset)` is called to obtain expected outputs. `to_omle` and `export_omle` accept either name and forward the one the converter expects. |
 | `n_verify` | `int \| float` | `10` | Rows for verification (int = absolute, float = fraction of `len(X)`). `0` skips. |
 | `n_warmup` | `int \| float` | `10` | Rows for warmup. Same int-or-float semantics. `0` skips. |
@@ -176,17 +190,20 @@ score, so it takes none of them.
 
 | Category | Functions |
 |---|---|
-| Arithmetic | `add`, `sub`, `mul`, `div`, `mod`, `neg`, `pow`, `sum`, `avg`, `product` |
-| Math | `abs`, `exp`, `sqrt`, `log`, `log2`, `log10`, `ln1p`, `floor`, `ceil`, `round`, `sign`, `threshold` |
+| Arithmetic | `add`, `sub`, `mul`, `div`, `floordiv`, `mod`, `neg`, `abs`, `pow`, `sum`, `avg`, `product` |
+| Math | `sqrt`, `exp`, `expm1`, `log`, `log2`, `log10`, `ln1p`, `floor`, `ceil`, `round`, `rint`, `sign`, `hypot`, `min`, `max`, `clip`, `threshold` |
+| Trigonometric | `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `sinh`, `cosh`, `tanh` |
 | Statistical | `erf`, `normalCDF`, `normalPDF`, `normalIDF`, `stdNormalCDF`, `stdNormalPDF`, `stdNormalIDF` |
 | Date / time | `dateDaysSinceYear`, `dateSecondsSinceYear`, `dateSecondsSinceMidnight` |
 | Comparison | `equal`, `not_equal`, `less_than`, `less_or_equal`, `greater_than`, `greater_or_equal` |
-| Null / missing | `is_missing`, `is_not_missing`, `coalesce` |
-| Boolean | `and`, `or`, `not`, `xor` |
-| Conditional | `if` |
+| Null / missing | `is_missing` / `isnull`, `is_not_missing`, `coalesce` |
+| Boolean | `and`, `or` (three-valued), `not`, `xor` |
+| Conditional / mapping | `if`, `map_values` |
 | Membership | `in`, `not_in` |
-| String | `concat`, `substring`, `length`, `lower`, `upper`, `trim` |
-| Cast | `double`, `float`, `integer`, `string`, `boolean`, `uppercase`, `lowercase`, `trimBlanks` |
+| String | `concat`, `substring` (0-based), `replace`, `length`, `lower`, `upper`, `trim` |
+| Cast | `cast(x, 'INT64' \| 'FLOAT32' \| 'FLOAT64' \| 'BOOL' \| 'STRING' \| …)` |
+
+The registry, [omle.functions](https://github.com/openmle/omle/blob/main/docs/reference/functions/omle.functions.md), defines each one, nulls included.
 
 ### Output types
 
@@ -208,8 +225,8 @@ multiclass alike. Cases worth knowing:
 | Case | Behaviour |
 |---|---|
 | `y_prob` on binary classifiers | Always `(n, 2)` — column 0 is P(class=0), column 1 is P(class=1) — matching sklearn's native `predict_proba` exactly. Holds for trees, forests, linear models, SVMs, MLP, KNN and meta-estimators (OVR, `VotingClassifier`, `StackingClassifier`). |
-| XGBoost | `from_xgboost` declares `FLOAT32` wherever the table says `FLOAT64`, matching XGBoost's internal precision. `to_omle` on an `XGBClassifier` routes through `from_sklearn` and keeps `FLOAT64` — call `from_xgboost` for the native path. |
-| Clustering | Emits `cluster_id` instead of `y_pred`, in both the sklearn and Spark converters. The C++ runtime returns an `int32` numpy array directly. |
+| Input precision | An `InputSpec`'s dtype is the precision the model computes in, so floating-point inputs are declared at the framework's own precision whatever the dtype of `X`: `FLOAT64` for scikit-learn, LightGBM and Spark, `FLOAT32` for a bare XGBoost or CatBoost model. Behind scikit-learn preprocessing the input is `FLOAT64`, and a booster at the end still compares in float32 through its float32 thresholds. |
+| Clustering | Emits `cluster_id` instead of `y_pred`, in both the sklearn and Spark converters. The C++ runtime returns an `int32` numpy array directly. A Gaussian mixture also emits `probability` (`predict_proba`, Spark's `probability` column), the Clustering scores output. |
 | `LinearSVC` | No probability calibration: `y_prob` carries raw decision-function values, and `y_pred` is the sign of the decision function (threshold 0). |
 
 Individual nodes carry their own `TensorType` annotations — see

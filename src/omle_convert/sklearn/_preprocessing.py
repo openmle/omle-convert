@@ -18,6 +18,10 @@ from ._builder import Builder, out_type
 _NUMPY_EXPR_MAP: Optional[dict[int, tuple[str, list]]] = None
 
 
+
+# scikit-learn treats a norm or scale below 10 * float64 epsilon as zero.
+SKLEARN_ZERO_NORM = float(10 * np.finfo(np.float64).eps)
+
 def _get_numpy_expr_map() -> dict[int, tuple[str, list]]:
     global _NUMPY_EXPR_MAP
     if _NUMPY_EXPR_MAP is not None:
@@ -172,8 +176,11 @@ def _maxabs_scaler(t, input_name, prefix, builder):
 
 def _normalizer(t, input_name, prefix, builder):
     out = builder.unique_name(f"{prefix}_normalizer")
+    # scikit-learn leaves a row whose norm is below 10 * eps unchanged
+    # (_handle_zeros_in_scale).
     return _feature_node("Normalizer", input_name, out, [
         _attr("norm", s=str(t.norm)),
+        _attr("zero_threshold", f64=SKLEARN_ZERO_NORM),
     ], builder, output_type=out_type(t.n_features_in_))
 
 

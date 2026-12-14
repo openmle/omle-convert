@@ -30,11 +30,13 @@ Decision operators (`<=`, `<`, `>=`, `>`, `==`, `!=`) are preserved from the `de
 
 ## Input and feature dtypes
 
+An `InputSpec`'s dtype is the precision the model computes in (the OMLE numeric precision rule: a consumer converts supplied data to it), so floating-point inputs are declared at LightGBM's own precision, `FLOAT64`, whatever the sample data's dtype. Integer, boolean and string columns keep their types.
+
 | Scenario | `InputSpec.type.dtype` | `Feature.type.dtype` (floats) |
 |---|---|---|
-| numpy `float32` array | `FLOAT32` | `FLOAT64` |
+| numpy `float32` array | `FLOAT64` | `FLOAT64` |
 | numpy `float64` array | `FLOAT64` | `FLOAT64` |
-| DataFrame with mixed column dtypes | each column's actual dtype | `FLOAT64` (float columns only) |
+| DataFrame with mixed column dtypes | float columns `FLOAT64`; other columns their own dtype | `FLOAT64` (float columns only) |
 | no `X` — model has pandas categoricals | per-column specs; categorical → `STRING` | `FLOAT64` (float) |
 | no `X` — pure-numeric model | single `X` matrix at `FLOAT64` | `FLOAT64` |
 
@@ -50,7 +52,7 @@ LightGBM accepts DataFrames directly (no `Pipeline` needed) when all columns are
 
 | Column dtype | Handling |
 |---|---|
-| `int`, `float32`, `float64`, `bool` | Passed directly; each column dtype preserved in `InputSpec` |
+| `int`, `float32`, `float64`, `bool` | Passed directly; float columns are declared `FLOAT64` in `InputSpec` (the framework's precision), `int` and `bool` columns keep their dtype |
 | `pandas.CategoricalDtype` (string) | A `LabelEncoder` node is prepended per column; categories stored as tensor entries and mapped to integer codes |
 | raw `object` (string) | Raises `ValueError` — convert to `CategoricalDtype` first |
 

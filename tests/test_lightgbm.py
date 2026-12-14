@@ -149,7 +149,7 @@ class TestLGBRegressor:
         # Bare LGBMRegressor: only lightgbm in source_frameworks (not sklearn)
         assert m.metadata.source_frameworks[0].name == "lightgbm"
         assert len(m.metadata.source_frameworks) == 1
-        assert m.metadata.format_version == "0.1.0"
+        assert m.metadata.format_version == omle.FORMAT_VERSION
 
     def test_single_output_prediction(self, lgb_regressor):
         m = from_lightgbm(lgb_regressor)
@@ -198,31 +198,31 @@ class TestLGBRegressorWithX:
     def test_converts(self, lgb_regressor, regression_data):
         X, _ = regression_data
         m = from_lightgbm(lgb_regressor, X=X)
-        _assert_std_io(m, task="regression", input_dtype=omle.DataType.FLOAT32)
+        _assert_std_io(m, task="regression", input_dtype=omle.DataType.FLOAT64)
         assert isinstance(m, omle.OMLEModel)
 
     def test_tree_count(self, lgb_regressor, regression_data):
         X, _ = regression_data
         m = from_lightgbm(lgb_regressor, X=X)
-        _assert_std_io(m, task="regression", input_dtype=omle.DataType.FLOAT32)
+        _assert_std_io(m, task="regression", input_dtype=omle.DataType.FLOAT64)
         assert len(m.nodes[0].tree_ensemble.trees) == N_ESTIMATORS
 
     def test_no_post_transform(self, lgb_regressor, regression_data):
         X, _ = regression_data
         m = from_lightgbm(lgb_regressor, X=X)
-        _assert_std_io(m, task="regression", input_dtype=omle.DataType.FLOAT32)
+        _assert_std_io(m, task="regression", input_dtype=omle.DataType.FLOAT64)
         assert m.nodes[0].tree_ensemble.post_transform == PostTransform.POST_TRANSFORM_UNSPECIFIED
 
     def test_input_spec_dtype(self, lgb_regressor, regression_data):
         X, _ = regression_data  # float32 — InputSpec reflects actual input dtype
         m = from_lightgbm(lgb_regressor, X=X)
-        _assert_std_io(m, task="regression", input_dtype=omle.DataType.FLOAT32)
-        assert m.inputs[0].type.dtype == omle.DataType.FLOAT32
+        _assert_std_io(m, task="regression", input_dtype=omle.DataType.FLOAT64)
+        assert m.inputs[0].type.dtype == omle.DataType.FLOAT64
 
     def test_feature_dtype(self, lgb_regressor, regression_data):
         X, _ = regression_data
         m = from_lightgbm(lgb_regressor, X=X)
-        _assert_std_io(m, task="regression", input_dtype=omle.DataType.FLOAT32)
+        _assert_std_io(m, task="regression", input_dtype=omle.DataType.FLOAT64)
         # Feature dtype is always FLOAT64 (LightGBM internal precision)
         assert m.model_schema.features[0].type.dtype == omle.DataType.FLOAT64
 
@@ -265,26 +265,26 @@ class TestLGBBinaryWithX:
     def test_converts(self, lgb_binary, binary_data):
         X, _ = binary_data
         m = from_lightgbm(lgb_binary, X=X)
-        _assert_std_io(m, task="binary", input_dtype=omle.DataType.FLOAT32)
+        _assert_std_io(m, task="binary", input_dtype=omle.DataType.FLOAT64)
         assert isinstance(m, omle.OMLEModel)
 
     def test_sigmoid(self, lgb_binary, binary_data):
         X, _ = binary_data
         m = from_lightgbm(lgb_binary, X=X)
-        _assert_std_io(m, task="binary", input_dtype=omle.DataType.FLOAT32)
+        _assert_std_io(m, task="binary", input_dtype=omle.DataType.FLOAT64)
         assert m.nodes[0].tree_ensemble.post_transform == PostTransform.SIGMOID_BINARY
 
     def test_tree_count(self, lgb_binary, binary_data):
         X, _ = binary_data
         m = from_lightgbm(lgb_binary, X=X)
-        _assert_std_io(m, task="binary", input_dtype=omle.DataType.FLOAT32)
+        _assert_std_io(m, task="binary", input_dtype=omle.DataType.FLOAT64)
         assert len(m.nodes[0].tree_ensemble.trees) == N_ESTIMATORS
 
     def test_input_spec_dtype(self, lgb_binary, binary_data):
         X, _ = binary_data  # float32
         m = from_lightgbm(lgb_binary, X=X)
-        _assert_std_io(m, task="binary", input_dtype=omle.DataType.FLOAT32)
-        assert m.inputs[0].type.dtype == omle.DataType.FLOAT32
+        _assert_std_io(m, task="binary", input_dtype=omle.DataType.FLOAT64)
+        assert m.inputs[0].type.dtype == omle.DataType.FLOAT64
 
 
 # ── Multiclass classifier ─────────────────────────────────────────────────────
@@ -325,26 +325,26 @@ class TestLGBMulticlassWithX:
     def test_converts(self, lgb_multiclass, multiclass_data):
         X, _ = multiclass_data
         m = from_lightgbm(lgb_multiclass, X=X)
-        _assert_std_io(m, task="multiclass", n_classes=3, input_dtype=omle.DataType.FLOAT32)
+        _assert_std_io(m, task="multiclass", n_classes=3, input_dtype=omle.DataType.FLOAT64)
         assert isinstance(m, omle.OMLEModel)
 
     def test_softmax(self, lgb_multiclass, multiclass_data):
         X, _ = multiclass_data
         m = from_lightgbm(lgb_multiclass, X=X)
-        _assert_std_io(m, task="multiclass", n_classes=3, input_dtype=omle.DataType.FLOAT32)
+        _assert_std_io(m, task="multiclass", n_classes=3, input_dtype=omle.DataType.FLOAT64)
         assert m.nodes[0].tree_ensemble.post_transform == PostTransform.SOFTMAX
 
     def test_tree_count(self, lgb_multiclass, multiclass_data):
         X, _ = multiclass_data
         m = from_lightgbm(lgb_multiclass, X=X)
-        _assert_std_io(m, task="multiclass", n_classes=3, input_dtype=omle.DataType.FLOAT32)
+        _assert_std_io(m, task="multiclass", n_classes=3, input_dtype=omle.DataType.FLOAT64)
         assert len(m.nodes[0].tree_ensemble.trees) == N_ESTIMATORS * 3
 
     def test_input_spec_dtype(self, lgb_multiclass, multiclass_data):
         X, _ = multiclass_data  # float32
         m = from_lightgbm(lgb_multiclass, X=X)
-        _assert_std_io(m, task="multiclass", n_classes=3, input_dtype=omle.DataType.FLOAT32)
-        assert m.inputs[0].type.dtype == omle.DataType.FLOAT32
+        _assert_std_io(m, task="multiclass", n_classes=3, input_dtype=omle.DataType.FLOAT64)
+        assert m.inputs[0].type.dtype == omle.DataType.FLOAT64
 
 
 # ── Feature names ─────────────────────────────────────────────────────────────
@@ -804,13 +804,13 @@ class TestLGBAuxiliaryData:
     def test_tensor_entries_populated(self, lgb_regressor, regression_data):
         X, _ = regression_data
         m = from_lightgbm(lgb_regressor, X=X)
-        _assert_std_io(m, task="regression", input_dtype=omle.DataType.FLOAT32)
+        _assert_std_io(m, task="regression", input_dtype=omle.DataType.FLOAT64)
         assert len(m.tensor_entries) > 0
 
     def test_verification_populated(self, lgb_regressor, regression_data):
         X, _ = regression_data
         m = from_lightgbm(lgb_regressor, X=X)
-        _assert_std_io(m, task="regression", input_dtype=omle.DataType.FLOAT32)
+        _assert_std_io(m, task="regression", input_dtype=omle.DataType.FLOAT64)
         assert m.verification is not None
         assert len(m.verification.cases) == 1
         assert m.verification.tolerance is not None
@@ -818,7 +818,7 @@ class TestLGBAuxiliaryData:
     def test_warmup_populated(self, lgb_regressor, regression_data):
         X, _ = regression_data
         m = from_lightgbm(lgb_regressor, X=X)
-        _assert_std_io(m, task="regression", input_dtype=omle.DataType.FLOAT32)
+        _assert_std_io(m, task="regression", input_dtype=omle.DataType.FLOAT64)
         assert m.warmup is not None
         assert len(m.warmup.cases) == 1
         assert m.warmup.cases[0].repeat == 3
@@ -826,40 +826,40 @@ class TestLGBAuxiliaryData:
     def test_sample_inputs_populated(self, lgb_regressor, regression_data):
         X, _ = regression_data
         m = from_lightgbm(lgb_regressor, X=X)
-        _assert_std_io(m, task="regression", input_dtype=omle.DataType.FLOAT32)
+        _assert_std_io(m, task="regression", input_dtype=omle.DataType.FLOAT64)
         assert m.sample_inputs is not None
         assert len(m.sample_inputs.cases) == 3
 
     def test_n_verify_zero_skips_verification(self, lgb_regressor, regression_data):
         X, _ = regression_data
         m = from_lightgbm(lgb_regressor, X=X, n_verify=0)
-        _assert_std_io(m, task="regression", input_dtype=omle.DataType.FLOAT32)
+        _assert_std_io(m, task="regression", input_dtype=omle.DataType.FLOAT64)
         assert m.verification is None
         assert m.warmup is not None
 
     def test_n_warmup_zero_skips_warmup(self, lgb_regressor, regression_data):
         X, _ = regression_data
         m = from_lightgbm(lgb_regressor, X=X, n_warmup=0)
-        _assert_std_io(m, task="regression", input_dtype=omle.DataType.FLOAT32)
+        _assert_std_io(m, task="regression", input_dtype=omle.DataType.FLOAT64)
         assert m.warmup is None
         assert m.sample_inputs is not None
 
     def test_n_sample_zero_skips_sample_inputs(self, lgb_regressor, regression_data):
         X, _ = regression_data
         m = from_lightgbm(lgb_regressor, X=X, n_sample=0)
-        _assert_std_io(m, task="regression", input_dtype=omle.DataType.FLOAT32)
+        _assert_std_io(m, task="regression", input_dtype=omle.DataType.FLOAT64)
         assert m.sample_inputs is None
 
     def test_custom_n_sample(self, lgb_regressor, regression_data):
         X, _ = regression_data
         m = from_lightgbm(lgb_regressor, X=X, n_sample=3)
-        _assert_std_io(m, task="regression", input_dtype=omle.DataType.FLOAT32)
+        _assert_std_io(m, task="regression", input_dtype=omle.DataType.FLOAT64)
         assert len(m.sample_inputs.cases) == 3
 
     def test_verify_inputs_reference_tensor_entries(self, lgb_binary, binary_data):
         X, _ = binary_data
         m = from_lightgbm(lgb_binary, X=X)
-        _assert_std_io(m, task="binary", input_dtype=omle.DataType.FLOAT32)
+        _assert_std_io(m, task="binary", input_dtype=omle.DataType.FLOAT64)
         entry_ids = {te.id for te in m.tensor_entries}
         case = m.verification.cases[0]
         assert all(r.id in entry_ids for r in case.inputs)
@@ -868,21 +868,21 @@ class TestLGBAuxiliaryData:
     def test_regression_verify_output_name(self, lgb_regressor, regression_data):
         X, _ = regression_data
         m = from_lightgbm(lgb_regressor, X=X)
-        _assert_std_io(m, task="regression", input_dtype=omle.DataType.FLOAT32)
+        _assert_std_io(m, task="regression", input_dtype=omle.DataType.FLOAT64)
         out_names = {te.dense.name for te in m.tensor_entries if te.dense}
         assert "y_pred" in out_names
 
     def test_binary_verify_output_name(self, lgb_binary, binary_data):
         X, _ = binary_data
         m = from_lightgbm(lgb_binary, X=X)
-        _assert_std_io(m, task="binary", input_dtype=omle.DataType.FLOAT32)
+        _assert_std_io(m, task="binary", input_dtype=omle.DataType.FLOAT64)
         out_names = {te.dense.name for te in m.tensor_entries if te.dense}
         assert "y_prob" in out_names
 
     def test_multiclass_verify_output_name(self, lgb_multiclass, multiclass_data):
         X, _ = multiclass_data
         m = from_lightgbm(lgb_multiclass, X=X)
-        _assert_std_io(m, task="multiclass", n_classes=3, input_dtype=omle.DataType.FLOAT32)
+        _assert_std_io(m, task="multiclass", n_classes=3, input_dtype=omle.DataType.FLOAT64)
         assert m.verification is not None
         out_names = {te.dense.name for te in m.tensor_entries if te.dense}
         assert "y_prob" in out_names
@@ -890,13 +890,13 @@ class TestLGBAuxiliaryData:
     def test_warmup_repeat_param(self, lgb_regressor, regression_data):
         X, _ = regression_data
         m = from_lightgbm(lgb_regressor, X=X, n_warmup_repeat=7)
-        _assert_std_io(m, task="regression", input_dtype=omle.DataType.FLOAT32)
+        _assert_std_io(m, task="regression", input_dtype=omle.DataType.FLOAT64)
         assert m.warmup.cases[0].repeat == 7
 
     def test_tolerance_values(self, lgb_regressor, regression_data):
         X, _ = regression_data
         m = from_lightgbm(lgb_regressor, X=X, verify_atol=1e-3, verify_rtol=2e-3)
-        _assert_std_io(m, task="regression", input_dtype=omle.DataType.FLOAT32)
+        _assert_std_io(m, task="regression", input_dtype=omle.DataType.FLOAT64)
         tol = m.verification.tolerance
         assert abs(tol.atol.float_value - 1e-3) < 1e-10
         assert abs(tol.rtol.float_value - 2e-3) < 1e-10
@@ -904,11 +904,11 @@ class TestLGBAuxiliaryData:
     def test_json_roundtrip_preserves_auxiliary(self, lgb_binary, binary_data, tmp_path):
         X, _ = binary_data
         m = from_lightgbm(lgb_binary, X=X, n_verify=2, n_warmup=4, n_sample=2)
-        _assert_std_io(m, task="binary", input_dtype=omle.DataType.FLOAT32)
+        _assert_std_io(m, task="binary", input_dtype=omle.DataType.FLOAT64)
         p = tmp_path / "with_aux.json"
         omle.save_json(m, p)
         loaded = omle.load_json(p)
-        _assert_std_io(loaded, task="binary", input_dtype=omle.DataType.FLOAT32)
+        _assert_std_io(loaded, task="binary", input_dtype=omle.DataType.FLOAT64)
         assert loaded.verification is not None
         assert loaded.warmup is not None
         assert loaded.sample_inputs is not None
@@ -1270,7 +1270,7 @@ class TestLGBCatStringDataFrame:
         m = from_lightgbm(lgb_mixed_cat, X=df)
         input_by_name = {s.name: s for s in m.inputs}
         assert input_by_name["income"].type.dtype == omle.DataType.FLOAT64
-        assert input_by_name["stock"].type.dtype  == omle.DataType.FLOAT32
+        assert input_by_name["stock"].type.dtype  == omle.DataType.FLOAT64
 
     def test_categorical_features_are_string_nominal(self, lgb_mixed_cat, cat_mixed_df):
         df, _, _, _ = cat_mixed_df
@@ -1416,7 +1416,7 @@ class TestLGBNumericMixedDataFrame:
         m = from_lightgbm(lgb_numeric_mixed, X=df)
         input_by_name = {s.name: s for s in m.inputs}
         assert input_by_name["a_int"].type.dtype     == omle.DataType.INT64
-        assert input_by_name["b_float32"].type.dtype == omle.DataType.FLOAT32
+        assert input_by_name["b_float32"].type.dtype == omle.DataType.FLOAT64
         assert input_by_name["c_float64"].type.dtype == omle.DataType.FLOAT64
         assert input_by_name["d_bool"].type.dtype    == omle.DataType.BOOL
 
@@ -1503,7 +1503,7 @@ class TestLGBHomogeneousDataFrame:
         m = from_lightgbm(model, X=df)
         assert len(m.inputs) == 1
         assert m.inputs[0].name == "X"
-        assert m.inputs[0].type.dtype == omle.DataType.FLOAT32
+        assert m.inputs[0].type.dtype == omle.DataType.FLOAT64
         assert m.inputs[0].type.shape == [-1, len(df.columns)]
 
     def test_single_input_spec_f64(self, lgb_homogeneous_f64):
@@ -1563,10 +1563,10 @@ class TestLGBHomogeneousDataFrame:
 
 class TestLGBNumpyInputDtype:
     def test_float32_input_spec_dtype(self, lgb_regressor, regression_data):
-        # float32 numpy → InputSpec should be FLOAT32
+        # The InputSpec is the precision the model computes in: float64 for LightGBM, whatever the data
         X, _ = regression_data  # float32
         m = from_lightgbm(lgb_regressor, X=X)
-        assert m.inputs[0].type.dtype == omle.DataType.FLOAT32
+        assert m.inputs[0].type.dtype == omle.DataType.FLOAT64
 
     def test_float32_feature_dtype_is_float64(self, lgb_regressor, regression_data):
         # LightGBM internal precision is always float64
@@ -1597,7 +1597,7 @@ class TestLGBNumpyInputDtype:
     def test_binary_float32_input_spec(self, lgb_binary, binary_data):
         X, _ = binary_data  # float32
         m = from_lightgbm(lgb_binary, X=X)
-        assert m.inputs[0].type.dtype == omle.DataType.FLOAT32
+        assert m.inputs[0].type.dtype == omle.DataType.FLOAT64
         assert m.model_schema.features[0].type.dtype == omle.DataType.FLOAT64
 
     def test_multiclass_float64_input_spec(self, lgb_multiclass_f64, multiclass_data_f64):

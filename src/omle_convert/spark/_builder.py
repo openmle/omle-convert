@@ -1,7 +1,7 @@
 """Builder: accumulates nodes, tensors, and namespace imports for OMLE models."""
 from __future__ import annotations
 
-from typing import List
+from typing import List, Optional
 
 import numpy as np
 
@@ -20,6 +20,12 @@ class Builder:
         self._namespaces: set = set()
         self.n_classes: int = 0   # set by multiclass loaders; 0 = unknown/binary
         self.n_features: int = -1  # set by estimator loaders; -1 = unknown
+        # The pipeline's estimator node, once loaded. Stages after it (such as
+        # IndexToString) add nodes, so the estimator is no longer nodes[-1].
+        self.estimator_node: Optional[omle.Node] = None
+        # Tensors Spark would tag as nominal (StringIndexer outputs): tensor name
+        # → number of categories. Interaction one-hot encodes those inputs.
+        self.nominal_sizes: dict = {}
 
     def unique_name(self, base: str) -> str:
         name, i = base, 0
@@ -74,7 +80,10 @@ class Builder:
             id=name,
             dense=omle.Tensor(
                 name=name,
-                type=omle.TensorType(dtype=omle.DataType.INT64, shape=[len(data)]),
+                # The array's own shape: [len(data)] gave a matrix its row
+                # count alone, so the runtime read the wrong number of values.
+                type=omle.TensorType(dtype=omle.DataType.INT64,
+                                     shape=list(data.shape) if data.ndim > 1 else [data.size]),
                 int64_data=data.ravel().astype(np.int64).tolist(),
             ),
         ))
@@ -151,10 +160,13 @@ class Builder:
     def int_tensor_attr(self, attr_name: str, base_name: str, data: np.ndarray) -> omle.Attribute:
         """INT64 Attribute: inline tensor if ≤ threshold elements, tensor_ref otherwise."""
         arr = data.ravel().astype(np.int64)
+        # Keep a matrix's shape (PolynomialFeatures' powers are [n_terms,
+        # n_features]); flattening it made the runtime read one long row.
+        shape = list(data.shape) if data.ndim > 1 else [len(arr)]
         if arr.size <= _inline_threshold():
             return omle.Attribute(name=attr_name, tensor=omle.Tensor(
                 name=attr_name,
-                type=omle.TensorType(dtype=omle.DataType.INT64, shape=[len(arr)]),
+                type=omle.TensorType(dtype=omle.DataType.INT64, shape=shape),
                 int64_data=arr.tolist(),
             ))
         name = self.add_int_tensor(base_name, data)
@@ -182,9 +194,9 @@ class Builder:
         model_schema: "omle.ModelSchema | None" = None,
         framework_version: str = "",
     ) -> omle.OMLEModel:
-        from .._common import make_metadata
+        from .._common import _namespace_version, make_metadata
         operator_imports = [
-            omle.NamespaceImport(namespace=ns, version="0.1")
+            omle.NamespaceImport(namespace=ns, version=_namespace_version(ns))
             for ns in sorted(self._namespaces)
         ]
         return omle.OMLEModel(

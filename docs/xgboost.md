@@ -32,11 +32,13 @@ Split direction: XGBoost uses `< threshold` (go to `yes` branch). Missing values
 
 ## Input and feature dtypes
 
+An `InputSpec`'s dtype is the precision the model computes in (the OMLE numeric precision rule: a consumer converts supplied data to it), so floating-point inputs are declared at XGBoost's own precision, `FLOAT32`, whatever the sample data's dtype. Integer, boolean and string columns keep their types.
+
 | Scenario | `InputSpec.type.dtype` | `Feature.type.dtype` (floats) |
 |---|---|---|
 | numpy `float32` array | `FLOAT32` | `FLOAT32` |
-| numpy `float64` array | `FLOAT64` | `FLOAT32` |
-| DataFrame with mixed column dtypes | each column's actual dtype | `FLOAT32` (float columns only) |
+| numpy `float64` array | `FLOAT32` (XGBoost casts to float32) | `FLOAT32` |
+| DataFrame with mixed column dtypes | float columns `FLOAT32`; other columns their own dtype | `FLOAT32` (float columns only) |
 | no `X` — model has categorical features | per-column specs; categorical → `INT64`, numeric → `FLOAT32` | `FLOAT32` |
 | no `X` — pure-numeric model | single `X` matrix at `FLOAT32` | `FLOAT32` |
 
@@ -50,7 +52,7 @@ XGBoost accepts DataFrames directly (no `Pipeline` needed) when all columns are 
 
 | Column dtype | Handling |
 |---|---|
-| `int`, `float32`, `float64`, `bool` | Passed directly; each column dtype preserved in `InputSpec` |
+| `int`, `float32`, `float64`, `bool` | Passed directly; float columns are declared `FLOAT32` in `InputSpec` (the framework's precision), `int` and `bool` columns keep their dtype |
 | `pandas.CategoricalDtype` (string) | A `LabelEncoder` node is prepended per column; categories stored as tensor entries and mapped to integer codes |
 | raw `object` (string) | Raises `ValueError` — convert to `CategoricalDtype` first |
 

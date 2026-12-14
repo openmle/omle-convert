@@ -66,6 +66,8 @@ dev = [
     # which pyarrow 21+ (a core dependency) refuses to import with.
     "catboost>=1.2.8; python_version < '3.15'",
     "category_encoders>=2.6.4",
+    # Association rules for from_mlxtend_rules; its tests importorskip it.
+    "mlxtend>=0.23",
     "pyspark>=3.5",
     "synapseml",
     # The numerical verification tests load converted models into the real

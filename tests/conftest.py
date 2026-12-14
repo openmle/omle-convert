@@ -618,3 +618,34 @@ def mixed_df():
                     np.where(df["segment"] == "high", 2, 3)))
 
     return df, y_regression, y_binary, y_multiclass
+
+
+def _runtime_has_precision_fixes() -> bool:
+    """omle-runtime 0.5.4 reads FLOAT64 constants at full width (0.5.3 read a
+    float32 copy). Probe rather than check a version, so a local build counts."""
+    import numpy as np
+    pytest.importorskip("omle_runtime")
+    pytest.importorskip("sklearn")
+    from sklearn.linear_model import LinearRegression
+    from sklearn.pipeline import make_pipeline
+    from sklearn.preprocessing import MinMaxScaler
+    X = np.array([[0.1], [0.7], [1.0 / 3.0]])     # 0.1 and 0.6 are not float32 values
+    pipe = make_pipeline(MinMaxScaler(), LinearRegression()).fit(X, X.ravel())
+    try:
+        import omle_runtime as omr
+
+        from omle.proto.convert import ir_to_proto
+        from omle_convert import from_sklearn
+        got = np.asarray(omr.load_bytes(ir_to_proto(from_sklearn(pipe)).SerializeToString())
+                         .predict(X), float).ravel()
+    except Exception:
+        return False
+    return bool(np.max(np.abs(got - pipe.predict(X))) < 1e-14)
+
+
+@pytest.fixture
+def precision_runtime():
+    """Skip unless omle-runtime 0.5.4: full-width constants, model precision,
+    the GaussianMixture covariances the spec defines."""
+    if not _runtime_has_precision_fixes():
+        pytest.skip("needs omle-runtime 0.5.4 (full-width constants, model precision)")

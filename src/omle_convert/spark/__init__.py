@@ -79,7 +79,9 @@ def from_spark(
         (e.g. ``"© 2025 Acme Corp"``).
     """
     meta = _read_metadata(spark_save_path)
-    if _short_class(meta.get("class", "")) == "PipelineModel":
+    # RFormulaModel and ALSModel convert as pipelines of their own (see
+    # _AS_OWN_PIPELINE).
+    if _short_class(meta.get("class", "")) in ("PipelineModel", "RFormulaModel", "ALSModel"):
         return from_saved_pipeline(
             spark_save_path,
             feature_names=feature_names,

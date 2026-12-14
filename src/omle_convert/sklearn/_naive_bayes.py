@@ -34,8 +34,9 @@ def _convert_naive_bayes(estimator, input_name, task: TaskType, n_classes: int, 
         class_log_prior = np.log(np.asarray(estimator.class_prior_, dtype=np.float64))
 
     if cls_name == "GaussianNB":
-        var_eps: Optional[float] = float(estimator.var_smoothing) \
-            if hasattr(estimator, "var_smoothing") else None
+        # var_ already includes the smoothing (epsilon_, var_smoothing times the
+        # largest feature variance, added at fit), so no variance_epsilon:
+        # the spec adds one to every variance, which would smooth twice.
         impl = NaiveBayes(
             task_type=task,
             class_log_priors=builder.body_tensor_value("nb_class_log_priors", class_log_prior),
@@ -44,7 +45,6 @@ def _convert_naive_bayes(estimator, input_name, task: TaskType, n_classes: int, 
                                                 np.asarray(estimator.theta_, dtype=np.float64)),
                 variances=builder.body_tensor_value("nb_variances",
                                                     np.asarray(estimator.var_, dtype=np.float64)),
-                variance_epsilon=Scalar(double_value=var_eps) if var_eps is not None else None,
             ),
         )
 

@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
+import omle
 from omle.ir.bodies import Tree
 from omle.ir.enums import TreeNodeKind, TreeSplitOp
 
@@ -15,6 +16,23 @@ if TYPE_CHECKING:
 # sklearn internal sentinel value for leaf nodes
 _TREE_LEAF = -1
 
+
+
+def float32_thresholds(thresholds) -> np.ndarray:
+    """scikit-learn's thresholds as float32, each the largest float32 <= it.
+
+    scikit-learn casts X to float32 before a tree compares it with a float64
+    threshold t. For a float32 value x, x <= t exactly when x <= t32, the
+    largest float32 not above t, so storing t32 as a FLOAT32 threshold makes
+    the runtime round the features to float32 and compare as scikit-learn
+    does. Comparing float64 features with t instead disagrees for values that
+    float32 rounding moves across t.
+    """
+    t = np.asarray(thresholds, dtype=np.float64)
+    t32 = t.astype(np.float32)
+    over = t32.astype(np.float64) > t
+    t32[over] = np.nextafter(t32[over], np.float32(-np.inf))
+    return t32
 
 def cls_prob(v: np.ndarray, k: int) -> float:
     """Normalised probability of class *k* from a raw sklearn leaf value array."""
@@ -90,12 +108,15 @@ def parse_dt_tree(tree_, leaf_fn, builder: "Builder | None" = None) -> Tree:
             leaf_value.append(0.0)
 
     if builder is not None:
-        st_tv = builder.body_tensor_value("split_threshold", np.array(split_threshold))
+        st_tv = builder.body_tensor_value("split_threshold", float32_thresholds(split_threshold),
+                                          dtype=omle.DataType.FLOAT32)
         lv_tv = builder.body_tensor_value("leaf_value", np.array(leaf_value))
     else:
         from omle.ir.tensor import Tensor
         from omle.ir.types import TensorValue
-        st_tv = TensorValue.of_tensor(Tensor(float64_data=split_threshold))
+        st_tv = TensorValue.of_tensor(Tensor(
+            type=omle.TensorType(dtype=omle.DataType.FLOAT32, shape=[len(split_threshold)]),
+            float32_data=float32_thresholds(split_threshold).tolist()))
         lv_tv = TensorValue.of_tensor(Tensor(float64_data=leaf_value))
 
     return Tree(
@@ -177,12 +198,15 @@ def parse_dt_tree_multiclass(tree_, n_classes: int, builder: "Builder | None" = 
             leaf_vector_index.append(0)
 
     if builder is not None:
-        st_tv = builder.body_tensor_value("split_threshold", np.array(split_threshold))
+        st_tv = builder.body_tensor_value("split_threshold", float32_thresholds(split_threshold),
+                                          dtype=omle.DataType.FLOAT32)
         lv_tv = builder.body_tensor_value("leaf_vector", np.array(leaf_vector))
     else:
         from omle.ir.tensor import Tensor
         from omle.ir.types import TensorValue
-        st_tv = TensorValue.of_tensor(Tensor(float64_data=split_threshold))
+        st_tv = TensorValue.of_tensor(Tensor(
+            type=omle.TensorType(dtype=omle.DataType.FLOAT32, shape=[len(split_threshold)]),
+            float32_data=float32_thresholds(split_threshold).tolist()))
         lv_tv = TensorValue.of_tensor(Tensor(float64_data=leaf_vector))
 
     return Tree(
@@ -284,6 +308,7 @@ def parse_histgb_nodes(nodes, builder: "Builder | None" = None) -> Tree:
             leaf_value.append(0.0)
 
     if builder is not None:
+        # HistGradientBoosting compares float64 X with float64 thresholds.
         st_tv = builder.body_tensor_value("split_threshold", np.array(split_threshold))
         lv_tv = builder.body_tensor_value("leaf_value", np.array(leaf_value))
     else:

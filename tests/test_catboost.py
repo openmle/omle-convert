@@ -589,8 +589,8 @@ class TestCatBoostNumpyInputDtype:
     def test_float64_input_spec_dtype(self, cb_regressor_f64, regression_data_f64):
         X, _ = regression_data_f64  # float64
         m = from_catboost(cb_regressor_f64, X=X)
-        _assert_std_io(m, task="regression", input_dtype=omle.DataType.FLOAT64)
-        assert m.inputs[0].type.dtype == omle.DataType.FLOAT64
+        _assert_std_io(m, task="regression", input_dtype=omle.DataType.FLOAT32)
+        assert m.inputs[0].type.dtype == omle.DataType.FLOAT32
 
     def test_no_X_uses_float32(self, cb_regressor):
         m = from_catboost(cb_regressor)
@@ -600,8 +600,8 @@ class TestCatBoostNumpyInputDtype:
     def test_binary_float64_input_spec(self, cb_binary_f64, binary_data_f64):
         X, _ = binary_data_f64
         m = from_catboost(cb_binary_f64, X=X)
-        _assert_std_io(m, task="binary", n_classes=2, input_dtype=omle.DataType.FLOAT64)
-        assert m.inputs[0].type.dtype == omle.DataType.FLOAT64
+        _assert_std_io(m, task="binary", n_classes=2, input_dtype=omle.DataType.FLOAT32)
+        assert m.inputs[0].type.dtype == omle.DataType.FLOAT32
 
     def test_multiclass_float32_input_spec(self, cb_multiclass, multiclass_data):
         X, _ = multiclass_data  # float32
@@ -1326,7 +1326,7 @@ class TestCatBoostHomogeneousDataFrame:
         m = from_catboost(model, X=df)
         assert len(m.inputs) == 1
         assert m.inputs[0].name == "X"
-        assert m.inputs[0].type.dtype == omle.DataType.FLOAT64
+        assert m.inputs[0].type.dtype == omle.DataType.FLOAT32
         assert m.inputs[0].type.shape == [-1, len(df.columns)]
 
     def test_features_name_range_f32(self, cb_homogeneous_f32):

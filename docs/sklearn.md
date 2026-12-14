@@ -43,8 +43,8 @@
 | `SGDClassifier` / `PassiveAggressiveClassifier` / `Perceptron` | Binary, Multiclass | `Linear` | |
 | `KMeans` | Clustering | `Clustering` (prototype) | `cluster_centers_`; Euclidean distance |
 | `MiniBatchKMeans` | Clustering | `Clustering` (prototype) | |
-| `GaussianMixture` | Clustering | `Clustering` (gaussian_mixture) | Supports `full`, `tied`, `diag`, `spherical` covariance types |
-| `GaussianNB` | Binary, Multiclass | `NaiveBayes` (gaussian) | Stores `theta_` / `var_`; `var_smoothing` as `variance_epsilon` |
+| `GaussianMixture` | Clustering | `Clustering` (gaussian_mixture) | `full`, `tied`, `diag`, `spherical`; `covariances` as the covariances, plus `precisions_cholesky_` for full and tied. `predict` and `predict_proba` (the Clustering scores output) match to float precision |
+| `GaussianNB` | Binary, Multiclass | `NaiveBayes` (gaussian) | Stores `theta_` / `var_`; `var_` already includes the smoothing, so no `variance_epsilon` (setting it smoothed twice) |
 | `MultinomialNB` | Binary, Multiclass | `NaiveBayes` (multinomial) | |
 | `ComplementNB` | Binary, Multiclass | `NaiveBayes` (multinomial) | Same log-prob structure as MultinomialNB |
 | `BernoulliNB` | Binary, Multiclass | `NaiveBayes` (bernoulli) | `binarize` threshold preserved |
@@ -83,6 +83,15 @@
 |---|---|
 | `XGBClassifier` / `XGBRegressor` | `FLOAT32` (XGBoost converts all inputs to float32 internally) |
 | All other sklearn estimators (trees, forests, GB, HGB, linear, SVM, MLP, KNN, NB, clustering) | `FLOAT64` (sklearn stores thresholds and leaf values as float64) |
+
+`InputSpec.type.dtype` is the precision the converted model computes in (a
+runtime converts supplied data to it), so it follows the same rule rather than
+the dtype of `X`: `FLOAT64`, except a bare XGBoost or CatBoost estimator, which
+is `FLOAT32`. Behind preprocessing it is `FLOAT64`; a booster there still
+compares in float32 because its thresholds are stored as float32. scikit-learn's
+own trees (DecisionTree, RandomForest, ExtraTrees, GradientBoosting,
+IsolationForest) cast X to float32 before comparing, so their thresholds are
+stored as float32 too, each rounded down, which makes the comparison exact.
 
 ## Per-column inputs (DataFrame)
 
@@ -131,10 +140,10 @@ These match the model-level `OutputSpec` types. The test suite verifies the cont
 | `MinMaxScaler` | `MinMaxScaler` | Stores `data_min_`, `data_max_` (= `data_range_`); `feature_range` as float attrs |
 | `RobustScaler` | `RobustScaler` | Falls back to zero center / unit scale when `with_centering/scaling=False` |
 | `MaxAbsScaler` | `MaxAbsScaler` | |
-| `Normalizer` | `Normalizer` | `norm` attribute stored as string (`l1`, `l2`, `max`) |
-| `SimpleImputer` | `Imputer` | `statistics_` stored as `fill_tensor` |
+| `Normalizer` | `Normalizer` | `norm` (`l1`, `l2`, `max`); `zero_threshold` = 10·eps, below which scikit-learn leaves a row unchanged |
+| `SimpleImputer` | `Imputer` (→ `TakeSlots`) (→ `MissingIndicator` + `Concat`) | `statistics_` stored as `fill_tensor`. A column with no value at fit time is dropped, as scikit-learn drops it, unless `keep_empty_features` or the constant strategy; `add_indicator=True` appends the fitted `indicator_`'s columns |
 | `Binarizer` | `Binarizer` | `threshold` stored as float attr |
-| `PCA` | `Linear` | `components_` as `(n_components, n_features)` coefficient tensor; intercept `= −mean_ @ components_.T` |
+| `PCA` | `Linear` | `components_` as `(n_components, n_features)` coefficient tensor, divided by `sqrt(explained_variance_)` when `whiten=True`; intercept `= −mean_ @ components.T` |
 | `OneHotEncoder` | `OneHotEncoder` + `Concat` | One node per feature column when `n_features > 1` |
 | `OrdinalEncoder` | `OrdinalEncoder` + `Concat` | One node per feature column when `n_features > 1`; categories stored as tensor entries (string + INT64 offsets) |
 | `ColumnTransformer` | `TakeSlots` + sub-transformer + `Concat` | Recurses into each named sub-transformer; `"drop"` groups skipped |
@@ -154,12 +163,12 @@ These match the model-level `OutputSpec` types. The test suite verifies the cont
 | `TruncatedSVD` | `TruncatedSVD` | `components_` [K, D] as tensor ref |
 | `FastICA` | `FastICA` | `components_` as tensor ref; when `whiten=True` also stores `mean_` and `whitening_` |
 | `FactorAnalysis` | `FactorAnalysis` | `mean_`, `components_`, and `noise_variance_` as tensor refs |
-| `KernelPCA` | `KernelPCA` | `X_fit_` as `fit_samples`; `eigenvectors_ / sqrt(eigenvalues_)` as `dual_components`; `gamma_`, `degree`, `coef0` as attrs; kernel centerer stats stored when present |
-| `SparsePCA` | `SparsePCA` | `components_` as tensor ref; `mean_` included when present |
-| `NMF` | `NMF` | `components_` [K, D] as tensor ref |
-| `LatentDirichletAllocation` | `LatentDirichletAllocation` | `components_` as tensor ref; `doc_topic_prior_` and `topic_word_prior_` as float attrs |
+| `KernelPCA` | `KernelPCA` | `X_fit_` as `fit_samples`; `eigenvectors_ / sqrt(eigenvalues_)` (zero for zero eigenvalues) as `dual_components`, shaped `(n_components, n_train)`; `gamma_`, `degree`, `coef0` as attrs; kernel centerer stats stored when present. Kernels: `linear`, `poly`, `rbf`, `sigmoid`, `cosine` and `precomputed` (the input is then the kernel rows against the training samples); a callable kernel does not convert |
+| `SparsePCA` | `Linear` | scikit-learn's ridge-regression transform as the fixed linear map `(X − mean_) Cᵀ (C Cᵀ + ridge_alpha I)⁻¹` |
+| `NMF` / `MiniBatchNMF` | `NMF` | `components_`; `l1_reg`, `l2_reg` from `alpha_W`, `l1_ratio` and n_features. The operator gives each row's exact non-negative least-squares code; scikit-learn stops at `tol`, measured over the whole batch, so it matches when run to convergence. Only the Frobenius loss converts (`beta_loss` KL or IS raises `NotImplementedError`) |
+| `LatentDirichletAllocation` | `LatentDirichletAllocation` | `components_` as tensor ref; `doc_topic_prior_`, `topic_word_prior_`, `max_doc_update_iter` and `mean_change_tol` as attrs, and `digamma='scikit-learn'`, its own psi, so the transform matches to float precision. omle-runtime 0.5.4 runs sklearn's transform exactly; earlier runtimes approximated it |
 | `MissingIndicator` | `MissingIndicator` | `features_mode` attr; `feature_indices` INT tensor ref when `features='missing-only'`; `error_on_new` bool attr |
-| `KNNImputer` | `KNNImputer` | `_fit_X` as `train_features` tensor ref; `n_neighbors`, `weights`, `metric`, `keep_empty_features` as attrs |
+| `KNNImputer` | `KNNImputer` (→ `TakeSlots`) (→ `MissingIndicator` + `Concat`) | `_fit_X` as `train_features`; `n_neighbors`, `weights`, `metric`, `keep_empty_features` (an empty column imputes 0, or is dropped without it), `add_indicator` as for `SimpleImputer`, and `distance_formula='expanded'`, scikit-learn's nan_euclidean formula. Neighbours are chosen per missing column among the rows that have it. With `weights='distance'` results agree to about 1e-9: scikit-learn's distances cancel, with rounding that depends on its BLAS, and its own output moves by about 6e-9 when the feature columns are merely reordered. Uniform weights are exact |
 
 ### `category_encoders` package
 
@@ -194,6 +203,8 @@ is not supported.
 
 Multi-feature transforms use `TakeSlots` per column → `Derive` → `Concat`.
 
+Where numpy returns `-inf` or `nan`, the functions return null (NaN) as the spec defines them: `log`, `log2` and `log10` of 0 or less, and `sqrt` of a negative number.
+
 ## Feature selection (inside `Pipeline` or `ColumnTransformer`)
 
 All sklearn feature selectors are converted to a single `TakeSlots` node (`omle.core`) using `get_support(indices=True)` to determine which feature columns to keep.
@@ -213,25 +224,29 @@ All sklearn feature selectors are converted to a single `TakeSlots` node (`omle.
 
 ## Text transformers (inside `Pipeline` or `ColumnTransformer`)
 
-All text transformers emit nodes in the `omle.text` domain.
+Each vectorizer lowers to the steps scikit-learn runs, in its order, and the converted model reproduces `transform` to float precision, Unicode text included (tested against scikit-learn with accented, CJK and combining-mark text).
 
 | Class | Emitted node chain | Notes |
 |---|---|---|
-| `CountVectorizer` | `[RegexTokenizer]` → `[StopWordsRemover]` → `[NGram]` → `CountVectorizer` | `RegexTokenizer` skipped for `analyzer='char'`/`'char_wb'`; `StopWordsRemover` skipped when `stop_words` not set; `NGram` skipped when `ngram_range=(1,1)` |
-| `TfidfTransformer` | `TfIdfTransformer` | IDF weights stored as a float64 tensor ref |
-| `TfidfVectorizer` | `[RegexTokenizer]` → `[StopWordsRemover]` → `[NGram]` → `CountVectorizer` → `TfIdfTransformer` | Combines `CountVectorizer` chain with `TfIdfTransformer` in one converter |
-| `HashingVectorizer` | `[RegexTokenizer]` → `[NGram]` → `HashingVectorizer` | No vocabulary tensor; `num_features`, `binary`, `alternate_sign` stored as attrs |
+| `CountVectorizer` | `RegexTokenizer` → [`StopWordsRemover`] → [`NGram`] → `CountVectorizer` | the tokenizer's `lowercase` attribute is the vectorizer's (full Unicode, as `str.lower`); stop words from `get_stop_words()`, compared exactly; `NGram` when `ngram_range` is not `(1, 1)` |
+| `TfidfTransformer` | [`Derive`] → [`TfIdfTransformer`] → [`Normalizer`] | `Derive` computes `1 + ln(tf)` when `sublinear_tf`; `TfIdfTransformer` when `use_idf`; `Normalizer` (`omle.feature`) for `norm='l1'`/`'l2'` |
+| `TfidfVectorizer` | the `CountVectorizer` chain, then the `TfidfTransformer` chain | |
+| `HashingVectorizer` | `RegexTokenizer` → [`StopWordsRemover`] → [`NGram`] → `HashingVectorizer` → [`Normalizer`] | `murmurhash3`, `seed=0`, `index_rule='abs_mod'`: scikit-learn's buckets; `alternate_sign`, `binary`; `norm` as a `Normalizer` |
 
 ### Text node attributes
 
 | Node | Key attributes |
 |---|---|
-| `RegexTokenizer` | `pattern` — the `token_pattern` from the vectorizer (default `(?u)\b\w\w+\b`); `gaps=true` |
-| `StopWordsRemover` | `stop_words` — tensor ref to a STRING tensor of sorted stop word strings |
-| `NGram` | `n_max` (int), `n_min` (int, omitted when 1) |
-| `CountVectorizer` | `vocabulary` — tensor ref to a STRING tensor ordered by vocabulary index; `binary` (bool) |
-| `TfIdfTransformer` | `idf` — tensor ref to a float64 tensor of per-term IDF weights |
-| `HashingVectorizer` | `num_features` (int), `binary` (bool), `alternate_sign` (bool) |
+| `RegexTokenizer` | `pattern`: the `token_pattern`, with `(?u)` added when absent (a Python pattern is Unicode by default); `gaps=false`; `lowercase` |
+| `StopWordsRemover` | `stop_words`: STRING tensor of the sorted stop words; `case_sensitive=true` |
+| `NGram` | `n_min`, `n_max` |
+| `CountVectorizer` | `vocabulary`: STRING tensor ordered by vocabulary index; `binary`; `output_dtype=FLOAT64` |
+| `TfIdfTransformer` | `idf`: float64 tensor of per-term IDF weights |
+| `HashingVectorizer` | `num_features`, `binary`, `alternate_sign`, `hash_function='murmurhash3'`, `seed=0`, `index_rule='abs_mod'`, `output_dtype=FLOAT64` |
+
+The runtime matches `(?u)` word-run patterns, `\w+`-style with an optional `\b` on each side (the default `(?u)\b\w\w+\b` among them), with Python's Unicode word characters. Any other pattern runs with ASCII character classes, and the converter warns when it uses `\w`, `\b`, `\d` or `\s`: tokens of non-ASCII text can then differ. Final-sigma lowercasing (Σ at the end of a word becomes ς in Python) is not reproduced.
+
+Refused with `NotImplementedError`, because no OMLE operator computes them: `analyzer='char'`/`'char_wb'` or a callable analyzer, a custom `preprocessor` or `tokenizer`, `strip_accents`, a `token_pattern` with a capturing group, and `input='file'`/`'filename'`.
 
 ## Not supported
 

@@ -534,7 +534,8 @@ class TestTransformers:
         m = from_spark_live(t, dataset=binary_df)
         assert any(n.op == "Normalizer" for n in m.nodes)
         node = next(n for n in m.nodes if n.op == "Normalizer")
-        assert any(a.name == "p" for a in node.attributes)
+        # p = 1, 2, infinity are the operator's named norms; other p as p.
+        assert {a.name: a.s for a in node.attributes}.get("norm") == "l2"
         assert m.inputs[0].name == "features"
         assert m.inputs[0].type.dtype == omle.DataType.FLOAT64
         assert m.inputs[0].type.shape == [-1, 3]

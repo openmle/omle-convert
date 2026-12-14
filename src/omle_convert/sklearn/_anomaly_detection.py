@@ -41,7 +41,7 @@ from omle.ir.enums import TaskType as IRTaskType
 from omle.ir.types import Scalar, TensorValue
 
 from ._builder import Builder, _node_inputs
-from ._trees import _TREE_LEAF
+from ._trees import _TREE_LEAF, float32_thresholds
 
 _ANOMALY_DETECTION_CLASSES: frozenset[str] = frozenset({
     "IsolationForest", "LocalOutlierFactor", "EllipticEnvelope",
@@ -137,11 +137,15 @@ def _parse_iforest_tree(tree_, builder=None) -> Tree:
             leaf_value.append(0.0)
 
     if builder is not None:
-        st_tv = builder.body_tensor_value("split_threshold", np.array(split_threshold))
+        # IsolationForest casts X to float32, as the other sklearn trees do.
+        st_tv = builder.body_tensor_value("split_threshold", float32_thresholds(split_threshold),
+                                          dtype=omle.DataType.FLOAT32)
         lv_tv = builder.body_tensor_value("leaf_value", np.array(leaf_value))
     else:
         from omle.ir.tensor import Tensor
-        st_tv = TensorValue.of_tensor(Tensor(float64_data=split_threshold))
+        st_tv = TensorValue.of_tensor(Tensor(
+            type=omle.TensorType(dtype=omle.DataType.FLOAT32, shape=[len(split_threshold)]),
+            float32_data=float32_thresholds(split_threshold).tolist()))
         lv_tv = TensorValue.of_tensor(Tensor(float64_data=leaf_value))
 
     return Tree(
