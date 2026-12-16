@@ -349,8 +349,12 @@ def titanic_pipeline():
     from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
     try:
-        X, y = fetch_openml("titanic", version=1, as_frame=True, return_X_y=True)
-    except Exception as exc:  # network down, OpenML outage, no cache
+        # liac-arff: the default pandas parser of scikit-learn 1.9 fails under
+        # pandas 3, which reads some ARFF categories as integers that its
+        # quote stripping expects as strings.
+        X, y = fetch_openml("titanic", version=1, as_frame=True, return_X_y=True,
+                            parser="liac-arff")
+    except OSError as exc:  # network down, OpenML outage, certificates (URLError)
         pytest.skip(f"titanic could not be fetched from OpenML: {exc}")
 
     numeric_transformer = Pipeline(steps=[

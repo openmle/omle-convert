@@ -1054,7 +1054,7 @@ def _categorical_graph(model_json: dict, feat_names: list[str], df, categories):
             imputed = f"{col}_catboost_nan_high"
             if not any(nd.name == imputed for nd in nodes):
                 nodes.append(omle.Node(
-                    name=imputed, domain="omle.feature", op="SimpleImputer",
+                    name=imputed, domain="omle.feature", op="Imputer",
                     inputs=[omle.NodeInput(name=source)],
                     outputs=[omle.NodeOutput(name=imputed)],
                     attributes=[omle.Attribute(name="fill_value", f64=float("inf"))],

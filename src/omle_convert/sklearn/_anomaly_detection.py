@@ -56,6 +56,19 @@ _SVM_KERNELS = {
 }
 
 
+def anomaly_outputs() -> list:
+    """The omle.ml/AnomalyDetection contract, as scikit-learn's methods:
+    anomaly_score (score_samples), decision_value (decision_function, the
+    score less offset_) and prediction (predict: +1 inlier, -1 outlier)."""
+    f64 = omle.TensorType(dtype=omle.DataType.FLOAT64, shape=[-1])
+    return [
+        omle.NodeOutput(name="anomaly_score", role=omle.OutputRole.SCORE, type=f64),
+        omle.NodeOutput(name="decision_value", role=omle.OutputRole.SCORE, type=f64),
+        omle.NodeOutput(name="prediction", role=omle.OutputRole.PREDICTION,
+                        type=omle.TensorType(dtype=omle.DataType.INT64, shape=[-1])),
+    ]
+
+
 def _avg_path_length(n: int) -> float:
     """Expected path length of an unsuccessful BST search (sklearn 1.6+ convention).
 
@@ -173,8 +186,7 @@ def _convert_isolation_forest(estimator, input_name, builder: Builder) -> None:
         domain="omle.ml",
         op="AnomalyDetection",
         inputs=_node_inputs(input_name),
-        outputs=[omle.NodeOutput(name="anomaly_score", role=omle.OutputRole.SCORE,
-                                    type=omle.TensorType(dtype=omle.DataType.FLOAT64, shape=[-1]))],
+        outputs=anomaly_outputs(),
         anomaly_detection=AnomalyDetection(
             task_type=IRTaskType.ANOMALY_DETECTION,
             mode=DetectionMode.OUTLIER_DETECTION,
@@ -196,11 +208,14 @@ def _convert_local_outlier_factor(estimator, input_name, builder: Builder) -> No
             "applied to new data. Fit with novelty=True to convert."
         )
 
-    fit_X = np.asarray(estimator._fit_X, dtype=np.float64)
-
-    metric = getattr(estimator, "metric", "minkowski")
-    raw_params = getattr(estimator, "effective_metric_params_", {}) or {}
-    metric_params = {str(k): str(v) for k, v in raw_params.items()}
+    from ._neighbors import in_metric_space, metric_space
+    metric, p, a = metric_space(estimator, "LocalOutlierFactor")
+    if metric not in ("euclidean", "manhattan", "minkowski"):
+        raise NotImplementedError(f"LocalOutlierFactor with metric={metric!r}: the "
+                                  "AnomalyDetection operator computes minkowski distances")
+    input_name, fit_X = in_metric_space(builder, "lof", input_name,
+                                        np.asarray(estimator._fit_X, dtype=np.float64), a)
+    metric_params = {"p": repr(p)} if metric == "minkowski" else {}
     n_neighbors = int(getattr(estimator, "n_neighbors_", estimator.n_neighbors))
     offset = Scalar(double_value=float(estimator.offset_))
 
@@ -209,8 +224,7 @@ def _convert_local_outlier_factor(estimator, input_name, builder: Builder) -> No
         domain="omle.ml",
         op="AnomalyDetection",
         inputs=_node_inputs(input_name),
-        outputs=[omle.NodeOutput(name="anomaly_score", role=omle.OutputRole.SCORE,
-                                    type=omle.TensorType(dtype=omle.DataType.FLOAT64, shape=[-1]))],
+        outputs=anomaly_outputs(),
         anomaly_detection=AnomalyDetection(
             task_type=IRTaskType.ANOMALY_DETECTION,
             mode=DetectionMode.NOVELTY_DETECTION,
@@ -238,8 +252,7 @@ def _convert_elliptic_envelope(estimator, input_name, builder: Builder) -> None:
         domain="omle.ml",
         op="AnomalyDetection",
         inputs=_node_inputs(input_name),
-        outputs=[omle.NodeOutput(name="anomaly_score", role=omle.OutputRole.SCORE,
-                                    type=omle.TensorType(dtype=omle.DataType.FLOAT64, shape=[-1]))],
+        outputs=anomaly_outputs(),
         anomaly_detection=AnomalyDetection(
             task_type=IRTaskType.ANOMALY_DETECTION,
             mode=DetectionMode.NOVELTY_DETECTION,
@@ -299,8 +312,7 @@ def _convert_one_class_svm(estimator, input_name, builder: Builder) -> None:
         domain="omle.ml",
         op="AnomalyDetection",
         inputs=_node_inputs(input_name),
-        outputs=[omle.NodeOutput(name="anomaly_score", role=omle.OutputRole.SCORE,
-                                    type=omle.TensorType(dtype=omle.DataType.FLOAT64, shape=[-1]))],
+        outputs=anomaly_outputs(),
         anomaly_detection=AnomalyDetection(
             task_type=IRTaskType.ANOMALY_DETECTION,
             mode=DetectionMode.NOVELTY_DETECTION,
@@ -329,8 +341,7 @@ def _convert_sgd_one_class_svm(estimator, input_name, builder: Builder) -> None:
         domain="omle.ml",
         op="AnomalyDetection",
         inputs=_node_inputs(input_name),
-        outputs=[omle.NodeOutput(name="anomaly_score", role=omle.OutputRole.SCORE,
-                                    type=omle.TensorType(dtype=omle.DataType.FLOAT64, shape=[-1]))],
+        outputs=anomaly_outputs(),
         anomaly_detection=AnomalyDetection(
             task_type=IRTaskType.ANOMALY_DETECTION,
             mode=DetectionMode.NOVELTY_DETECTION,

@@ -18,6 +18,8 @@ from ._decomposition import (
 )
 from ._estimators import cls_snake
 from ._impute import _imputer, _knn_imputer, _missing_indicator
+from ._more import MORE_TRANSFORMERS
+from ._neighbor_graphs import NEIGHBOR_TRANSFORMERS
 from ._pipeline import _feature_union, _pipeline_as_transformer
 from ._preprocessing import (
     _binarizer,
@@ -83,6 +85,7 @@ _TRANSFORMER_SHORT_ALIAS: dict[str, str] = {
     "SelectFdr":                 "sfdr",
     "SelectFpr":                 "sfpr",
     "SelectFwe":                 "sfwe",
+    "GenericUnivariateSelect":   "gus",
     "VarianceThreshold":         "var_thresh",
     "SelectFromModel":           "sfm",
     "RFE":                       "rfe",
@@ -131,8 +134,12 @@ _DISPATCH = {
     "SplineTransformer": _spline_transformer,
     "PolynomialFeatures":    _polynomial_features,
     "MultiLabelBinarizer":   _multi_label_binarizer,
+    "IncrementalPCA":         _pca,
+    "MiniBatchSparsePCA":     _sparse_pca,
     **_TEXT_DISPATCH,
     **_SELECTION_DISPATCH,
+    **MORE_TRANSFORMERS,
+    **NEIGHBOR_TRANSFORMERS,
 }
 
 
@@ -213,7 +220,7 @@ def convert_transformer(transformer, input_name, prefix: str, builder: Builder) 
                 "PowerTransformer, QuantileTransformer, SplineTransformer, PolynomialFeatures, MultiLabelBinarizer, "
                 "TruncatedSVD, FastICA, FactorAnalysis, KernelPCA, SparsePCA, NMF, LatentDirichletAllocation, "
                 "MissingIndicator, KNNImputer, "
-                "SelectKBest, SelectPercentile, SelectFdr, SelectFpr, SelectFwe, "
+                "SelectKBest, SelectPercentile, SelectFdr, SelectFpr, SelectFwe, GenericUnivariateSelect, "
                 "VarianceThreshold, SelectFromModel, RFE, RFECV, SequentialFeatureSelector, "
                 "CountVectorizer, TfidfTransformer, TfidfVectorizer, HashingVectorizer, "
                 "TargetEncoder (CE), MEstimateEncoder, WOEEncoder, JamesSteinEncoder, "

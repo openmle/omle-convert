@@ -2187,22 +2187,74 @@ def _load_xgboost_spark(path, input_name, builder, meta):
     return _merge_external_model(external, input_name, builder)
 
 
+def _java_modified_utf8(raw: bytes) -> str:
+    """Decode Java's modified UTF-8 (NUL as C0 80, supplementary characters
+    as surrogate pairs), as ObjectOutputStream writes strings."""
+    text = raw.replace(b"\xc0\x80", b"\x00").decode("utf-8", "surrogatepass")
+    return text.encode("utf-16", "surrogatepass").decode("utf-16")
+
+
+def _lightgbm_model_from_java_object(data: bytes, where: str) -> str:
+    """The LightGBM model text inside a Java-serialized SynapseML
+    LightGBMBooster: its modelStr field, a scala.Some holding the string,
+    written as TC_STRING (0x74, 2-byte length) or, past 64 KiB, TC_LONGSTRING
+    (0x7C, 8-byte length). The text is found by its own header, "tree\n"
+    then "version=", which no other field of the booster starts with."""
+    import struct
+    if data[:4] != b"\xac\xed\x00\x05":
+        raise ValueError(f"{where}: not a Java-serialized object")
+    start = data.find(b"tree\nversion=")
+    while start != -1:
+        if start >= 3 and data[start - 3] == 0x74:
+            n = struct.unpack(">H", data[start - 2:start])[0]
+        elif start >= 9 and data[start - 9] == 0x7C:
+            n = struct.unpack(">Q", data[start - 8:start])[0]
+        else:
+            n = 0
+        if n and start + n <= len(data):
+            return _java_modified_utf8(data[start:start + n])
+        start = data.find(b"tree\nversion=", start + 1)
+    raise ValueError(f"{where}: no LightGBM model text in the saved booster (a booster "
+                     "saved without its model string?)")
+
+
+def _lightgbm_spark_model_string(path, meta) -> str:
+    """The booster text of a saved SynapseML LightGBM model. SynapseML >= 1.0
+    keeps it in the lightGBMBooster ComplexParam, which ComplexParamsWriter
+    writes outside the metadata: complexParamLocs names the file (relative to
+    the model directory), a Java-serialized LightGBMBooster. Older saves had
+    it in paramMap as modelStr."""
+    model_str = meta.get("paramMap", {}).get("modelStr")
+    if model_str:
+        return model_str
+    loc = meta.get("complexParamLocs", {}).get("lightGBMBooster", "complexParams/lightGBMBooster")
+    if "://" in loc or loc.startswith("file:"):
+        loc = loc.split(":", 1)[1].lstrip("/")
+        loc = "/" + loc if not os.path.isabs(loc) else loc
+    file = loc if os.path.isabs(loc) else os.path.join(path, loc)
+    if not os.path.isfile(file):
+        raise ValueError(f"LightGBM SynapseML model at {path}: no saved booster (looked for "
+                         f"{file}, and for modelStr in the metadata paramMap)")
+    with open(file, "rb") as f:
+        return _lightgbm_model_from_java_object(f.read(), file)
+
+
 def _load_lightgbm_spark(path, input_name, builder, meta):
-    """Load a saved SynapseML LightGBM Spark model (modelStr stored in metadata paramMap)."""
+    """Load a saved SynapseML LightGBMClassificationModel / LightGBMRegressionModel:
+    its booster text (_lightgbm_spark_model_string), trimmed to the
+    iterations its startIteration / numIterations params predict with."""
     try:
         import lightgbm as lgb
     except ImportError as e:
         raise ImportError("lightgbm is required: pip install lightgbm") from e
 
-    model_str = meta.get("paramMap", {}).get("modelStr")
-    if not model_str:
-        raise ValueError(
-            f"LightGBM SynapseML model at {path}: 'modelStr' not found in metadata paramMap. "
-            "Ensure the model was saved by SynapseML LightGBMClassificationModel or "
-            "LightGBMRegressionModel."
-        )
-
-    booster = lgb.Booster(model_str=model_str)
+    booster = lgb.Booster(model_str=_lightgbm_spark_model_string(path, meta))
+    params = meta.get("paramMap", {})
+    start = int(params.get("startIteration", 0) or 0)
+    count = int(params.get("numIterations", -1) or -1)
+    if start > 0 or count > 0:
+        booster = lgb.Booster(model_str=booster.model_to_string(
+            num_iteration=count if count > 0 else -1, start_iteration=start))
     from omle_convert.lightgbm import from_lightgbm
     external = from_lightgbm(booster, n_verify=0, n_warmup=0, n_sample=0)
     return _merge_external_model(external, input_name, builder)

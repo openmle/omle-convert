@@ -930,10 +930,9 @@ class TestSklearnOptions:
 
     def test_unsupported_estimator_raises(self):
         import numpy as np
-        from sklearn.gaussian_process import GaussianProcessRegressor
+        from sklearn.cluster import AgglomerativeClustering
         X = np.random.rand(10, 2)
-        y = np.random.rand(10)
-        clf = GaussianProcessRegressor().fit(X, y)
+        clf = AgglomerativeClustering().fit(X)     # no prediction for new data
         with pytest.raises(NotImplementedError):
             from_sklearn(clf)
 
@@ -3559,8 +3558,9 @@ class TestSVM:
         _assert_std_io(_ir_x, task="multiclass", n_classes=3, input_dtype=omle.DataType.FLOAT64)
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict_proba(X), m_x.predict_proba(X), rtol=1e-6)
-        # Runtime predict uses proba argmax; sklearn uses 1-vs-1 decision votes.
-        assert np.array_equal(m.predict(X), np.argmax(est.predict_proba(X), axis=1))
+        # The label is the one-vs-one vote, as SVC.predict's, not the most
+        # probable class.
+        assert np.array_equal(np.asarray(m.predict(X)).ravel(), est.predict(X))
         np.testing.assert_allclose(m.predict_proba(X), est.predict_proba(X), rtol=1e-3, atol=1e-3)
 
     def test_runtime_svr_matches_native(self, regression_data):
@@ -4831,13 +4831,13 @@ class TestOneVsRest:
         ts_nodes = [n for n in m.nodes if n.op == "TakeSlots"]
         assert len(ts_nodes) == 3  # 3 classes
 
-    def test_ovr_one_vs_one_raises(self, binary_data):
+    def test_one_vs_one_matches_native(self, binary_data):
         from sklearn.linear_model import LogisticRegression
         from sklearn.multiclass import OneVsOneClassifier
         X, y = binary_data
         clf = OneVsOneClassifier(LogisticRegression(max_iter=200)).fit(X, y)
-        with pytest.raises(NotImplementedError):
-            from_sklearn(clf)
+        m = _load_runtime(from_sklearn(clf, X=X))
+        np.testing.assert_array_equal(np.asarray(m.predict(X)).ravel(), clf.predict(X))
 
     def test_ovr_linear_base(self, binary_data):
         from sklearn.multiclass import OneVsRestClassifier
@@ -5492,6 +5492,23 @@ class TestOneClassSVMAnomaly:
         assert ad.threshold is not None
 
 
+def _anomaly_outputs(m, X):
+    """A converted detector's outputs: score, decision value, prediction."""
+    from omle_runtime import _ext
+    names = ["anomaly_score", "decision_value", "prediction"]
+    out = _ext.model_predict(m._ptr, {"X": np.asarray(X, dtype=np.float64)}, names)
+    return [np.asarray(out[n], dtype=np.float64).ravel() for n in names]
+
+
+def _assert_detector_matches(m, est, X, tol):
+    """score_samples, decision_function and predict (+1 / -1); predict() is the last."""
+    score, decision, prediction = _anomaly_outputs(m, X)
+    np.testing.assert_allclose(score, est.score_samples(X), rtol=tol, atol=tol)
+    np.testing.assert_allclose(decision, est.decision_function(X), rtol=tol, atol=tol)
+    np.testing.assert_array_equal(prediction, est.predict(X))
+    np.testing.assert_array_equal(np.asarray(m.predict(X)).ravel(), est.predict(X))
+
+
 class TestIsolationForestAnomaly:
     """IsolationForest → AnomalyDetection.isolation_forest."""
 
@@ -5528,9 +5545,7 @@ class TestIsolationForestAnomaly:
         X, _ = regression_data
         est = IsolationForest(n_estimators=10, random_state=0).fit(X)
         m = _load_runtime(from_sklearn(est, X=X))
-        # The node's single output is the raw score, i.e. sklearn score_samples.
-        np.testing.assert_allclose(
-            np.asarray(m.predict(X)).ravel(), est.score_samples(X), rtol=1e-6, atol=1e-6)
+        _assert_detector_matches(m, est, X, 1e-6)
 
 
 class TestLocalOutlierFactorAnomaly:
@@ -5551,7 +5566,7 @@ class TestLocalOutlierFactorAnomaly:
         lof = node.anomaly_detection.local_outlier_factor
         assert lof is not None
         assert lof.n_neighbors == int(est.n_neighbors_)
-        assert lof.metric == est.metric
+        assert lof.metric == est.effective_metric_ == "euclidean"   # minkowski, p = 2
         assert lof.offset.double_value == pytest.approx(float(est.offset_))
         samples = _tv_float64(lof.reference_samples, m)
         assert len(samples) == est._fit_X.size
@@ -5571,8 +5586,7 @@ class TestLocalOutlierFactorAnomaly:
         X, _ = regression_data
         est = LocalOutlierFactor(n_neighbors=10, novelty=True).fit(X)
         m = _load_runtime(from_sklearn(est, X=X))
-        np.testing.assert_allclose(
-            np.asarray(m.predict(X)).ravel(), est.score_samples(X), rtol=1e-5, atol=1e-5)
+        _assert_detector_matches(m, est, X, 1e-5)
 
 
 class TestEllipticEnvelopeAnomaly:
@@ -5603,8 +5617,7 @@ class TestEllipticEnvelopeAnomaly:
         est = EllipticEnvelope(random_state=0).fit(X)
         m = _load_runtime(from_sklearn(est, X=X))
         # score_samples = -mahalanobis(x); the body stores the precision matrix.
-        np.testing.assert_allclose(
-            np.asarray(m.predict(X)).ravel(), est.score_samples(X), rtol=1e-6, atol=1e-6)
+        _assert_detector_matches(m, est, X, 1e-6)
 
 
 # ── Text vectorizers, end to end ──────────────────────────────────────────────
@@ -5843,7 +5856,7 @@ def test_tree_thresholds_compare_in_float32(model, precision_runtime):
     P_ = np.array(rows)
     m = _load_runtime(from_sklearn(est))
     if model == "iforest":
-        np.testing.assert_allclose(np.asarray(m.predict(P_)).ravel(), est.score_samples(P_),
+        np.testing.assert_allclose(_anomaly_outputs(m, P_)[0], est.score_samples(P_),
                                    rtol=0, atol=1e-12)
     elif model == "gb":
         np.testing.assert_allclose(m.predict_proba(P_), est.predict_proba(P_), rtol=0, atol=1e-12)

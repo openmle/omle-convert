@@ -3,7 +3,18 @@
 [![PyPI](https://img.shields.io/pypi/v/omle-convert.svg)](https://pypi.org/project/omle-convert/)
 [![Tests](https://github.com/openmle/omle-convert/actions/workflows/test.yml/badge.svg)](https://github.com/openmle/omle-convert/actions/workflows/test.yml)
 
-Convert trained ML models and pipelines from scikit-learn, Spark ML, XGBoost, LightGBM, CatBoost and statsmodels, and mlxtend association rules, into the OMLE interchange format (`.omle`).
+Convert trained ML models and pipelines from scikit-learn, Spark ML, statsmodels, XGBoost, LightGBM and CatBoost, and mlxtend association rules, into the OMLE interchange format (`.omle`).
+
+```text
+scikit-learn ─┐
+Spark ML ─────┤
+statsmodels ──┤
+XGBoost ──────┤
+LightGBM ─────┼──► omle-convert ──► OMLE (.omle)
+CatBoost ─────┤
+mlxtend ──────┤
+... ──────────┘
+```
 
 ## Installation
 
@@ -21,7 +32,9 @@ What does get installed is omle-convert's own machinery — `numpy` and
 `pandas`, plus `pyarrow` and `sqlglot` for reading saved Spark ML directories
 without a SparkSession or JVM.
 
-**Versions.** omle-convert states no OMLE versions of its own.
+## Versions
+
+omle-convert states no OMLE versions of its own.
 - **Format version:** a converted model declares the format of the installed
   `omle` package (`omle.FORMAT_VERSION`, which matches the header of
   `omle.proto`).
@@ -114,7 +127,7 @@ supported.
 
 | Framework | Entry points | Estimators | Preprocessing | Reference |
 |---|---|---|---|---|
-| scikit-learn | `from_sklearn` | **77** — 58 direct, 13 meta (voting, stacking, bagging, boosting, multi-output, OVR), 6 delegated to the xgboost/lightgbm/catboost converters | **51** — 29 transformers, 10 selectors, 9 `category_encoders` (last row), 4 text vectorizers | [docs/sklearn.md](https://github.com/openmle/omle-convert/blob/main/docs/sklearn.md) |
+| scikit-learn | `from_sklearn` | **122** — 91 direct, 21 meta (voting, stacking, bagging, boosting, multi-output, chains, OVR, OVO, output codes, calibration, thresholds, RFE, target transforms), 10 delegated to the xgboost/lightgbm/catboost converters; plus the search CVs, RANSAC, self-training and `FrozenEstimator`, converted as the estimator they wrap; a transformer alone converts too | **79** — 55 transformers, 11 selectors, 9 `category_encoders` (last row), 4 text vectorizers | [docs/sklearn.md](https://github.com/openmle/omle-convert/blob/main/docs/sklearn.md) |
 | Spark ML | `from_spark`, `from_spark_live` | **33** — 29 direct (every saved Spark ML model class, LDA, ALS, FPGrowth, FM and AFT among them; 6 third-party: `xgboost.spark`, XGBoost4J, SynapseML LightGBM), 4 meta (`PipelineModel`, `CrossValidatorModel`, `TrainValidationSplitModel`, `OneVsRestModel`) | **37** — 29 feature transformers (`RFormula`, `FeatureHasher`, `Interaction`, LSH, `VectorIndexer`, `DCT` among them), 8 text; `SQLTransformer` compiles to `Derive` nodes via `sqlglot` | [docs/spark.md](https://github.com/openmle/omle-convert/blob/main/docs/spark.md) |
 | XGBoost | `from_xgboost`, `from_xgboost_json` | **5** sklearn wrappers (incl. `XGBRF*`, `XGBRanker`), plus `xgb.Booster` and `.json` | categorical columns only — a `LabelEncoder` or `OrdinalEncoder` node per column | [docs/xgboost.md](https://github.com/openmle/omle-convert/blob/main/docs/xgboost.md) |
 | LightGBM | `from_lightgbm`, `from_lightgbm_text` | **3** sklearn wrappers (incl. `LGBMRanker`), plus `lgb.Booster` and `.txt` | categorical columns only — a `LabelEncoder` node per column | [docs/lightgbm.md](https://github.com/openmle/omle-convert/blob/main/docs/lightgbm.md) |
@@ -171,7 +184,7 @@ score, so it takes none of them.
 | `Tree` | Single decision tree — sklearn `DecisionTreeClassifier/Regressor` |
 | `Linear` | Linear/logistic regression, Ridge, Lasso, ElasticNet, SGD, Spark linear models |
 | `NaiveBayes` | GaussianNB, MultinomialNB, BernoulliNB, ComplementNB, CategoricalNB, Spark NaiveBayes |
-| `Clustering` | KMeans, MiniBatchKMeans, GaussianMixture (sklearn), Spark KMeans, Spark GaussianMixture |
+| `Clustering` | KMeans, MiniBatchKMeans, BisectingKMeans, MeanShift, AffinityPropagation, Birch, GaussianMixture, BayesianGaussianMixture, QuadraticDiscriminantAnalysis, NearestCentroid (sklearn), Spark KMeans, Spark GaussianMixture |
 | `SVM` | SVC, SVR, LinearSVC, LinearSVR, NuSVC, NuSVR, Spark LinearSVC |
 | `NeuralNetwork` | MLPClassifier/Regressor, Spark MultilayerPerceptronClassifier |
 | `KNN` | KNeighborsClassifier/Regressor, RadiusNeighborsClassifier/Regressor |

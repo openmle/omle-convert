@@ -171,6 +171,11 @@ def _sparse_pca(t, input_name: str, prefix: str, builder: Builder) -> str:
 def _nmf(t, input_name: str, prefix: str, builder: Builder) -> str:
     """NMF / MiniBatchNMF transform: each row's non-negative least-squares code
     against components_, with scikit-learn's scaled penalties."""
+    if type(t).__name__ == "MiniBatchNMF":
+        raise NotImplementedError(
+            "MiniBatchNMF: its transform stops after a fixed number of multiplicative "
+            "updates, while the NMF operator solves the problem exactly; their results "
+            "differ by more than the verification tolerance. Use NMF.")
     beta = getattr(t, "_beta_loss", None)
     if beta is None:
         beta = {"frobenius": 2, "kullback-leibler": 1, "itakura-saito": 0}.get(

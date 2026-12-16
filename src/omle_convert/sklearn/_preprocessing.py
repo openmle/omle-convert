@@ -13,39 +13,82 @@ from omle.ir.types import Scalar
 from ._builder import Builder, out_type
 
 # ── FunctionTransformer: numpy func → omle.functions expression ────────────
-# Populated lazily; keys are id(numpy_func), values are (qualified_fn_name, extra_arg_exprs).
 
-_NUMPY_EXPR_MAP: Optional[dict[int, tuple[str, list]]] = None
 
+def _apply(name: str, *args) -> Expression:
+    return Expression.from_apply(f"omle.functions.{name}", *args)
+
+
+def _lit(v: float) -> Expression:
+    return Expression.from_literal(Scalar.float(float(v)))
+
+
+# numpy ufuncs that are one omle.functions function of x.
+_UNARY = {
+    "log": "log", "log1p": "ln1p", "log2": "log2", "log10": "log10",
+    "exp": "exp", "expm1": "expm1", "sqrt": "sqrt",
+    "abs": "abs", "absolute": "abs", "fabs": "abs", "negative": "neg",
+    "floor": "floor", "ceil": "ceil", "sign": "sign", "rint": "rint",
+    "sin": "sin", "cos": "cos", "tan": "tan",
+    "arcsin": "asin", "arccos": "acos", "arctan": "atan",
+    "sinh": "sinh", "cosh": "cosh", "tanh": "tanh",
+}
+
+
+def numpy_expr(func, x: Expression, kw_args, owner: str) -> Expression:
+    """The omle.functions expression of the numpy function func applied to x,
+    with FunctionTransformer's kw_args. Refuses any other function, and
+    keyword arguments other than np.clip's bounds and np.round's decimals."""
+    name = getattr(func, "__name__", None)
+    if getattr(np, name or "", None) is not func:
+        name = None
+    kw = dict(kw_args or {})
+
+    def refuse(why: str = ""):
+        raise NotImplementedError(
+            f"{owner}: unsupported func {func!r}{why}. Supported numpy functions: "
+            f"{', '.join(sorted(_UNARY))}, positive, square, cbrt, reciprocal, exp2, "
+            "trunc, round/around, clip.")
+
+    if name == "clip":
+        lo = kw.pop("a_min", kw.pop("min", None))
+        hi = kw.pop("a_max", kw.pop("max", None))
+        if kw or (lo is None and hi is None) or np.ndim(lo) or np.ndim(hi):
+            refuse(" (clip needs scalar bounds a_min / a_max and no other argument)")
+        return _apply("clip", x, _lit(-np.inf if lo is None else lo),
+                      _lit(np.inf if hi is None else hi))
+    if name in ("round", "around"):
+        decimals = int(kw.pop("decimals", 0))
+        if kw:
+            refuse(f" with kw_args {sorted(kw)}")
+        if decimals == 0:
+            return _apply("rint", x)
+        # numpy's own steps: scale, round half to even, scale back.
+        scale = 10.0 ** abs(decimals)
+        if decimals > 0:
+            return _apply("div", _apply("rint", _apply("mul", x, _lit(scale))), _lit(scale))
+        return _apply("mul", _apply("rint", _apply("div", x, _lit(scale))), _lit(scale))
+    if kw:
+        refuse(f" with kw_args {sorted(kw)}")
+    if name in _UNARY:
+        return _apply(_UNARY[name], x)
+    if name == "positive":
+        return x
+    if name == "square":
+        return _apply("mul", x, x)
+    if name == "cbrt":                       # pow of a negative base is NaN
+        return _apply("mul", _apply("sign", x), _apply("pow", _apply("abs", x), _lit(1.0 / 3.0)))
+    if name == "reciprocal":
+        return _apply("div", _lit(1.0), x)
+    if name == "exp2":
+        return _apply("pow", _lit(2.0), x)
+    if name == "trunc" or name == "fix":
+        return _apply("mul", _apply("sign", x), _apply("floor", _apply("abs", x)))
+    refuse()
 
 
 # scikit-learn treats a norm or scale below 10 * float64 epsilon as zero.
 SKLEARN_ZERO_NORM = float(10 * np.finfo(np.float64).eps)
-
-def _get_numpy_expr_map() -> dict[int, tuple[str, list]]:
-    global _NUMPY_EXPR_MAP
-    if _NUMPY_EXPR_MAP is not None:
-        return _NUMPY_EXPR_MAP
-    _NUMPY_EXPR_MAP = {
-        id(np.log):       ("omle.functions.log",   []),
-        id(np.log1p):     ("omle.functions.ln1p",  []),
-        id(np.log2):      ("omle.functions.log2",  []),
-        id(np.log10):     ("omle.functions.log10", []),
-        id(np.exp):       ("omle.functions.exp",   []),
-        id(np.sqrt):      ("omle.functions.sqrt",  []),
-        id(np.abs):       ("omle.functions.abs",   []),
-        id(np.absolute):  ("omle.functions.abs",   []),
-        id(np.negative):  ("omle.functions.neg",   []),
-        id(np.floor):     ("omle.functions.floor", []),
-        id(np.ceil):      ("omle.functions.ceil",  []),
-        id(np.sign):      ("omle.functions.sign",  []),
-        id(np.square):    ("omle.functions.pow",
-                           [Expression.from_literal(Scalar.int(2))]),
-        id(np.cbrt):      ("omle.functions.pow",
-                           [Expression.from_literal(Scalar.float(1.0 / 3.0))]),
-    }
-    return _NUMPY_EXPR_MAP
-
 
 # ── Node helpers ──────────────────────────────────────────────────────────────
 
@@ -87,23 +130,6 @@ def _core_node(op: str, input_names: list[str], output_name: str,
 
 # ── FunctionTransformer ───────────────────────────────────────────────────────
 
-def _derive_node(col_name: str, fn_name: str, extra_args: list,
-                 out_name: str, builder: Builder,
-                 output_type: Optional[omle.TensorType] = None) -> str:
-    """Emit a ``Derive`` node: ``out = fn_name(col_name, *extra_args)``."""
-    col_expr = Expression.from_ref(col_name)
-    expr = Expression.from_apply(fn_name, col_expr, *extra_args)
-    builder.add_node(omle.Node(
-        name=out_name,
-        domain="omle.core",
-        op="Derive",
-        inputs=[omle.NodeInput(name=col_name)],
-        outputs=[omle.NodeOutput(name=out_name, type=output_type)],
-        attributes=[omle.Attribute(name="expr", expr=expr)],
-    ))
-    return out_name
-
-
 def _function_transformer(t, input_name: str, prefix: str, builder: Builder) -> str:
     """Convert a ``FunctionTransformer`` to a single ``Derive`` node.
 
@@ -116,20 +142,17 @@ def _function_transformer(t, input_name: str, prefix: str, builder: Builder) -> 
     if func is None:
         return input_name  # passthrough
 
-    expr_map = _get_numpy_expr_map()
-    match = expr_map.get(id(func))
-    if match is None:
-        raise NotImplementedError(
-            f"FunctionTransformer: unsupported func {func!r}. "
-            "Supported numpy functions: log, log1p, log2, log10, exp, sqrt, "
-            "abs/absolute, negative, floor, ceil, sign, square, cbrt."
-        )
-    fn_name, extra_args = match
-
+    expr = numpy_expr(func, Expression.from_ref(input_name), getattr(t, "kw_args", None),
+                      "FunctionTransformer")
     out = builder.unique_name(f"{prefix}_derive")
     n_cols = getattr(t, "n_features_in_", None)
-    otype = out_type(n_cols) if n_cols is not None else None
-    return _derive_node(input_name, fn_name, extra_args, out, builder, output_type=otype)
+    builder.add_node(omle.Node(
+        name=out, domain="omle.core", op="Derive",
+        inputs=[omle.NodeInput(name=input_name)],
+        outputs=[omle.NodeOutput(name=out, type=out_type(n_cols) if n_cols is not None else None)],
+        attributes=[omle.Attribute(name="expr", expr=expr)],
+    ))
+    return out
 
 
 # ── Scalers ───────────────────────────────────────────────────────────────────
@@ -349,8 +372,15 @@ def _target_encoder(t, input_name, prefix, builder):
         all_cats.extend(str(c) for c in cats)
         offsets.append(len(all_cats))
 
-    # Concatenate encoded values: shape [C_total] or [C_total, K].
-    enc = np.concatenate([np.asarray(e) for e in t.encodings_], axis=0)
+    # Encoded values: shape [C_total], or [C_total, K] for a multiclass
+    # target, whose encodings_ hold feature i's class j at [j + i * K].
+    if target_kind == "multiclass":
+        k = len(t.classes_)
+        enc = np.concatenate([
+            np.column_stack([np.asarray(t.encodings_[j + i * k]) for j in range(k)])
+            for i in range(len(t.categories_))], axis=0)
+    else:
+        enc = np.concatenate([np.asarray(e) for e in t.encodings_], axis=0)
 
     # Default values: shape [F] or [F, K].
     if target_kind == "multiclass":
@@ -405,6 +435,15 @@ def _quantile_transformer(t, input_name, prefix, builder):
 
 
 def _spline_transformer(t, input_name, prefix, builder):
+    if t.extrapolation == "linear" and t.degree <= 1 and len(t.bsplines_) > 1:
+        # transform raises its loop's degree to degree + 1 for the first
+        # feature and keeps it, so it extrapolates every later feature with
+        # other boundary knots than it would that feature alone.
+        raise NotImplementedError(
+            "SplineTransformer(extrapolation='linear', degree<=1) on more than one "
+            "feature: scikit-learn extrapolates the second and later features "
+            "inconsistently. Use one SplineTransformer per column (a "
+            "ColumnTransformer), or degree >= 2.")
     # Store augmented knot vectors as [n_aug, n_features] so the runtime can read
     # per-feature knots as knots[k * n_features + f] (row k, col f).
     knot_matrix = np.array([bs.t for bs in t.bsplines_], dtype=np.float64).T  # [n_aug, n_features]
@@ -414,6 +453,8 @@ def _spline_transformer(t, input_name, prefix, builder):
         _attr("degree", i=int(t.degree)),
         _attr("include_bias", b=bool(t.include_bias)),
         _attr("extrapolation", s=str(t.extrapolation)),
+        # scikit-learn 1.8+: "zeros" makes a missing value's splines 0.
+        _attr("handle_missing", s=str(getattr(t, "handle_missing", "error"))),
     ], builder, output_type=out_type(t.n_features_out_))
 
 

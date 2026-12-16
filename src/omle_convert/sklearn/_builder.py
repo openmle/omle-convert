@@ -103,6 +103,8 @@ class Builder:
             id=name,
             sparse=omle.SparseTensor(
                 name=name,
+                # The spec requires the [N, D] shape: D is not in the CSR arrays.
+                type=omle.TensorType(dtype=omle.DataType.FLOAT64, shape=list(csr.shape)),
                 csr=omle.CSRMatrix(
                     indices=csr.indices.tolist(),
                     indptr=csr.indptr.tolist(),

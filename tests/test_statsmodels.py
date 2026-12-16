@@ -11,9 +11,8 @@ from omle_convert.statsmodels._expr import UnsupportedFormulaError
 
 sm = pytest.importorskip("statsmodels.api")
 smf = pytest.importorskip("statsmodels.formula.api")
-from statsmodels.genmod.families import links as L  # noqa: E402
-
 from conftest import runtime_has_0_2_fixes  # noqa: E402
+from statsmodels.genmod.families import links as L  # noqa: E402
 
 # One formula with every kind of term: numeric, numpy function, I(), a
 # categorical with and without C(), a numeric and a boolean categorical,

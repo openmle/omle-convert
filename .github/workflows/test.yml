@@ -177,3 +177,59 @@ jobs:
         # at session start, so `pip install -e ".[dev]"` plus the JDK above is
         # the entire setup.
         run: pytest tests/
+
+  # Converts every model in this test suite to .omle and replays each model's
+  # verification cases through omle.js, the JavaScript engine. omle.js runs
+  # the same check from its side (its test.yml); this one catches a converter
+  # change that omle.js reads differently on this repository's own pull
+  # request, rather than later on omle.js's.
+  #
+  # omle and omle.js come from their default branches, so a change that needs
+  # an unmerged change there too fails here until that one merges.
+  cross-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4.2.2
+        with:
+          path: omle-convert
+      - uses: actions/checkout@v4.2.2
+        with:
+          repository: openmle/omle
+          path: omle
+      - uses: actions/checkout@v4.2.2
+        with:
+          repository: openmle/omle.js
+          path: omle.js
+
+      # pyspark starts a JVM for its tests, and the Spark models are part of
+      # the export.
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: actions/setup-python@v5.6.0
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: omle.js/package-lock.json
+
+      # The omle checkout goes in last so it replaces the PyPI release that
+      # omle-convert depends on: the export then uses the same spec as the
+      # omle.proto handed to the verifier.
+      - name: Install converter
+        run: |
+          pip install -e "./omle-convert[dev]"
+          pip install -e ./omle
+
+      - name: Export converted models
+        working-directory: omle-convert
+        run: pytest tests/ -q -p no:cacheprovider --export-models "$RUNNER_TEMP/models"
+
+      - name: Verify them with omle.js
+        working-directory: omle.js
+        run: |
+          npm ci
+          npm run verify -- --proto ../omle/protobuf/omle.proto --models-dir "$RUNNER_TEMP/models"

@@ -306,6 +306,8 @@ _CONVERTERS = [
     ("omle_convert.sklearn",   ["from_sklearn"]),
     ("omle_convert.pmml",      ["from_pmml", "from_pmml_string"]),
     ("omle_convert.spark",     ["from_spark", "from_spark_live"]),
+    ("omle_convert.statsmodels", ["from_statsmodels"]),
+    ("omle_convert.mlxtend",   ["from_mlxtend_rules"]),
     # omle_convert/__init__.py does `from omle_convert.sklearn import from_sklearn`
     # at import time, and _convert_object calls those bare names. Patching only
     # the defining modules above leaves those copies untouched, so every
@@ -317,6 +319,7 @@ _CONVERTERS = [
         "from_sklearn",
         "from_spark", "from_spark_live",
         "from_xgboost", "from_xgboost_json",
+        "from_statsmodels", "from_mlxtend_rules",
     ]),
 ]
 

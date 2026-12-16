@@ -116,8 +116,8 @@ omle-convert model.tar.gz output.omle
 | `SparkXGBRegressorModel` | `TreeEnsemble` | Python `xgboost.spark` API; model chunks read from `model/part-*` |
 | `XGBoostClassificationModel` | `TreeEnsemble` | Scala XGBoost4J API; native binary read from `data/part-*` |
 | `XGBoostRegressionModel` | `TreeEnsemble` | Scala XGBoost4J API; native binary read from `data/part-*` |
-| `LightGBMClassificationModel` | `TreeEnsemble` | SynapseML API; model string read from metadata `paramMap.modelStr` |
-| `LightGBMRegressionModel` | `TreeEnsemble` | SynapseML API; model string read from metadata `paramMap.modelStr` |
+| `LightGBMClassificationModel` | `TreeEnsemble` | SynapseML API. The booster is the `lightGBMBooster` ComplexParam, which SynapseML writes outside the metadata (`complexParamLocs`, normally `complexParams/lightGBMBooster`) as a Java-serialized `LightGBMBooster`; its model text is read from that file without a JVM (older saves: metadata `paramMap.modelStr`). `startIteration` / `numIterations` trim the booster to the iterations the model predicts with. Tested with SynapseML 1.1.3 |
+| `LightGBMRegressionModel` | `TreeEnsemble` | As `LightGBMClassificationModel` |
 | `CrossValidatorModel` | delegates to `bestModel` | extracts best inner model |
 | `TrainValidationSplitModel` | delegates to `bestModel` | extracts best inner model |
 | `OneVsRestModel` | `K` binary classifiers + `TakeSlots` + `Concat` + `ArgMax` | Each binary sub-model (any supported estimator) is loaded from `models/{k}/` on Spark 3 or `model_{k}/` on Spark 4; the positive-class scores are concatenated and `ArgMax` picks the winner. Spark's `OneVsRest` has no `probabilityCol`, so only a prediction is exported — unlike sklearn's OVR, there is no normalised `y_prob` |
