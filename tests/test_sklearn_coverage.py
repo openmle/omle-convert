@@ -77,8 +77,8 @@ def _check(est, x=XT, *, kind="predict", tol=1e-9):
 def _omle_serialises_sparse() -> bool:
     """omle 0.5.0's proto writer fails on any sparse tensor (it writes an
     attributes field the SparseTensor message does not have)."""
-    from sklearn.neighbors import KNeighborsRegressor
     import scipy.sparse as sp
+    from sklearn.neighbors import KNeighborsRegressor
     try:
         omle.to_proto_bytes(from_sklearn(KNeighborsRegressor(1).fit(sp.csr_matrix(X[:3]), YR[:3])))
         return True
@@ -133,8 +133,14 @@ def _scaled_metrics():
 
 
 def _gp_kernels():
-    from sklearn.gaussian_process.kernels import RBF, ConstantKernel as C, DotProduct, Matern
-    from sklearn.gaussian_process.kernels import RationalQuadratic, WhiteKernel
+    from sklearn.gaussian_process.kernels import (
+        RBF,
+        DotProduct,
+        Matern,
+        RationalQuadratic,
+        WhiteKernel,
+    )
+    from sklearn.gaussian_process.kernels import ConstantKernel as C
     return [("Matern 0.5", Matern(nu=0.5)),
             ("Matern 1.5 ARD", C(2.0) * Matern([1.0] * D, nu=1.5)),
             ("Matern 2.5 + white", Matern(nu=2.5) + WhiteKernel(.1)),
@@ -149,8 +155,13 @@ def _gp_products():
     """Kernel products and powers well conditioned enough for 1e-8: a product
     of kernel matrices is exp(log k1 + log k2), whose ~1e-15 relative error
     an ill-conditioned fit's large alpha_ amplifies."""
-    from sklearn.gaussian_process.kernels import RBF, ConstantKernel as C, Matern
-    from sklearn.gaussian_process.kernels import RationalQuadratic, WhiteKernel
+    from sklearn.gaussian_process.kernels import (
+        RBF,
+        Matern,
+        RationalQuadratic,
+        WhiteKernel,
+    )
+    from sklearn.gaussian_process.kernels import ConstantKernel as C
     return [("RBF * Matern", RBF(1.0) * Matern(nu=1.5) + WhiteKernel(.1)),
             ("C * RBF * RationalQuadratic", C(2.0) * RBF([1.0] * D) * RationalQuadratic(alpha=.5)
              + WhiteKernel(.1)),
@@ -160,32 +171,39 @@ def _gp_products():
 
 def _cases():
     from sklearn.calibration import CalibratedClassifierCV
-    from sklearn.cluster import AffinityPropagation, Birch, BisectingKMeans, MeanShift
+    from sklearn.cluster import (
+        AffinityPropagation,
+        Birch,
+        BisectingKMeans,
+        MeanShift,
+    )
     from sklearn.compose import TransformedTargetRegressor
     from sklearn.cross_decomposition import CCA, PLSCanonical, PLSRegression
-    from sklearn.discriminant_analysis import LinearDiscriminantAnalysis as LDA
-    from sklearn.discriminant_analysis import QuadraticDiscriminantAnalysis as QDA
-    from sklearn.dummy import DummyClassifier, DummyRegressor
-    from sklearn.ensemble import GradientBoostingClassifier, GradientBoostingRegressor
-    from sklearn.gaussian_process.kernels import Matern
-    from sklearn.neighbors import (
-        KNeighborsClassifier,
-        KNeighborsRegressor,
-        RadiusNeighborsRegressor,
+    from sklearn.discriminant_analysis import (
+        LinearDiscriminantAnalysis,
+        QuadraticDiscriminantAnalysis,
     )
-    from sklearn.tree import DecisionTreeRegressor
-    from sklearn.ensemble import HistGradientBoostingClassifier
-    from sklearn.gaussian_process.kernels import ExpSineSquared
-    from sklearn.preprocessing import QuantileTransformer
+    from sklearn.dummy import DummyClassifier, DummyRegressor
     from sklearn.ensemble import (
+        GradientBoostingClassifier,
+        GradientBoostingRegressor,
+        HistGradientBoostingClassifier,
         RandomForestRegressor,
         StackingRegressor,
         VotingClassifier,
         VotingRegressor,
     )
     from sklearn.feature_selection import RFE, RFECV
-    from sklearn.gaussian_process import GaussianProcessClassifier, GaussianProcessRegressor
-    from sklearn.gaussian_process.kernels import RBF, WhiteKernel
+    from sklearn.gaussian_process import (
+        GaussianProcessClassifier,
+        GaussianProcessRegressor,
+    )
+    from sklearn.gaussian_process.kernels import (
+        RBF,
+        ExpSineSquared,
+        Matern,
+        WhiteKernel,
+    )
     from sklearn.gaussian_process.kernels import ConstantKernel as C
     from sklearn.kernel_ridge import KernelRidge
     from sklearn.linear_model import (
@@ -217,13 +235,23 @@ def _cases():
     )
     from sklearn.multiclass import OneVsOneClassifier, OutputCodeClassifier
     from sklearn.multioutput import ClassifierChain
-    from sklearn.neighbors import KNeighborsClassifier as KC
-    from sklearn.neighbors import KNeighborsRegressor as KR
-    from sklearn.neighbors import NearestCentroid
-    from sklearn.neighbors import RadiusNeighborsClassifier as RC
-    from sklearn.neighbors import RadiusNeighborsRegressor as RR
-    from sklearn.preprocessing import MinMaxScaler, StandardScaler
-    from sklearn.semi_supervised import LabelPropagation, LabelSpreading, SelfTrainingClassifier
+    from sklearn.neighbors import (
+        KNeighborsClassifier,
+        KNeighborsRegressor,
+        NearestCentroid,
+        RadiusNeighborsClassifier,
+        RadiusNeighborsRegressor,
+    )
+    from sklearn.preprocessing import (
+        MinMaxScaler,
+        QuantileTransformer,
+        StandardScaler,
+    )
+    from sklearn.semi_supervised import (
+        LabelPropagation,
+        LabelSpreading,
+        SelfTrainingClassifier,
+    )
     from sklearn.svm import SVC, LinearSVC, NuSVC
     from sklearn.tree import (
         DecisionTreeClassifier,
@@ -241,15 +269,15 @@ def _cases():
         ("DecisionTreeRegressor multi-target", lambda: DecisionTreeRegressor(max_depth=4).fit(X, YM)),
         ("RandomForestRegressor multi-target",
          lambda: RandomForestRegressor(5, max_depth=3, random_state=0).fit(X, YM)),
-        ("KNeighborsRegressor multi-target", lambda: KR(4, weights="distance").fit(X, YM)),
+        ("KNeighborsRegressor multi-target", lambda: KNeighborsRegressor(4, weights="distance").fit(X, YM)),
         # KNN metrics, weights, radius
-        ("KNN minkowski p=3", lambda: KC(5, p=3).fit(X, Y3)),
-        ("KNN chebyshev", lambda: KC(5, metric="chebyshev").fit(X, Y3)),
-        ("KNN manhattan distance", lambda: KC(5, metric="manhattan", weights="distance").fit(X, Y3)),
-        ("KNN cosine", lambda: KC(5, metric="cosine").fit(X, Y3)),
-        ("RadiusNeighborsRegressor", lambda: RR(radius=1.2, weights="distance").fit(X, YM)),
+        ("KNN minkowski p=3", lambda: KNeighborsClassifier(5, p=3).fit(X, Y3)),
+        ("KNN chebyshev", lambda: KNeighborsClassifier(5, metric="chebyshev").fit(X, Y3)),
+        ("KNN manhattan distance", lambda: KNeighborsClassifier(5, metric="manhattan", weights="distance").fit(X, Y3)),
+        ("KNN cosine", lambda: KNeighborsClassifier(5, metric="cosine").fit(X, Y3)),
+        ("RadiusNeighborsRegressor", lambda: RadiusNeighborsRegressor(radius=1.2, weights="distance").fit(X, YM)),
         ("RadiusNeighborsClassifier outlier",
-         lambda: RC(radius=.8, outlier_label="most_frequent").fit(X, Y3)),
+         lambda: RadiusNeighborsClassifier(radius=.8, outlier_label="most_frequent").fit(X, Y3)),
         # one-vs-one SVMs
         ("SVC 3 classes", lambda: SVC().fit(X, Y3)),
         ("SVC probability", lambda: SVC(probability=True, random_state=0).fit(X, Y3)),
@@ -276,8 +304,8 @@ def _cases():
         ("GammaRegressor", lambda: GammaRegressor().fit(X, YPOS)),
         ("TweedieRegressor identity", lambda: TweedieRegressor().fit(X, YR)),
         ("TweedieRegressor log", lambda: TweedieRegressor(power=1.5).fit(X, YPOS)),
-        ("LinearDiscriminantAnalysis", lambda: LDA().fit(X, Y3)),
-        ("LDA in a pipeline", lambda: P(LDA(), LogisticRegression()).fit(X, Y3)),
+        ("LinearDiscriminantAnalysis", lambda: LinearDiscriminantAnalysis().fit(X, Y3)),
+        ("LDA in a pipeline", lambda: P(LinearDiscriminantAnalysis(), LogisticRegression()).fit(X, Y3)),
         ("PLSRegression", lambda: PLSRegression(2).fit(X, YM)),
         ("PLSCanonical", lambda: PLSCanonical(2).fit(X, YM[:, :2])),
         ("CCA", lambda: CCA(2).fit(X, YM[:, :2])),
@@ -314,7 +342,7 @@ def _cases():
         ("BayesianGaussianMixture", lambda: BayesianGaussianMixture(
             n_components=3, random_state=0).fit(X)),
         # discriminants, kernels, calibration, codes
-        ("QuadraticDiscriminantAnalysis", lambda: QDA(reg_param=.1).fit(X, Y3)),
+        ("QuadraticDiscriminantAnalysis", lambda: QuadraticDiscriminantAnalysis(reg_param=.1).fit(X, Y3)),
         ("NearestCentroid", lambda: NearestCentroid().fit(X, Y3)),
         ("NearestCentroid priors", lambda: NearestCentroid(priors="empirical").fit(X, Y3)),
         ("NearestCentroid manhattan", lambda: NearestCentroid(metric="manhattan").fit(X, Y3)),
@@ -448,42 +476,54 @@ def _numpy_functions():
 
 
 def _transformers():
+    import scipy.sparse as sp
     from sklearn.cluster import FeatureAgglomeration
     from sklearn.cross_decomposition import PLSSVD
-    from sklearn.decomposition import IncrementalPCA, MiniBatchSparsePCA
-    from sklearn.kernel_approximation import (
-        AdditiveChi2Sampler,
-        Nystroem,
-        RBFSampler,
-        SkewedChi2Sampler,
-    )
-    from sklearn.neural_network import BernoulliRBM
-    from sklearn.pipeline import FeatureUnion
-    from sklearn.preprocessing import KBinsDiscretizer, OneHotEncoder, StandardScaler
-    from sklearn.random_projection import GaussianRandomProjection, SparseRandomProjection
-    from sklearn.ensemble import RandomTreesEmbedding
     from sklearn.decomposition import (
         PCA,
         DictionaryLearning,
+        IncrementalPCA,
         MiniBatchDictionaryLearning,
+        MiniBatchSparsePCA,
         SparseCoder,
     )
-    from sklearn.ensemble import ExtraTreesRegressor
+    from sklearn.ensemble import ExtraTreesRegressor, RandomTreesEmbedding
     from sklearn.experimental import enable_iterative_imputer  # noqa: F401
-    from sklearn.impute import IterativeImputer
-    from sklearn.kernel_approximation import PolynomialCountSketch
+    from sklearn.impute import IterativeImputer, KNNImputer, SimpleImputer
+    from sklearn.kernel_approximation import (
+        AdditiveChi2Sampler,
+        Nystroem,
+        PolynomialCountSketch,
+        RBFSampler,
+        SkewedChi2Sampler,
+    )
     from sklearn.manifold import Isomap, LocallyLinearEmbedding
-    from sklearn.neighbors import KNeighborsTransformer, RadiusNeighborsTransformer
-    from sklearn.neighbors import NeighborhoodComponentsAnalysis as NCA
-    from sklearn.preprocessing import FunctionTransformer
-    from sklearn.impute import KNNImputer, SimpleImputer
-    import scipy.sparse as sp
+    from sklearn.neighbors import (
+        KNeighborsTransformer,
+        NeighborhoodComponentsAnalysis,
+        RadiusNeighborsTransformer,
+    )
+    from sklearn.neural_network import BernoulliRBM
+    from sklearn.pipeline import FeatureUnion
+    from sklearn.preprocessing import (
+        FunctionTransformer,
+        KBinsDiscretizer,
+        OneHotEncoder,
+        StandardScaler,
+    )
+    from sklearn.random_projection import (
+        GaussianRandomProjection,
+        SparseRandomProjection,
+    )
     XS = sp.csr_matrix(np.where(np.abs(X) < .2, 0, X))    # sparse, no two rows alike
     XST = sp.csr_matrix(np.where(np.abs(XT) < .2, 0, XT))
     XI = np.floor(np.abs(X) * 2)                     # small integers, 0 the missing marker
     XIT = np.floor(np.abs(XT) * 2)
-    from sklearn.feature_selection import GenericUnivariateSelect as GUS
-    from sklearn.feature_selection import f_classif, f_regression
+    from sklearn.feature_selection import (
+        GenericUnivariateSelect,
+        f_classif,
+        f_regression,
+    )
     scaled = XP / XP.max()
     yield from [
         ("StandardScaler alone", lambda: StandardScaler().fit(X), X, XT),
@@ -545,14 +585,14 @@ def _transformers():
             ExtraTreesRegressor(5, max_depth=3, random_state=0), max_iter=3,
             random_state=0).fit(XM), XM, XMT),
         ("IterativeImputer empty column", lambda: IterativeImputer(random_state=0).fit(XE), XE, XMT),
-        ("NeighborhoodComponentsAnalysis", lambda: NCA(2, random_state=0).fit(X, Y3), X, XT),
-        ("NeighborhoodComponentsAnalysis full", lambda: NCA(
+        ("NeighborhoodComponentsAnalysis", lambda: NeighborhoodComponentsAnalysis(2, random_state=0).fit(X, Y3), X, XT),
+        ("NeighborhoodComponentsAnalysis full", lambda: NeighborhoodComponentsAnalysis(
             init="identity", max_iter=20, random_state=0).fit(X, Y2), X, XT),
-        ("GenericUnivariateSelect k_best", lambda: GUS(f_classif, mode="k_best", param=2)
+        ("GenericUnivariateSelect k_best", lambda: GenericUnivariateSelect(f_classif, mode="k_best", param=2)
          .fit(X, Y3), X, XT),
-        ("GenericUnivariateSelect percentile", lambda: GUS(f_regression, mode="percentile",
+        ("GenericUnivariateSelect percentile", lambda: GenericUnivariateSelect(f_regression, mode="percentile",
                                                           param=60).fit(X, YR), X, XT),
-        ("GenericUnivariateSelect fpr", lambda: GUS(f_classif, mode="fpr", param=.05)
+        ("GenericUnivariateSelect fpr", lambda: GenericUnivariateSelect(f_classif, mode="fpr", param=.05)
          .fit(X, Y2), X, XT),
         *[(f"FunctionTransformer {name}", lambda f=f, kw=kw, x=x: FunctionTransformer(
             f, kw_args=kw).fit(x), x, xt) for name, f, kw, x, xt in _numpy_functions()],
@@ -699,8 +739,12 @@ def _branch_cases():
     import scipy.sparse as sp
     from sklearn.calibration import CalibratedClassifierCV
     from sklearn.cluster import Birch
-    from sklearn.compose import TransformedTargetRegressor as TTR
-    from sklearn.ensemble import StackingClassifier, StackingRegressor, VotingClassifier
+    from sklearn.compose import TransformedTargetRegressor
+    from sklearn.ensemble import (
+        StackingClassifier,
+        StackingRegressor,
+        VotingClassifier,
+    )
     from sklearn.gaussian_process import GaussianProcessRegressor
     from sklearn.gaussian_process.kernels import RBF, WhiteKernel
     from sklearn.linear_model import LinearRegression, LogisticRegression, Ridge
@@ -716,14 +760,14 @@ def _branch_cases():
     from sklearn.tree import DecisionTreeClassifier
     xs = sp.csr_matrix(np.where(np.abs(X) > .8, X, 0))
     yield from [
-        ("TTR identity", lambda: TTR(Ridge()).fit(X, YR), X),
-        ("TTR StandardScaler", lambda: TTR(Ridge(), transformer=StandardScaler()).fit(X, YR), X),
-        ("TTR StandardScaler without std", lambda: TTR(
+        ("TTR identity", lambda: TransformedTargetRegressor(Ridge()).fit(X, YR), X),
+        ("TTR StandardScaler", lambda: TransformedTargetRegressor(Ridge(), transformer=StandardScaler()).fit(X, YR), X),
+        ("TTR StandardScaler without std", lambda: TransformedTargetRegressor(
             Ridge(), transformer=StandardScaler(with_std=False)).fit(X, YR), X),
-        ("TTR RobustScaler", lambda: TTR(Ridge(), transformer=RobustScaler()).fit(X, YR), X),
-        ("TTR MaxAbsScaler", lambda: TTR(Ridge(), transformer=MaxAbsScaler()).fit(X, YR), X),
-        ("TTR sqrt", lambda: TTR(Ridge(), func=np.sqrt, inverse_func=np.square).fit(X, YPOS), X),
-        ("TTR log1p", lambda: TTR(Ridge(), transformer=FunctionTransformer(
+        ("TTR RobustScaler", lambda: TransformedTargetRegressor(Ridge(), transformer=RobustScaler()).fit(X, YR), X),
+        ("TTR MaxAbsScaler", lambda: TransformedTargetRegressor(Ridge(), transformer=MaxAbsScaler()).fit(X, YR), X),
+        ("TTR sqrt", lambda: TransformedTargetRegressor(Ridge(), func=np.sqrt, inverse_func=np.square).fit(X, YPOS), X),
+        ("TTR log1p", lambda: TransformedTargetRegressor(Ridge(), transformer=FunctionTransformer(
             np.expm1, np.log1p, check_inverse=False)).fit(X, YPOS), X),
         ("FixedThresholdClassifier auto", lambda: FixedThresholdClassifier(
             LogisticRegression()).fit(X, Y2), X),
@@ -775,12 +819,20 @@ def test_branch(make, x, request):
 def _transformer_branches():
     from sklearn.cluster import Birch, BisectingKMeans, KMeans, MiniBatchKMeans
     from sklearn.compose import ColumnTransformer
-    from sklearn.impute import SimpleImputer
     from sklearn.decomposition import PCA
+    from sklearn.impute import SimpleImputer
     from sklearn.manifold import Isomap
-    from sklearn.neighbors import KNeighborsTransformer, RadiusNeighborsTransformer
+    from sklearn.neighbors import (
+        KNeighborsTransformer,
+        RadiusNeighborsTransformer,
+    )
     from sklearn.pipeline import FeatureUnion
-    from sklearn.preprocessing import MinMaxScaler, PolynomialFeatures, StandardScaler, TargetEncoder
+    from sklearn.preprocessing import (
+        MinMaxScaler,
+        PolynomialFeatures,
+        StandardScaler,
+        TargetEncoder,
+    )
     x1 = X[:, :1]
     cat = np.floor(np.clip(X[:, :2], -1.5, 1.4)) + 2          # small integer categories
     yield from [
@@ -967,7 +1019,10 @@ def test_gradient_boosting_init_estimator(init):
     """An init estimator: its prediction (classifiers: the link of its
     probabilities) starts the boosted sum. scikit-learn fits and runs it on
     float32 X, so a linear init's own arithmetic rounds in float32."""
-    from sklearn.ensemble import GradientBoostingClassifier, GradientBoostingRegressor
+    from sklearn.ensemble import (
+        GradientBoostingClassifier,
+        GradientBoostingRegressor,
+    )
     from sklearn.linear_model import LinearRegression, LogisticRegression
     from sklearn.preprocessing import StandardScaler
     est = _fit({
@@ -1031,7 +1086,10 @@ def test_kernel_ridge_chi2(kernel, gamma):
 def test_gaussian_process_exp_sine_squared():
     """A periodic kernel over one feature (over several its euclidean form
     is not positive definite)."""
-    from sklearn.gaussian_process import GaussianProcessClassifier, GaussianProcessRegressor
+    from sklearn.gaussian_process import (
+        GaussianProcessClassifier,
+        GaussianProcessRegressor,
+    )
     from sklearn.gaussian_process.kernels import ConstantKernel as C
     from sklearn.gaussian_process.kernels import ExpSineSquared, WhiteKernel
     kernel = C(1.0) * ExpSineSquared(periodicity=3.0) + WhiteKernel(.1)
