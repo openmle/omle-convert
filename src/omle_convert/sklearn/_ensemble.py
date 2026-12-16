@@ -10,7 +10,7 @@ import omle
 from omle.ir.enums import PostTransform, TreeAggregation
 
 from .._common import TaskType
-from ._builder import Builder, _node_inputs, out_type
+from ._builder import Builder, _node_inputs, out_type, sklearn_at_least
 from ._trees import (
     cls_prob,
     make_bias_tree,
@@ -147,6 +147,13 @@ def boosting_raw_scores(estimator, input_name, n_classes: int, builder: Builder,
             for k in range(n_scores)]
 
 
+def _gb_init_proba_eps() -> float:
+    """What _init_raw_predictions clips the init probabilities to: float32's
+    eps before scikit-learn 1.8, float64's from 1.8."""
+    dtype = np.float64 if sklearn_at_least(1, 8) else np.float32
+    return float(np.finfo(dtype).eps)
+
+
 def _gb_init_raw_scores(estimator, input_name, task: TaskType, n_classes: int,
                         builder: Builder, prefix: str) -> list:
     """raw = link(init_.predict_proba) (classifiers; init_.predict for
@@ -177,7 +184,7 @@ def _gb_init_raw_scores(estimator, input_name, task: TaskType, n_classes: int,
         starts = [_convert_child_to_dag(init_, init_x, TaskType.REGRESSION, 1, builder,
                                         f"{prefix}init_")[0]]
     else:
-        eps = float(np.finfo(np.float64).eps)
+        eps = _gb_init_proba_eps()
         outs = _convert_child_to_dag(init_, init_x, TaskType.BINARY if n_classes == 2 else
                                      TaskType.MULTICLASS, n_classes, builder, f"{prefix}init_")
         cols = _columns(builder, outs[1], n_classes, f"{prefix}init_p")

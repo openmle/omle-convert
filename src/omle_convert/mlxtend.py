@@ -14,6 +14,7 @@ antecedent or consequent are stored sorted, which does not affect the result.
 """
 from __future__ import annotations
 
+import numbers
 from typing import Optional, Sequence
 
 import omle
@@ -64,8 +65,11 @@ def from_mlxtend_rules(
                 raise ValueError("from_mlxtend_rules: an item is the empty string, which "
                                  "the model uses as padding")
             return item
-        if item_names is not None and isinstance(item, int) and not isinstance(item, bool):
-            return name_of(str(item_names[item]))
+        # numbers.Integral, not int: mlxtend gives column positions as numpy
+        # integers in some versions, which are not int subclasses.
+        if (item_names is not None and isinstance(item, numbers.Integral)
+                and not isinstance(item, bool)):
+            return name_of(str(item_names[int(item)]))
         raise TypeError(
             f"from_mlxtend_rules: item {item!r} is not a string. Mine with "
             "use_colnames=True, or pass item_names= to name integer items.")

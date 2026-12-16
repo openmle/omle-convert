@@ -32,7 +32,7 @@ from omle.ir.expression import Expression
 from omle.ir.types import Scalar
 
 from .._common import TaskType
-from ._builder import Builder, _node_inputs, out_type
+from ._builder import Builder, _node_inputs, out_type, sklearn_at_least
 
 _F64 = omle.DataType.FLOAT64
 
@@ -993,9 +993,38 @@ def _binary_scores(est, input_name, builder, prefix) -> list:
         raise NotImplementedError(f"{name}: its decision_function does not convert")
     if not hasattr(est, "predict_proba"):
         raise NotImplementedError(f"{name} has neither decision_function nor predict_proba")
+    return _proba_scores(est, outs, builder, prefix)
+
+
+def _proba_scores(est, outs, builder, prefix) -> list:
+    """est's predict_proba from its converted outputs, one [N] tensor per
+    class; a binary estimator's is its positive class alone."""
     k = len(est.classes_)
     cols = _columns(builder, outs[1], k, f"{prefix}p")
     return [cols[1]] if k == 2 else cols
+
+
+def _calibration_scores(cc, method, input_name, builder, prefix) -> list:
+    """What a fold's calibrators read. Before scikit-learn 1.10, the
+    estimator's _binary_scores (decision_function first). From 1.10,
+    predict_proba first: isotonic reads the probabilities, sigmoid their
+    logits, logit(clip(p, eps, 1 - eps)) per class."""
+    est = cc.estimator
+    if not (sklearn_at_least(1, 10) and hasattr(est, "predict_proba")):
+        return _binary_scores(est, input_name, builder, prefix)
+    k = len(est.classes_)
+    task = TaskType.BINARY if k == 2 else TaskType.MULTICLASS
+    outs = _convert(est, input_name, task, k, builder, prefix)
+    probs = _proba_scores(est, outs, builder, prefix)
+    if method == "isotonic":
+        return probs
+    eps = float(np.finfo(np.float64).eps)
+    logits = []
+    for c, p in enumerate(probs):
+        q = _fn("clip", _ref(p), _num(eps), _num(1 - eps))
+        logits.append(_derive(builder, f"{prefix}logit{c}", _fn(
+            "log", _fn("div", q, _fn("sub", _num(1), q))), [p]))
+    return logits
 
 
 def _isotonic(builder, base, x, iso) -> str:
@@ -1016,8 +1045,10 @@ def _calibrated(est, input_name, task, n_classes, builder) -> None:
     binary as [1 - p, p]), averaged over the folds; predict their argmax."""
     k = len(est.classes_)
     fold_cols = []
+    if est.method not in ("sigmoid", "isotonic"):
+        raise NotImplementedError(f"CalibratedClassifierCV(method={est.method!r})")
     for f, cc in enumerate(est.calibrated_classifiers_):
-        scores = _binary_scores(cc.estimator, input_name, builder, f"cal{f}_")
+        scores = _calibration_scores(cc, est.method, input_name, builder, f"cal{f}_")
         pos = np.searchsorted(cc.classes, cc.estimator.classes_)
         cols: list = [None] * k
         for c, (score, cal) in enumerate(zip(scores, cc.calibrators, strict=True)):

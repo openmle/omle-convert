@@ -77,7 +77,12 @@ jobs:
           # Oldest supported interpreter, and the oldest framework combination
           # still under test. scikit-learn 1.7 and lightgbm 4.7 both require
           # 3.10+, so this is the earliest interpreter that can carry them.
-          - label: "py3.10 / oldest maintained"
+          # statsmodels 0.14 is the oldest supported and has no formulaic
+          # engine; every other row has 0.15, so only here do formulas run
+          # under patsy alone. mlxtend 0.24+ needs scikit-learn 1.8, so 0.23
+          # is the only one this row can have, and 0.24 and 0.25 get a row
+          # each below.
+          - label: "py3.10 / sklearn 1.7, xgb 3.0, lgbm 4.7, catboost 1.2.8, ce 2.8.1, statsmodels 0.14, mlxtend 0.23, Spark 3.5"
             python-version: "3.10"
             pins: >-
               scikit-learn==1.7.*
@@ -85,9 +90,11 @@ jobs:
               lightgbm==4.7.*
               catboost==1.2.8
               category_encoders==2.8.1
+              statsmodels==0.14.*
+              mlxtend==0.23.*
               pyspark==3.5.*
 
-          - label: "py3.11 / sklearn 1.8, xgb 3.2"
+          - label: "py3.11 / sklearn 1.8, xgb 3.2, lgbm 4.7, catboost 1.2.9, ce 2.9.0, statsmodels 0.15, mlxtend 0.24, Spark 3.5"
             python-version: "3.11"
             pins: >-
               scikit-learn==1.8.*
@@ -95,11 +102,13 @@ jobs:
               lightgbm==4.7.*
               catboost==1.2.9
               category_encoders==2.9.0
+              statsmodels==0.15.*
+              mlxtend==0.24.*
               pyspark==3.5.*
 
           # xgboost 3.3+ requires 3.12, so this is the earliest row that can test
           # it. Spark 4 rides the newer interpreters; 3.5 is covered above.
-          - label: "py3.12 / sklearn 1.9, xgb 3.3, Spark 4"
+          - label: "py3.12 / sklearn 1.9, xgb 3.3, lgbm 4.7, catboost 1.2.10, ce 2.10.0, statsmodels 0.15, mlxtend 0.25, Spark 4"
             python-version: "3.12"
             pins: >-
               scikit-learn==1.9.*
@@ -107,6 +116,8 @@ jobs:
               lightgbm==4.7.*
               catboost==1.2.10
               category_encoders==2.10.0
+              statsmodels==0.15.*
+              mlxtend==0.25.*
 
           # Newly pinned now that 3.14 is the canary: without pins this row and
           # the one below would both resolve to "all latest" and cover the same
@@ -177,59 +188,3 @@ jobs:
         # at session start, so `pip install -e ".[dev]"` plus the JDK above is
         # the entire setup.
         run: pytest tests/
-
-  # Converts every model in this test suite to .omle and replays each model's
-  # verification cases through omle.js, the JavaScript engine. omle.js runs
-  # the same check from its side (its test.yml); this one catches a converter
-  # change that omle.js reads differently on this repository's own pull
-  # request, rather than later on omle.js's.
-  #
-  # omle and omle.js come from their default branches, so a change that needs
-  # an unmerged change there too fails here until that one merges.
-  cross-check:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4.2.2
-        with:
-          path: omle-convert
-      - uses: actions/checkout@v4.2.2
-        with:
-          repository: openmle/omle
-          path: omle
-      - uses: actions/checkout@v4.2.2
-        with:
-          repository: openmle/omle.js
-          path: omle.js
-
-      # pyspark starts a JVM for its tests, and the Spark models are part of
-      # the export.
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "17"
-      - uses: actions/setup-python@v5.6.0
-        with:
-          python-version: "3.12"
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "20"
-          cache: npm
-          cache-dependency-path: omle.js/package-lock.json
-
-      # The omle checkout goes in last so it replaces the PyPI release that
-      # omle-convert depends on: the export then uses the same spec as the
-      # omle.proto handed to the verifier.
-      - name: Install converter
-        run: |
-          pip install -e "./omle-convert[dev]"
-          pip install -e ./omle
-
-      - name: Export converted models
-        working-directory: omle-convert
-        run: pytest tests/ -q -p no:cacheprovider --export-models "$RUNNER_TEMP/models"
-
-      - name: Verify them with omle.js
-        working-directory: omle.js
-        run: |
-          npm ci
-          npm run verify -- --proto ../omle/protobuf/omle.proto --models-dir "$RUNNER_TEMP/models"

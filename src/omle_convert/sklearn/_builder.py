@@ -198,3 +198,12 @@ def out_type(n_cols: int,
              dtype: omle.DataType = omle.DataType.FLOAT64) -> omle.TensorType:
     """Return a TensorType for a 2-D output with dynamic batch dimension."""
     return omle.TensorType(dtype=dtype, shape=[-1, n_cols])
+
+
+def sklearn_at_least(major: int, minor: int) -> bool:
+    """Whether the installed scikit-learn, the one that fitted the model being
+    converted, is major.minor or later: for behaviour a release changed."""
+    import sklearn
+
+    have = tuple(int(v) for v in sklearn.__version__.split(".")[:2])
+    return have >= (major, minor)

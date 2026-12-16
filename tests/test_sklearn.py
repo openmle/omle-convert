@@ -278,6 +278,16 @@ def gb_multiclass_f64(multiclass_data_f64):
 
 # ── DecisionTree ──────────────────────────────────────────────────────────────
 
+
+def _linear_model_class(name):
+    """A sklearn.linear_model class, skipping where scikit-learn has removed
+    it (the PassiveAggressive estimators, in 1.10)."""
+    import sklearn.linear_model as lm
+    if not hasattr(lm, name):
+        pytest.skip(f"this scikit-learn has no {name}")
+    return getattr(lm, name)
+
+
 class TestDecisionTreeRegressor:
     def test_returns_omle_model(self, dt_regressor):
         m = from_sklearn(dt_regressor)
@@ -3091,7 +3101,7 @@ class TestLinearModels:
         self._check_linear_node(SGDRegressor(random_state=0, max_iter=200).fit(X, y))
 
     def test_passive_aggressive_regressor(self, regression_data):
-        from sklearn.linear_model import PassiveAggressiveRegressor
+        PassiveAggressiveRegressor = _linear_model_class("PassiveAggressiveRegressor")
         X, y = regression_data
         self._check_linear_node(PassiveAggressiveRegressor(random_state=0, max_iter=200).fit(X, y))
 
@@ -3123,7 +3133,7 @@ class TestLinearModels:
         self._check_linear_node(SGDClassifier(loss="log_loss", random_state=0, max_iter=200).fit(X, y))
 
     def test_passive_aggressive_classifier(self, binary_data):
-        from sklearn.linear_model import PassiveAggressiveClassifier
+        PassiveAggressiveClassifier = _linear_model_class("PassiveAggressiveClassifier")
         X, y = binary_data
         self._check_linear_node(PassiveAggressiveClassifier(random_state=0, max_iter=200).fit(X, y))
 
@@ -3328,7 +3338,7 @@ class TestLinearModels:
         np.testing.assert_allclose(m.predict(X), est.predict(X), rtol=1e-4, atol=1e-4)
 
     def test_runtime_passive_aggressive_regressor_matches_native(self, regression_data):
-        from sklearn.linear_model import PassiveAggressiveRegressor
+        PassiveAggressiveRegressor = _linear_model_class("PassiveAggressiveRegressor")
         X, y = regression_data
         est = PassiveAggressiveRegressor(random_state=0, max_iter=500).fit(X, y)
         _ir = from_sklearn(est)
@@ -3387,7 +3397,7 @@ class TestLinearModels:
         np.testing.assert_allclose(m.predict_proba(X), est.predict_proba(X), rtol=1e-3, atol=1e-3)
 
     def test_runtime_passive_aggressive_classifier_matches_native(self, binary_data):
-        from sklearn.linear_model import PassiveAggressiveClassifier
+        PassiveAggressiveClassifier = _linear_model_class("PassiveAggressiveClassifier")
         X, y = binary_data
         est = PassiveAggressiveClassifier(random_state=0, max_iter=500).fit(X, y)
         _ir = from_sklearn(est)

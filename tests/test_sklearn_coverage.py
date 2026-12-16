@@ -10,6 +10,7 @@ import pytest
 
 import omle
 from omle_convert import from_sklearn
+from omle_convert.sklearn._builder import sklearn_at_least
 
 pytest.importorskip("sklearn")
 rt = pytest.importorskip("omle_runtime")
@@ -113,6 +114,9 @@ def _skip_unless_supported(name: str) -> None:
         pytest.skip("the installed omle cannot serialise sparse tensors (fixed after 0.5.0)")
     if "TargetEncoder multiclass" in name and not _runtime_has_multiclass_target_encoder():
         pytest.skip("the installed omle-runtime has no multiclass TargetEncoder")
+
+
+SKLEARN_1_10 = sklearn_at_least(1, 10)
 
 
 def _fit(make):
@@ -362,6 +366,11 @@ def _cases():
             LinearSVC(), cv=3).fit(X, Y3)),
         ("CalibratedClassifierCV SVC", lambda: CalibratedClassifierCV(SVC(), cv=3).fit(X, Y2)),
         ("CalibratedClassifierCV tree", lambda: CalibratedClassifierCV(tree3(), cv=3).fit(X, Y3)),
+        # From scikit-learn 1.10 calibration reads predict_proba, which the
+        # converted SVC has; before, its decision_function, which it lacks.
+        *([("CalibratedClassifierCV SVC with probabilities", lambda: CalibratedClassifierCV(
+            SVC(probability=True, random_state=0), cv=2).fit(X, Y3))]
+          if SKLEARN_1_10 else []),
         ("OneVsOneClassifier", lambda: OneVsOneClassifier(LogisticRegression()).fit(X, Y3)),
         ("OneVsOneClassifier SVC", lambda: OneVsOneClassifier(SVC()).fit(X, Y3)),
         ("OutputCodeClassifier", lambda: OutputCodeClassifier(
@@ -519,6 +528,8 @@ def _transformers():
     XST = sp.csr_matrix(np.where(np.abs(XT) < .2, 0, XT))
     XI = np.floor(np.abs(X) * 2)                     # small integers, 0 the missing marker
     XIT = np.floor(np.abs(XT) * 2)
+    XZ = np.where(np.abs(X) < .3, 0, X)              # 0 the missing marker, no ties
+    XZT = np.where(np.abs(XT) < .3, 0, XT)
     from sklearn.feature_selection import (
         GenericUnivariateSelect,
         f_classif,
@@ -620,8 +631,11 @@ def _transformers():
         *[(f"{type(t).__name__} missing_values=0", lambda t=t: t.fit(XI), XI, XIT) for t in (
             SimpleImputer(missing_values=0.0, add_indicator=True),
             SimpleImputer(missing_values=0, strategy="median"),
-            KNNImputer(missing_values=0.0, n_neighbors=3),
             IterativeImputer(missing_values=0.0, add_indicator=True, random_state=0))],
+        # Not on XI: small integers tie on distance, and which tied rows count
+        # as the nearest differs between platforms' sorts.
+        ("KNNImputer missing_values=0", lambda: KNNImputer(
+            missing_values=0.0, n_neighbors=3).fit(XZ), XZ, XZT),
         *[(f"{name} sparse", lambda make=make: make().fit(XS), XS, XST) for name, make in (
             ("Isomap", lambda: Isomap(n_neighbors=5)),
             ("Isomap radius", lambda: Isomap(n_neighbors=None, radius=3.0)),
@@ -925,8 +939,10 @@ _REFUSED = [
         metric="manhattan", priors="empirical").fit(X, Y3), "manhattan"),
     ("LabelSpreading callable kernel", lambda: _sk("semi_supervised", "LabelSpreading")(
         kernel=lambda a, b: a @ b.T).fit(X, YSEMI), "callable"),
-    ("calibrated SVC with probabilities", lambda: _sk("calibration", "CalibratedClassifierCV")(
-        _sk("svm", "SVC")(probability=True, random_state=0), cv=2).fit(X, Y3), "probability"),
+    *([] if SKLEARN_1_10 else [
+        ("calibrated SVC with probabilities", lambda: _sk("calibration", "CalibratedClassifierCV")(
+            _sk("svm", "SVC")(probability=True, random_state=0), cv=2).fit(X, Y3),
+         "probability")]),
     ("FeatureAgglomeration median", lambda: _sk("cluster", "FeatureAgglomeration")(
         2, pooling_func=np.median).fit(X), "pooling_func"),
     ("LDA lsqr transform", lambda: P(_sk("discriminant_analysis", "LinearDiscriminantAnalysis")(
