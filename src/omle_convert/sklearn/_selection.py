@@ -11,6 +11,7 @@ _SELECTION_CLASSES: frozenset[str] = frozenset({
     "SelectFdr",
     "SelectFpr",
     "SelectFwe",
+    "GenericUnivariateSelect",
     "VarianceThreshold",
     "SelectFromModel",
     "RFE",
@@ -21,6 +22,9 @@ _SELECTION_CLASSES: frozenset[str] = frozenset({
 
 def _feature_selector(t, input_name: str, prefix: str, builder: Builder) -> str:
     indices = t.get_support(indices=True).tolist()
+    if not indices:
+        raise ValueError(f"{type(t).__name__} selects no features (scikit-learn warns of "
+                         "it too): there is nothing to convert")
     out = builder.unique_name(f"{prefix}_take_slots")
     builder.add_node(omle.Node(
         name=out,

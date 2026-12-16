@@ -306,6 +306,8 @@ _CONVERTERS = [
     ("omle_convert.sklearn",   ["from_sklearn"]),
     ("omle_convert.pmml",      ["from_pmml", "from_pmml_string"]),
     ("omle_convert.spark",     ["from_spark", "from_spark_live"]),
+    ("omle_convert.statsmodels", ["from_statsmodels"]),
+    ("omle_convert.mlxtend",   ["from_mlxtend_rules"]),
     # omle_convert/__init__.py does `from omle_convert.sklearn import from_sklearn`
     # at import time, and _convert_object calls those bare names. Patching only
     # the defining modules above leaves those copies untouched, so every
@@ -317,6 +319,7 @@ _CONVERTERS = [
         "from_sklearn",
         "from_spark", "from_spark_live",
         "from_xgboost", "from_xgboost_json",
+        "from_statsmodels", "from_mlxtend_rules",
     ]),
 ]
 
@@ -618,3 +621,91 @@ def mixed_df():
                     np.where(df["segment"] == "high", 2, 3)))
 
     return df, y_regression, y_binary, y_multiclass
+
+
+def _runtime_has_precision_fixes() -> bool:
+    """omle-runtime 0.5.4 reads FLOAT64 constants at full width (0.5.3 read a
+    float32 copy). Probe rather than check a version, so a local build counts."""
+    import numpy as np
+    pytest.importorskip("omle_runtime")
+    pytest.importorskip("sklearn")
+    from sklearn.linear_model import LinearRegression
+    from sklearn.pipeline import make_pipeline
+    from sklearn.preprocessing import MinMaxScaler
+    X = np.array([[0.1], [0.7], [1.0 / 3.0]])     # 0.1 and 0.6 are not float32 values
+    pipe = make_pipeline(MinMaxScaler(), LinearRegression()).fit(X, X.ravel())
+    try:
+        import omle_runtime as omr
+
+        from omle.proto.convert import ir_to_proto
+        from omle_convert import from_sklearn
+        got = np.asarray(omr.load_bytes(ir_to_proto(from_sklearn(pipe)).SerializeToString())
+                         .predict(X), float).ravel()
+    except Exception:
+        return False
+    return bool(np.max(np.abs(got - pipe.predict(X))) < 1e-14)
+
+
+@pytest.fixture
+def precision_runtime():
+    """Skip unless omle-runtime 0.5.4: full-width constants, model precision,
+    the GaussianMixture covariances the spec defines."""
+    if not _runtime_has_precision_fixes():
+        pytest.skip("needs omle-runtime 0.5.4 (full-width constants, model precision)")
+
+
+
+_RUNTIME_0_2 = None
+
+
+def runtime_has_0_2_fixes() -> bool:
+    """Whether the installed omle-runtime has two fixes from OMLE 0.2 that
+    converted models rely on: the PROBIT post-transform is the normal CDF
+    (earlier releases computed the normal quantile function there), and a
+    Derive computing numbers from string inputs alone keeps them in double
+    (earlier releases rounded them to float32)."""
+    global _RUNTIME_0_2
+    if _RUNTIME_0_2 is None:
+        import omle_runtime
+
+        import omle
+        from omle.ir.expression import Expression
+        from omle.ir.types import Scalar
+        f64 = omle.DataType.FLOAT64
+        column = omle.TensorType(dtype=f64, shape=[-1])
+
+        def model(inputs, node):
+            return omle.OMLEModel(
+                inputs=inputs,
+                outputs=[omle.OutputSpec(name="y", role=omle.OutputRole.PREDICTION, type=column)],
+                nodes=[node],
+                operator_imports=[omle.NamespaceImport(namespace=node.domain)],
+                function_imports=[omle.NamespaceImport(namespace="omle.functions")])
+        out = [omle.NodeOutput(name="y", role=omle.OutputRole.PREDICTION, type=column)]
+        probit = model(
+            [omle.InputSpec(name="x", type=omle.TensorType(dtype=f64, shape=[-1, 1]))],
+            omle.Node(name="probit", domain="omle.ml", op="Linear",
+                      inputs=[omle.NodeInput(name="x")], outputs=out,
+                      linear=omle.Linear(
+                          task_type=omle.TaskType.REGRESSION,
+                          coefficients=omle.TensorValue(tensor=omle.Tensor(
+                              type=omle.TensorType(dtype=f64, shape=[1]), float64_data=[1.0])),
+                          post_transform=omle.PostTransform.PROBIT)))
+        lookup = model(
+            [omle.InputSpec(name="g", type=omle.TensorType(dtype=omle.DataType.STRING,
+                                                           shape=[-1]))],
+            omle.Node(name="lookup", domain="omle.core", op="Derive",
+                      inputs=[omle.NodeInput(name="g")], outputs=out,
+                      attributes=[omle.Attribute(name="expr", expr=Expression.from_apply(
+                          "omle.functions.map_values", Expression.from_ref("g"),
+                          Expression.from_literal(Scalar.string("a")),
+                          Expression.from_literal(Scalar.float(1 / 3))))]))
+        try:
+            def run(m, x):
+                return float(np.asarray(omle_runtime.load_bytes(
+                    omle.to_proto_bytes(m)).predict(x)).ravel()[0])
+            _RUNTIME_0_2 = (abs(run(probit, np.array([[-1.5]])) - 0.06680720126885806) < 1e-12
+                            and run(lookup, pd.DataFrame({"g": ["a"]})) == 1 / 3)
+        except Exception:
+            _RUNTIME_0_2 = False
+    return _RUNTIME_0_2

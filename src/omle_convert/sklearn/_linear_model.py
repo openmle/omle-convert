@@ -19,6 +19,12 @@ _LINEAR_ESTIMATOR_CLASSES: frozenset[str] = frozenset({
     "BayesianRidge", "ARDRegression", "HuberRegressor", "TheilSenRegressor",
     "QuantileRegressor", "OrthogonalMatchingPursuit",
     "SGDRegressor", "PassiveAggressiveRegressor",
+    # Cross-validated fits predict as the estimator they choose.
+    "RidgeCV", "LassoCV", "ElasticNetCV", "LarsCV", "LassoLarsCV", "LassoLarsIC",
+    "OrthogonalMatchingPursuitCV", "MultiTaskLassoCV", "MultiTaskElasticNetCV",
+    # Generalized linear models: the inverse link as post_transform.
+    "PoissonRegressor", "GammaRegressor", "TweedieRegressor",
+    "LinearDiscriminantAnalysis",
     # Classifiers
     "LogisticRegression", "LogisticRegressionCV",
     "RidgeClassifier", "RidgeClassifierCV",
@@ -26,6 +32,18 @@ _LINEAR_ESTIMATOR_CLASSES: frozenset[str] = frozenset({
 })
 
 _BAYESIAN_LINEAR_CLASSES: frozenset[str] = frozenset({"BayesianRidge", "ARDRegression"})
+
+
+def _glm_log_link(estimator) -> bool:
+    """Poisson and Gamma regressors predict exp(X @ coef + b); a Tweedie
+    regressor too unless its link is identity ('auto': power <= 0)."""
+    name = type(estimator).__name__
+    if name in ("PoissonRegressor", "GammaRegressor"):
+        return True
+    if name == "TweedieRegressor":
+        link = estimator.link
+        return link == "log" or (link == "auto" and estimator.power > 0)
+    return False
 
 
 def _convert_linear(estimator, input_name, task: TaskType, n_classes: int, builder: Builder) -> None:
@@ -58,7 +76,9 @@ def _convert_linear(estimator, input_name, task: TaskType, n_classes: int, build
             noise_precision_tensor = builder.body_tensor_value("linear_noise_precision",
                                                                 np.array([float(alpha)]))
 
-    if task == TaskType.REGRESSION:
+    if task == TaskType.REGRESSION and _glm_log_link(estimator):
+        post_transform = PostTransform.EXP
+    elif task == TaskType.REGRESSION:
         post_transform = PostTransform.POST_TRANSFORM_UNSPECIFIED
     elif task == TaskType.BINARY:
         post_transform = PostTransform.SIGMOID

@@ -79,7 +79,9 @@ def from_spark(
         (e.g. ``"© 2025 Acme Corp"``).
     """
     meta = _read_metadata(spark_save_path)
-    if _short_class(meta.get("class", "")) == "PipelineModel":
+    # RFormulaModel and ALSModel convert as pipelines of their own (see
+    # _AS_OWN_PIPELINE).
+    if _short_class(meta.get("class", "")) in ("PipelineModel", "RFormulaModel", "ALSModel"):
         return from_saved_pipeline(
             spark_save_path,
             feature_names=feature_names,
@@ -233,7 +235,12 @@ def _attach_auxiliary(
     # Per-column inputs (feature_cols provided): pass a pandas DataFrame.
     # Multi-col transformer (e.g. Imputer): stack all inputCols into a 2-D matrix.
     # Single-tensor input: extract the assembled feature vector as numpy.
-    if feature_cols:
+    input_names = [s.name for s in omle_model.inputs]
+    if len(input_names) > 1 and all(c in dataset.columns for c in input_names):
+        # Several model inputs, all DataFrame columns (per-column inputs, or a
+        # feature vector with a GLM's offset column): mapped by name.
+        X_in = dataset.select(input_names).toPandas()
+    elif feature_cols:
         X_pd = dataset.select(feature_cols).toPandas()
         X_in = X_pd
     else:

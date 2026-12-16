@@ -118,6 +118,23 @@ def _convert_multioutput_classifier(estimator, input_name, builder: Builder) -> 
 
 # ── ClassifierChain / RegressorChain ─────────────────────────────────────────
 
+def _label_value(classes, index_name: str, prefix: str, builder: Builder) -> str:
+    """The label a class index stands for: sklearn's chain appends predict's
+    labels, not their indices, to the features of the next link."""
+    import numpy as np
+
+    from ._more import _derive, _fn, _num, _ref
+    classes = np.asarray(classes)
+    if classes.dtype.kind not in "biuf":
+        raise NotImplementedError("ClassifierChain with non-numeric labels")
+    if np.array_equal(classes, np.arange(len(classes))):
+        return index_name
+    expr = _num(classes[-1])
+    for k in reversed(range(len(classes) - 1)):
+        expr = _fn("if", _fn("equal", _ref(index_name), _num(k)), _num(classes[k]), expr)
+    return _derive(builder, f"{prefix}label", expr, [index_name])
+
+
 def _convert_chain(estimator, input_name, builder: Builder) -> None:
     """Convert ClassifierChain / RegressorChain to a sequential DAG.
 
@@ -135,6 +152,10 @@ def _convert_chain(estimator, input_name, builder: Builder) -> None:
     )
 
     is_regression = "Regressor" in type(estimator).__name__
+    method = getattr(estimator, "chain_method_", "predict")
+    if not is_regression and method != "predict":
+        raise NotImplementedError(f"ClassifierChain(chain_method={method!r}): only 'predict' "
+                                  "chains convert")
     estimators_ = estimator.estimators_
     n_outputs = len(estimators_)
     _order = getattr(estimator, "order_", None)
@@ -161,8 +182,10 @@ def _convert_chain(estimator, input_name, builder: Builder) -> None:
         out = convert_estimator_to_node(
             est, current_features, child_task, child_n, builder, name_prefix=prefix,
         )
-        y_step = out[0]  # y_pred (binary label) — used as chain feature
+        y_step = out[0]  # y_pred (class index) — the chain feature is its label
         chain_preds.append((target_idx, y_step))
+        chain_feature = y_step if is_regression else _label_value(est.classes_, y_step,
+                                                                    prefix, builder)
 
         # For classifiers, also extract positive-class prob (col 1 of y_prob)
         # for the final y_prob output.
@@ -179,7 +202,7 @@ def _convert_chain(estimator, input_name, builder: Builder) -> None:
             chain_probs.append((target_idx, pos_name))
 
         if step_idx < n_outputs - 1:
-            # Chain feature = binary y_pred (0/1), matching sklearn's chain_method_='predict'.
+            # Chain feature = the predicted label, as sklearn's chain_method_='predict'.
             current_n_cols += 1
             next_feat = builder.unique_name(f"chain_feat_{step_idx + 1}")
             feat_type = out_type(current_n_cols) if current_n_cols > 0 else None
@@ -187,7 +210,7 @@ def _convert_chain(estimator, input_name, builder: Builder) -> None:
                 name=next_feat,
                 domain="omle.core",
                 op="Concat",
-                inputs=_node_inputs(current_features) + [omle.NodeInput(name=y_step)],
+                inputs=_node_inputs(current_features) + [omle.NodeInput(name=chain_feature)],
                 outputs=[omle.NodeOutput(name=next_feat, type=feat_type)],
                 attributes=[],
             ))

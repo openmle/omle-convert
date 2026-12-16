@@ -1,20 +1,30 @@
 """sklearn text transformers → OMLE omle.text operators.
 
-Supported:
-  CountVectorizer    → [RegexTokenize] → [StopWordsRemove] → [NGram] → CountVectorize
-  TfidfTransformer   → TfIdfTransform
-  TfidfVectorizer    → (CountVectorizer chain) → TfIdfTransform
-  HashingVectorizer  → [RegexTokenize] → [NGram] → HashingVectorize
+Each vectorizer lowers to the steps scikit-learn runs, in its order:
+
+  CountVectorizer    → RegexTokenizer (lowercase=) → [StopWordsRemover] → [NGram]
+                       → CountVectorizer
+  TfidfTransformer   → [Derive: 1 + ln tf] → [TfIdfTransformer] → [Normalizer]
+  TfidfVectorizer    → (the CountVectorizer chain) → (the TfidfTransformer chain)
+  HashingVectorizer  → RegexTokenizer (lowercase=) → [StopWordsRemover] → [NGram]
+                       → HashingVectorizer → [Normalizer]
+
+Options with no OMLE equivalent (a callable analyzer, preprocessor or
+tokenizer, character analyzers, strip_accents, a token_pattern with a capturing
+group, file or filename input) raise NotImplementedError rather than convert to
+something that computes different features.
 """
 from __future__ import annotations
 
 import re
+import warnings
 
 import numpy as np
 
 import omle
 
 from ._builder import Builder
+from ._preprocessing import SKLEARN_ZERO_NORM
 
 
 def _op_snake(op: str) -> str:
@@ -45,27 +55,71 @@ def _text_node(op: str, input_name: str, output_name: str,
     return output_name
 
 
-def _tokenize(t, input_name: str, prefix: str, builder: Builder) -> str:
-    """Emit a RegexTokenize node. Output tensor: {input_name}_tokens."""
+def _check_convertible(t) -> None:
+    name = type(t).__name__
+    def refuse(why):
+        raise NotImplementedError(f"{name}: {why} does not convert to OMLE")
     analyzer = getattr(t, "analyzer", "word")
+    if callable(analyzer):
+        refuse("a callable analyzer")
     if analyzer != "word":
-        return input_name  # char/char_wb: no tokenizer emitted
+        refuse(f"analyzer={analyzer!r} (character n-grams)")
+    if getattr(t, "preprocessor", None) is not None:
+        refuse("a custom preprocessor")
+    if getattr(t, "tokenizer", None) is not None:
+        refuse("a custom tokenizer")
+    if getattr(t, "strip_accents", None) is not None:
+        refuse(f"strip_accents={t.strip_accents!r}")
+    if getattr(t, "input", "content") != "content":
+        refuse(f"input={t.input!r}")
+    pattern = getattr(t, "token_pattern", None)
+    if pattern is not None and re.compile(pattern).groups > 0:
+        refuse("a token_pattern with a capturing group (the group, not the match, "
+               "is the token)")
 
+
+# (?u), an optional \b, \w repeated with + on the last, an optional \b: the
+# patterns the runtime matches with Unicode word characters, as Python does.
+_WORD_RUN = re.compile(r"^\(\?u\)(\\b)?(\\w)+\+(\\b)?$")
+
+
+def _tokenize(t, input_name: str, prefix: str, builder: Builder) -> str:
+    """RegexTokenizer: scikit-learn's preprocess (lowercase) and tokenize."""
+    _check_convertible(t)
     pattern = getattr(t, "token_pattern", None) or r"(?u)\b\w\w+\b"
+    # A Python str pattern is Unicode unless it says (?a); RE2 and the runtime
+    # need the (?u) flag to read \w that way.
+    if not pattern.startswith("(?u)") and "(?a)" not in pattern:
+        pattern = "(?u)" + pattern
+    if not _WORD_RUN.match(pattern) and re.search(r"\\[wWbBdDsS]", pattern):
+        warnings.warn(
+            f"{type(t).__name__}: token_pattern {pattern!r} uses character classes the "
+            "runtime evaluates as ASCII; tokens of non-ASCII text can differ from "
+            "scikit-learn's", stacklevel=4)
     tok_out = builder.unique_name(f"{input_name}_tokens")
     return _text_node("RegexTokenizer", input_name, tok_out, [
         omle.Attribute(name="pattern", s=pattern),
+        omle.Attribute(name="gaps", b=False),
+        omle.Attribute(name="lowercase", b=bool(getattr(t, "lowercase", True))),
     ], builder, prefix=prefix)
 
 
 def _stop_words(t, tok_name: str, prefix: str, builder: Builder) -> str:
-    """Emit StopWordsRemove if stop words are configured. Output tensor: {tok_name}_sw."""
-    stop_words = getattr(t, "stop_words_", None)
+    """StopWordsRemover for the configured stop-word list, compared exactly.
+
+    scikit-learn drops the words of get_stop_words() after tokenizing and
+    before forming n-grams. (stop_words_ is something else: the terms max_df,
+    min_df and max_features pruned from the vocabulary. They are absent from
+    the vocabulary already, and removing them before n-grams would change
+    which n-grams form.)
+    """
+    stop_words = t.get_stop_words()
     if not stop_words:
         return tok_name
     sw_out = builder.unique_name(f"{tok_name}_sw")
     return _text_node("StopWordsRemover", tok_name, sw_out, [
         builder.string_tensor_attr("stop_words", f"{prefix}_stopwords", sorted(stop_words)),
+        omle.Attribute(name="case_sensitive", b=True),
     ], builder, prefix=prefix)
 
 
@@ -75,10 +129,24 @@ def _ngram(t, tok_name: str, prefix: str, builder: Builder) -> str:
     if ngram_min == 1 and ngram_max == 1:
         return tok_name
     ng_out = builder.unique_name(f"{tok_name}_ngrams")
-    attrs = [omle.Attribute(name="n_max", i=ngram_max)]
-    if ngram_min != 1:
-        attrs.append(omle.Attribute(name="n_min", i=ngram_min))
+    attrs = [omle.Attribute(name="n_min", i=ngram_min),
+             omle.Attribute(name="n_max", i=ngram_max)]
     return _text_node("NGram", tok_name, ng_out, attrs, builder, prefix=prefix)
+
+
+def _normalize(t, name: str, prefix: str, builder: Builder) -> str:
+    """omle.feature/Normalizer for norm='l1' or 'l2'; nothing for norm=None."""
+    norm = getattr(t, "norm", None)
+    if norm is None:
+        return name
+    out = builder.unique_name(f"{name}_norm")
+    builder.add_node(omle.Node(
+        name=builder.unique_node_name(f"{prefix}_normalizer"), domain="omle.feature",
+        op="Normalizer", inputs=[omle.NodeInput(name=name)],
+        outputs=[omle.NodeOutput(name=out)],
+        attributes=[omle.Attribute(name="norm", s=str(norm)),
+                    omle.Attribute(name="zero_threshold", f64=SKLEARN_ZERO_NORM)]))
+    return out
 
 
 def _count_vectorize(t, seq_name: str, prefix: str, builder: Builder) -> str:
@@ -89,15 +157,38 @@ def _count_vectorize(t, seq_name: str, prefix: str, builder: Builder) -> str:
     return _text_node("CountVectorizer", seq_name, out, [
         builder.string_tensor_attr("vocabulary", f"{prefix}_vocab", vocab),
         omle.Attribute(name="binary", b=binary),
+        omle.Attribute(name="output_dtype", s="FLOAT64"),
     ], builder, prefix=prefix)
 
 
 def _tfidf_weight(t, cv_name: str, prefix: str, builder: Builder) -> str:
-    """Emit a TfIdfTransform node. Output tensor: {cv_name}_tfidf."""
-    out = builder.unique_name(f"{cv_name}_tfidf")
-    return _text_node("TfIdfTransformer", cv_name, out, [
-        builder.tensor_attr("idf", f"{prefix}_idf", np.asarray(t.idf_)),
-    ], builder, prefix=prefix)
+    """scikit-learn's TfidfTransformer.transform: 1 + ln(tf) when sublinear_tf,
+    times idf when use_idf, then the row norm."""
+    cur = cv_name
+    if getattr(t, "sublinear_tf", False):
+        x = omle.Expression.from_ref(cur)
+        zero = omle.Expression.from_literal(omle.Scalar.float(0.0))
+        expr = omle.Expression.from_apply(
+            "omle.functions.if",
+            omle.Expression.from_apply("omle.functions.greater_than", x, zero),
+            omle.Expression.from_apply(
+                "omle.functions.add",
+                omle.Expression.from_apply("omle.functions.log", x),
+                omle.Expression.from_literal(omle.Scalar.float(1.0))),
+            zero)
+        out = builder.unique_name(f"{cur}_sublinear")
+        builder.add_node(omle.Node(
+            name=builder.unique_node_name(f"{prefix}_sublinear_tf"), domain="omle.core",
+            op="Derive", inputs=[omle.NodeInput(name=cur)],
+            outputs=[omle.NodeOutput(name=out)],
+            attributes=[omle.Attribute(name="expr", expr=expr)]))
+        cur = out
+    if getattr(t, "use_idf", True):
+        out = builder.unique_name(f"{cur}_tfidf")
+        cur = _text_node("TfIdfTransformer", cur, out, [
+            builder.tensor_attr("idf", f"{prefix}_idf", np.asarray(t.idf_)),
+        ], builder, prefix=prefix)
+    return _normalize(t, cur, prefix, builder)
 
 
 def _count_vectorizer(t, input_name: str, prefix: str, builder: Builder) -> str:
@@ -112,25 +203,26 @@ def _tfidf_transformer(t, input_name: str, prefix: str, builder: Builder) -> str
 
 
 def _tfidf_vectorizer(t, input_name: str, prefix: str, builder: Builder) -> str:
-    cur = _tokenize(t, input_name, prefix, builder)
-    cur = _stop_words(t, cur, prefix, builder)
-    cur = _ngram(t, cur, prefix, builder)
-    cur = _count_vectorize(t, cur, prefix, builder)
+    cur = _count_vectorizer(t, input_name, prefix, builder)
     return _tfidf_weight(t, cur, prefix, builder)
 
 
 def _hashing_vectorizer(t, input_name: str, prefix: str, builder: Builder) -> str:
     cur = _tokenize(t, input_name, prefix, builder)
+    cur = _stop_words(t, cur, prefix, builder)
     cur = _ngram(t, cur, prefix, builder)
-    num_features = int(getattr(t, "n_features", 2 ** 20))
-    binary = bool(getattr(t, "binary", False))
-    alternate_sign = bool(getattr(t, "alternate_sign", False))
     out = builder.unique_name(f"{cur}_hv")
-    return _text_node("HashingVectorizer", cur, out, [
-        omle.Attribute(name="num_features", i=num_features),
-        omle.Attribute(name="binary", b=binary),
-        omle.Attribute(name="alternate_sign", b=alternate_sign),
+    cur = _text_node("HashingVectorizer", cur, out, [
+        omle.Attribute(name="num_features", i=int(t.n_features)),
+        omle.Attribute(name="binary", b=bool(t.binary)),
+        omle.Attribute(name="alternate_sign", b=bool(t.alternate_sign)),
+        # sklearn.utils.murmurhash3_32 with seed 0; column abs(h) % n_features.
+        omle.Attribute(name="hash_function", s="murmurhash3"),
+        omle.Attribute(name="seed", i=0),
+        omle.Attribute(name="index_rule", s="abs_mod"),
+        omle.Attribute(name="output_dtype", s="FLOAT64"),
     ], builder, prefix=prefix)
+    return _normalize(t, cur, prefix, builder)
 
 
 _TEXT_DISPATCH = {

@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
+import omle
 from omle.ir.bodies import Tree
 from omle.ir.enums import TreeNodeKind, TreeSplitOp
 
@@ -16,13 +17,31 @@ if TYPE_CHECKING:
 _TREE_LEAF = -1
 
 
+
+def float32_thresholds(thresholds) -> np.ndarray:
+    """scikit-learn's thresholds as float32, each the largest float32 <= it.
+
+    scikit-learn casts X to float32 before a tree compares it with a float64
+    threshold t. For a float32 value x, x <= t exactly when x <= t32, the
+    largest float32 not above t, so storing t32 as a FLOAT32 threshold makes
+    the runtime round the features to float32 and compare as scikit-learn
+    does. Comparing float64 features with t instead disagrees for values that
+    float32 rounding moves across t.
+    """
+    t = np.asarray(thresholds, dtype=np.float64)
+    t32 = t.astype(np.float32)
+    over = t32.astype(np.float64) > t
+    t32[over] = np.nextafter(t32[over], np.float32(-np.inf))
+    return t32
+
 def cls_prob(v: np.ndarray, k: int) -> float:
     """Normalised probability of class *k* from a raw sklearn leaf value array."""
     total = float(v.sum())
     return float(v[k]) / total if total > 0.0 else 0.0
 
 
-def parse_dt_tree(tree_, leaf_fn, builder: "Builder | None" = None) -> Tree:
+def parse_dt_tree(tree_, leaf_fn, builder: "Builder | None" = None, output: int = 0,
+                  leaf_ids: bool = False) -> Tree:
     """Convert a sklearn ``Tree_`` internal object to an OMLE ``Tree``.
 
     Nodes are reordered from sklearn's DFS layout to BFS order.
@@ -35,6 +54,11 @@ def parse_dt_tree(tree_, leaf_fn, builder: "Builder | None" = None) -> Tree:
     leaf_fn:
         Callable applied to ``tree_.value[node_id, 0, :]`` at each leaf to
         produce the scalar leaf value stored in the OMLE Tree.
+    output:
+        Which target's values (``tree_.value[node_id, output, :]``) a
+        multi-target tree's leaves take.
+    leaf_ids:
+        Store each leaf's own node id (what ``apply`` returns) instead.
     """
     # BFS traversal from root (node 0)
     bfs_order: list[int] = []
@@ -72,7 +96,8 @@ def parse_dt_tree(tree_, leaf_fn, builder: "Builder | None" = None) -> Tree:
             split_op.append(TreeSplitOp.SPLIT_OP_UNSPECIFIED)
             children_count.append(0)
             default_child.append(0)
-            leaf_value.append(leaf_fn(tree_.value[orig_id, 0, :]))
+            leaf_value.append(float(orig_id) if leaf_ids
+                              else leaf_fn(tree_.value[orig_id, output, :]))
         else:
             node_kind.append(TreeNodeKind.BRANCH)
             split_feature.append(int(tree_.feature[orig_id]))
@@ -90,12 +115,15 @@ def parse_dt_tree(tree_, leaf_fn, builder: "Builder | None" = None) -> Tree:
             leaf_value.append(0.0)
 
     if builder is not None:
-        st_tv = builder.body_tensor_value("split_threshold", np.array(split_threshold))
+        st_tv = builder.body_tensor_value("split_threshold", float32_thresholds(split_threshold),
+                                          dtype=omle.DataType.FLOAT32)
         lv_tv = builder.body_tensor_value("leaf_value", np.array(leaf_value))
     else:
         from omle.ir.tensor import Tensor
         from omle.ir.types import TensorValue
-        st_tv = TensorValue.of_tensor(Tensor(float64_data=split_threshold))
+        st_tv = TensorValue.of_tensor(Tensor(
+            type=omle.TensorType(dtype=omle.DataType.FLOAT32, shape=[len(split_threshold)]),
+            float32_data=float32_thresholds(split_threshold).tolist()))
         lv_tv = TensorValue.of_tensor(Tensor(float64_data=leaf_value))
 
     return Tree(
@@ -112,11 +140,21 @@ def parse_dt_tree(tree_, leaf_fn, builder: "Builder | None" = None) -> Tree:
     )
 
 
-def parse_dt_tree_multiclass(tree_, n_classes: int, builder: "Builder | None" = None) -> Tree:
+def parse_dt_tree_multitarget(tree_, builder: "Builder | None" = None) -> Tree:
+    """A multi-target regression tree: each leaf's vector holds its value for
+    every target (``tree_.value[leaf, :, 0]``)."""
+    k = int(tree_.n_outputs)
+    return parse_dt_tree_multiclass(tree_, k, builder,
+                                    leaf_fn=lambda v_all: [float(x) for x in v_all[:, 0]])
+
+
+def parse_dt_tree_multiclass(tree_, n_classes: int, builder: "Builder | None" = None,
+                             leaf_fn=None) -> Tree:
     """Convert a sklearn Tree_ to an OMLE Tree with vector leaves for multiclass.
 
     Each leaf stores a flat probability vector of length n_classes in leaf_vector,
     addressed by leaf_vector_index.  Branch nodes store 0 in leaf_vector_index.
+    ``leaf_fn``, given ``tree_.value[leaf]``, returns the vector instead.
     """
     bfs_order: list[int] = []
     queue = [0]
@@ -155,10 +193,13 @@ def parse_dt_tree_multiclass(tree_, n_classes: int, builder: "Builder | None" = 
             children_count.append(0)
             default_child.append(0)
             leaf_vector_index.append(vec_ptr)
-            vals  = tree_.value[orig_id, 0, :]
-            total = float(vals.sum())
-            for k in range(n_classes):
-                leaf_vector.append(float(vals[k]) / total if total > 0.0 else 0.0)
+            if leaf_fn is not None:
+                leaf_vector.extend(leaf_fn(tree_.value[orig_id]))
+            else:
+                vals  = tree_.value[orig_id, 0, :]
+                total = float(vals.sum())
+                for k in range(n_classes):
+                    leaf_vector.append(float(vals[k]) / total if total > 0.0 else 0.0)
             vec_ptr += n_classes
         else:
             node_kind.append(TreeNodeKind.BRANCH)
@@ -177,12 +218,15 @@ def parse_dt_tree_multiclass(tree_, n_classes: int, builder: "Builder | None" = 
             leaf_vector_index.append(0)
 
     if builder is not None:
-        st_tv = builder.body_tensor_value("split_threshold", np.array(split_threshold))
+        st_tv = builder.body_tensor_value("split_threshold", float32_thresholds(split_threshold),
+                                          dtype=omle.DataType.FLOAT32)
         lv_tv = builder.body_tensor_value("leaf_vector", np.array(leaf_vector))
     else:
         from omle.ir.tensor import Tensor
         from omle.ir.types import TensorValue
-        st_tv = TensorValue.of_tensor(Tensor(float64_data=split_threshold))
+        st_tv = TensorValue.of_tensor(Tensor(
+            type=omle.TensorType(dtype=omle.DataType.FLOAT32, shape=[len(split_threshold)]),
+            float32_data=float32_thresholds(split_threshold).tolist()))
         lv_tv = TensorValue.of_tensor(Tensor(float64_data=leaf_vector))
 
     return Tree(
@@ -284,6 +328,7 @@ def parse_histgb_nodes(nodes, builder: "Builder | None" = None) -> Tree:
             leaf_value.append(0.0)
 
     if builder is not None:
+        # HistGradientBoosting compares float64 X with float64 thresholds.
         st_tv = builder.body_tensor_value("split_threshold", np.array(split_threshold))
         lv_tv = builder.body_tensor_value("leaf_value", np.array(leaf_value))
     else:

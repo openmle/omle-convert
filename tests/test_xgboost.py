@@ -152,7 +152,7 @@ class TestXGBRegressor:
         # Bare XGBRegressor: only xgboost in source_frameworks (not sklearn)
         assert m.metadata.source_frameworks[0].name == "xgboost"
         assert len(m.metadata.source_frameworks) == 1
-        assert m.metadata.format_version == "0.1.0"
+        assert m.metadata.format_version == omle.FORMAT_VERSION
 
     def test_single_output_prediction(self, xgb_regressor):
         m = from_xgboost(xgb_regressor)
@@ -535,9 +535,9 @@ class TestXGBMixedData:
         pipeline, cols = xgb_mixed_regression
         df, _, _, _ = mixed_df
         m = from_xgboost(pipeline, X=df[cols])
-        # InputSpec reflects actual training-data column dtype
+        # The InputSpec is the precision the model computes in: float32 for this booster, whatever the data
         input_by_name = {s.name: s for s in m.inputs}
-        assert input_by_name["income"].type.dtype == omle.DataType.FLOAT64
+        assert input_by_name["income"].type.dtype == omle.DataType.FLOAT32
         # Feature.type reflects XGBoost's internal float32 precision for float columns;
         # non-float columns keep their own dtype
         feat_by_name = {f.name: f for f in m.model_schema.features}
@@ -1305,7 +1305,7 @@ class TestXGBCatStringDataFrame:
         df, _, _, _ = cat_mixed_df
         m = from_xgboost(xgb_cat_mixed, X=df)
         input_by_name = {s.name: s for s in m.inputs}
-        assert input_by_name["income"].type.dtype == omle.DataType.FLOAT64
+        assert input_by_name["income"].type.dtype == omle.DataType.FLOAT32
         assert input_by_name["stock"].type.dtype  == omle.DataType.FLOAT32
 
     def test_categorical_features_are_string_nominal(self, xgb_cat_mixed, cat_mixed_df):
@@ -1489,7 +1489,7 @@ class TestXGBNumericMixedDataFrame:
         input_by_name = {s.name: s for s in m.inputs}
         assert input_by_name["a_int"].type.dtype    == omle.DataType.INT64
         assert input_by_name["b_float32"].type.dtype == omle.DataType.FLOAT32
-        assert input_by_name["c_float64"].type.dtype == omle.DataType.FLOAT64
+        assert input_by_name["c_float64"].type.dtype == omle.DataType.FLOAT32
         assert input_by_name["d_bool"].type.dtype    == omle.DataType.BOOL
 
     def test_feature_dtypes_reflect_xgb_precision(self, xgb_numeric_mixed, numeric_mixed_df):
@@ -1583,7 +1583,7 @@ class TestXGBHomogeneousDataFrame:
         m = from_xgboost(model, X=df)
         assert len(m.inputs) == 1
         assert m.inputs[0].name == "X"
-        assert m.inputs[0].type.dtype == omle.DataType.FLOAT64
+        assert m.inputs[0].type.dtype == omle.DataType.FLOAT32
         assert m.inputs[0].type.shape == [-1, len(df.columns)]
 
     def test_features_name_range_f32(self, xgb_homogeneous_f32):
@@ -1649,10 +1649,10 @@ class TestXGBNumpyInputDtype:
         assert feat.type.dtype == omle.DataType.FLOAT32
 
     def test_float64_input_spec_dtype(self, xgb_regressor_f64, regression_data_f64):
-        # float64 numpy → InputSpec should reflect actual input dtype (FLOAT64)
+        # The InputSpec is the precision the model computes in: float32 for this booster, whatever the data
         X, _ = regression_data_f64  # float64
         m = from_xgboost(xgb_regressor_f64, X=X)
-        assert m.inputs[0].type.dtype == omle.DataType.FLOAT64
+        assert m.inputs[0].type.dtype == omle.DataType.FLOAT32
 
     def test_float64_feature_dtype_is_float32(self, xgb_regressor_f64, regression_data_f64):
         # Even with float64 input, XGBoost Feature.type is float32 (internal cast)
@@ -1670,13 +1670,13 @@ class TestXGBNumpyInputDtype:
     def test_binary_float64_input_spec(self, xgb_binary_f64, binary_data_f64):
         X, _ = binary_data_f64
         m = from_xgboost(xgb_binary_f64, X=X)
-        assert m.inputs[0].type.dtype == omle.DataType.FLOAT64
+        assert m.inputs[0].type.dtype == omle.DataType.FLOAT32
         assert m.model_schema.features[0].type.dtype == omle.DataType.FLOAT32
 
     def test_multiclass_float64_input_spec(self, xgb_multiclass_f64, multiclass_data_f64):
         X, _ = multiclass_data_f64
         m = from_xgboost(xgb_multiclass_f64, X=X)
-        assert m.inputs[0].type.dtype == omle.DataType.FLOAT64
+        assert m.inputs[0].type.dtype == omle.DataType.FLOAT32
         assert m.model_schema.features[0].type.dtype == omle.DataType.FLOAT32
 
 

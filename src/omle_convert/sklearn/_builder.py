@@ -38,20 +38,20 @@ class Builder:
         self._used_node_names.add(name)
         return name
 
-    def add_tensor(self, base_name: str, data: np.ndarray) -> str:
-        """Store a float64 constant tensor and return its unique name."""
+    def add_tensor(self, base_name: str, data: np.ndarray,
+                   dtype: omle.DataType = omle.DataType.FLOAT64) -> str:
+        """Store a FLOAT64 (or FLOAT32) constant tensor and return its unique name."""
         name = self.unique_name(base_name)
         flat = data.ravel()
         shape = list(data.shape) if data.ndim > 1 else [len(flat)]
+        f32 = dtype == omle.DataType.FLOAT32
         self.tensor_entries.append(omle.TensorEntry(
             id=name,
             dense=omle.Tensor(
                 name=name,
-                type=omle.TensorType(
-                    dtype=omle.DataType.FLOAT64,
-                    shape=shape,
-                ),
-                float64_data=flat.tolist(),
+                type=omle.TensorType(dtype=dtype, shape=shape),
+                **({"float32_data": flat.astype(np.float32).tolist()} if f32
+                   else {"float64_data": flat.astype(np.float64).tolist()}),
             )
         ))
         return name
@@ -103,6 +103,8 @@ class Builder:
             id=name,
             sparse=omle.SparseTensor(
                 name=name,
+                # The spec requires the [N, D] shape: D is not in the CSR arrays.
+                type=omle.TensorType(dtype=omle.DataType.FLOAT64, shape=list(csr.shape)),
                 csr=omle.CSRMatrix(
                     indices=csr.indices.tolist(),
                     indptr=csr.indptr.tolist(),
@@ -133,8 +135,9 @@ class Builder:
             else:
                 t = omle.Tensor(type=ttype, float64_data=flat.astype(np.float64).tolist())
             return omle.TensorValue(tensor=t)
-        name = self.add_tensor(base_name, data) if dtype != omle.DataType.FLOAT32 \
-               else self.add_tensor(base_name, data.astype(np.float64))
+        # A FLOAT32 tensor stays FLOAT32: its width is part of the model (a
+        # tree's float32 thresholds tell the runtime to compare in float32).
+        name = self.add_tensor(base_name, data, dtype=dtype)
         return omle.TensorValue(tensor_ref=omle.TensorRef(id=name))
 
     def tensor_attr(self, attr_name: str, base_name: str, data: np.ndarray) -> omle.Attribute:
@@ -179,7 +182,8 @@ class Builder:
         self.nodes.append(node)
 
     def namespace_imports(self) -> list[omle.NamespaceImport]:
-        return [omle.NamespaceImport(namespace=ns, version="0.1")
+        from .._common import _namespace_version
+        return [omle.NamespaceImport(namespace=ns, version=_namespace_version(ns))
                 for ns in sorted(self._namespaces) if ns]
 
 
@@ -194,3 +198,12 @@ def out_type(n_cols: int,
              dtype: omle.DataType = omle.DataType.FLOAT64) -> omle.TensorType:
     """Return a TensorType for a 2-D output with dynamic batch dimension."""
     return omle.TensorType(dtype=dtype, shape=[-1, n_cols])
+
+
+def sklearn_at_least(major: int, minor: int) -> bool:
+    """Whether the installed scikit-learn, the one that fitted the model being
+    converted, is major.minor or later: for behaviour a release changed."""
+    import sklearn
+
+    have = tuple(int(v) for v in sklearn.__version__.split(".")[:2])
+    return have >= (major, minor)

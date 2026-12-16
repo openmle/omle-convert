@@ -81,6 +81,17 @@ def _init_maps() -> None:
         sge.Trim:  "omle.functions.trim",
         sge.Neg:   "omle.functions.neg",
     }
+    # Classes sqlglot parses these Spark SQL functions into; looked up by name
+    # so an older sqlglot without one of them still imports.
+    for cls_name, fn in (
+        ("Sin", "sin"), ("Cos", "cos"), ("Tan", "tan"), ("Asin", "asin"),
+        ("Acos", "acos"), ("Atan", "atan"), ("Sinh", "sinh"), ("Cosh", "cosh"),
+        ("Tanh", "tanh"), ("Rint", "rint"), ("Length", "length"),
+        ("IsNan", "is_missing"), ("Negative", "neg"),
+    ):
+        cls = getattr(sge, cls_name, None)
+        if cls is not None:
+            _UNARY_FN_MAP[cls] = f"omle.functions.{fn}"
     _MAPS_INITIALIZED = True
 
 
@@ -94,6 +105,8 @@ def _init_string_types() -> None:
     if _STRING_NODE_TYPES:
         return
     _STRING_NODE_TYPES = {sge.Lower, sge.Upper, sge.Trim, sge.Concat, sge.Substring}
+    if getattr(sge, "Replace", None) is not None:
+        _STRING_NODE_TYPES.add(sge.Replace)
 
 
 def _is_string_producing(node) -> bool:
@@ -134,7 +147,63 @@ _ANON_FN_MAP: dict[str, str] = {
     "MOD":       "omle.functions.mod",
     "LN":        "omle.functions.log",
     "LOG":       "omle.functions.log",
+    "EXPM1":     "omle.functions.expm1",
+    "LOG1P":     "omle.functions.ln1p",
+    "HYPOT":     "omle.functions.hypot",
 }
+
+
+# ── Spark semantics in the spec's terms ───────────────────────────────────────
+
+def _fn(name: str, *args: Expression) -> Expression:
+    return Expression.from_apply(f"omle.functions.{name}", *args)
+
+
+def _num(v) -> Expression:
+    return Expression.from_literal(Scalar.int(v) if isinstance(v, int) else Scalar.float(v))
+
+
+def _spark_if(cond: Expression, then: Expression, else_: Expression) -> Expression:
+    """Spark's IF and CASE WHEN take the else branch for a null condition; the
+    spec's if gives null there, so the condition is coalesced to false."""
+    return _fn("if", _fn("coalesce", cond, _num(0)), then, else_)
+
+
+def _spark_substring(s: Expression, pos, length) -> Expression:
+    """Spark's SUBSTRING(s, pos[, len]) in the spec's 0-based substring.
+
+    Spark counts pos from 1; 0 is taken as 1, and a negative pos counts from
+    the end. A start before the first character shortens the length by as
+    much (SUBSTRING('abc', -5, 3) is 'a'); a length that ends up <= 0 gives ''.
+    Without a length, the rest of the string.
+    """
+    if length is None:
+        length = _fn("length", s)
+    if isinstance(pos, int):
+        if pos > 0:
+            return _fn("substring", s, _num(pos - 1), length)
+        if pos == 0:
+            return _fn("substring", s, _num(0), length)
+        start0 = _fn("add", _fn("length", s), _num(pos))
+    else:
+        start0 = _fn("if", _fn("greater_than", pos, _num(0)), _fn("sub", pos, _num(1)),
+                     _fn("if", _fn("less_than", pos, _num(0)),
+                         _fn("add", _fn("length", s), pos), _num(0)))
+    return _fn("substring", s, _fn("max", start0, _num(0)),
+               _fn("max", _fn("add", length, _fn("min", start0, _num(0))), _num(0)))
+
+
+def _int_literal(node):
+    """The integer a SQL literal (or its negation) is, else None."""
+    sign = 1
+    if isinstance(node, sge.Neg):
+        sign, node = -1, node.this
+    if isinstance(node, sge.Literal) and node.is_number:
+        try:
+            return sign * int(node.this)
+        except ValueError:
+            return None
+    return None
 
 
 # ── Expression builder ─────────────────────────────────────────────────────────
@@ -163,9 +232,47 @@ def _build_expr(node, col_to_tensor: dict) -> Expression:
                 return Expression.from_literal(Scalar.float(float(raw)))
         return Expression.from_literal(Scalar.string(node.this))
 
-    # CAST / TRY_CAST — pass through the inner expression; runtime widens types
+    # CAST / TRY_CAST. Spark truncates toward zero when casting to an integer
+    # type (INT(0.5) is 0) and maps non-zero to true for BOOLEAN; other casts
+    # pass the value through, the runtime widening types as needed.
     if isinstance(node, (sge.Cast, sge.TryCast)):
-        return _build_expr(node.this, col_to_tensor)
+        inner = _build_expr(node.this, col_to_tensor)
+        target = getattr(getattr(node, "to", None), "this", None)
+        target = getattr(target, "name", str(target or "")).upper()
+        if target in ("INT", "BIGINT", "SMALLINT", "TINYINT", "LONG", "SHORT", "BYTE"):
+            # trunc(x) = sign(x)·floor(|x|): the spec has no trunc function.
+            return Expression.from_apply(
+                "omle.functions.mul", Expression.from_apply("omle.functions.sign", inner),
+                Expression.from_apply("omle.functions.floor",
+                                      Expression.from_apply("omle.functions.abs", inner)))
+        if target == "BOOLEAN":
+            return Expression.from_apply("omle.functions.not_equal", inner,
+                                         Expression.from_literal(Scalar.int(0)))
+        return inner
+
+    # ROUND(x, d) rounds half away from zero, BROUND(x, d) half to even, at d
+    # decimal places (d < 0: tens, hundreds, ...). Done as rnd(x * 10^d) / 10^d.
+    # Spark rounds the decimal form of x (BigDecimal), so a value whose binary
+    # double sits just under a tie, 1.005 at d = 2 say, rounds down here and up
+    # in Spark.
+    is_bround = isinstance(node, sge.Anonymous) and (node.name or "").upper() == "BROUND"
+    if isinstance(node, sge.Round) or is_bround:
+        args = list(node.expressions) if is_bround else [node.this, node.args.get("decimals")]
+        fn = "omle.functions.rint" if is_bround else "omle.functions.round"
+        inner = _build_expr(args[0], col_to_tensor)
+        if len(args) < 2 or args[1] is None:
+            return Expression.from_apply(fn, inner)
+        d = args[1]
+        sign = -1 if isinstance(d, sge.Neg) else 1
+        lit = d.this if isinstance(d, sge.Neg) else d
+        if not (isinstance(lit, sge.Literal) and lit.is_number):
+            raise NotImplementedError(
+                f"{'BROUND' if is_bround else 'ROUND'} with a non-literal scale: {node.sql()!r}")
+        scale = Expression.from_literal(Scalar.float(10.0 ** (sign * int(lit.this))))
+        return Expression.from_apply(
+            "omle.functions.div",
+            Expression.from_apply(fn, Expression.from_apply("omle.functions.mul", inner, scale)),
+            scale)
 
     # Binary operators (all use .this and .expression)
     if type(node) in _BINARY_OP_MAP:
@@ -217,7 +324,7 @@ def _build_expr(node, col_to_tensor: dict) -> Expression:
         cond  = _build_expr(node.this,             col_to_tensor)
         then  = _build_expr(node.args["true"],     col_to_tensor)
         else_ = _build_expr(node.args["false"],    col_to_tensor)
-        return Expression.from_apply("omle.functions.if", cond, then, else_)
+        return _spark_if(cond, then, else_)
 
     # CASE WHEN ... THEN ... [WHEN ...] [ELSE ...] END → nested if chain
     if isinstance(node, sge.Case):
@@ -236,7 +343,7 @@ def _build_expr(node, col_to_tensor: dict) -> Expression:
                 else_ = _build_expr(default, col_to_tensor)
             else:
                 else_ = Expression.from_literal(Scalar.float(float("nan")))
-            return Expression.from_apply("omle.functions.if", cond, then, else_)
+            return _spark_if(cond, then, else_)
 
         return _case_chain(0)
 
@@ -257,20 +364,48 @@ def _build_expr(node, col_to_tensor: dict) -> Expression:
             result = Expression.from_apply("omle.functions.concat", result, e)
         return result
 
-    # SUBSTRING(str, start, length)
+    # SUBSTRING(str, start[, length]), Spark's 1-based positions
     if isinstance(node, sge.Substring):
-        s_expr   = _build_expr(node.this, col_to_tensor)
-        start    = node.args.get("start")
-        length   = node.args.get("length")
-        pos_expr = _build_expr(start,  col_to_tensor) if start  is not None else Expression.from_literal(Scalar.int(1))
-        if length is not None:
-            len_expr = _build_expr(length, col_to_tensor)
-            return Expression.from_apply("omle.functions.substring", s_expr, pos_expr, len_expr)
-        return Expression.from_apply("omle.functions.substring", s_expr, pos_expr)
+        return _substring_call(node.this, node.args.get("start"), node.args.get("length"),
+                               col_to_tensor)
+
+    # GREATEST / LEAST over any number of arguments: a fold of max / min.
+    greatest, least = getattr(sge, "Greatest", None), getattr(sge, "Least", None)
+    if (greatest and isinstance(node, greatest)) or (least and isinstance(node, least)):
+        fn = "omle.functions.max" if greatest and isinstance(node, greatest) else "omle.functions.min"
+        exprs = [_build_expr(a, col_to_tensor) for a in [node.this, *node.expressions]]
+        result = exprs[0]
+        for e in exprs[1:]:
+            result = Expression.from_apply(fn, result, e)
+        return result
+
+    # x IN (a, b, …): an OR of equalities.
+    if isinstance(node, sge.In) and node.expressions:
+        x = _build_expr(node.this, col_to_tensor)
+        result = None
+        for v in node.expressions:
+            eq = Expression.from_apply("omle.functions.equal", x, _build_expr(v, col_to_tensor))
+            result = eq if result is None else Expression.from_apply("omle.functions.or", result, eq)
+        return result
+
+    # REPLACE(str, search, replacement)
+    replace = getattr(sge, "Replace", None)
+    if replace and isinstance(node, replace):
+        return Expression.from_apply(
+            "omle.functions.replace", _build_expr(node.this, col_to_tensor),
+            _build_expr(node.expression, col_to_tensor),
+            _build_expr(node.args["replacement"], col_to_tensor))
 
     # Anonymous functions (sqlglot falls back to this for any unknown SQL function)
     if isinstance(node, sge.Anonymous):
         fn_upper = (node.name or "").upper()
+        if fn_upper == "POSITIVE" and len(node.expressions) == 1:   # identity
+            return _build_expr(node.expressions[0], col_to_tensor)
+        if fn_upper == "IF" and len(node.expressions) == 3:
+            return _spark_if(*[_build_expr(a, col_to_tensor) for a in node.expressions])
+        if fn_upper in ("SUBSTRING", "SUBSTR") and len(node.expressions) in (2, 3):
+            e = node.expressions
+            return _substring_call(e[0], e[1], e[2] if len(e) == 3 else None, col_to_tensor)
         mapped   = _ANON_FN_MAP.get(fn_upper)
         if mapped is None:
             raise NotImplementedError(
@@ -286,6 +421,14 @@ def _build_expr(node, col_to_tensor: dict) -> Expression:
     )
 
 
+def _substring_call(s_node, start, length, col_to_tensor) -> Expression:
+    s_expr = _build_expr(s_node, col_to_tensor)
+    lit = _int_literal(start) if start is not None else 1
+    pos = lit if lit is not None else _build_expr(start, col_to_tensor)
+    len_expr = _build_expr(length, col_to_tensor) if length is not None else None
+    return _spark_substring(s_expr, pos, len_expr)
+
+
 def _collect_column_refs(node) -> list[str]:
     """Collect Column names referenced by an expression, in order, without duplicates."""
     seen:   set[str]  = set()
@@ -297,6 +440,40 @@ def _collect_column_refs(node) -> list[str]:
                 seen.add(name)
                 result.append(name)
     return result
+
+
+def sql_statement_columns(stmt: str) -> "tuple[list[tuple[str, bool]], list[str]]":
+    """The columns a SQLTransformer statement reads, and the ones it creates.
+
+    Returns ``(reads, creates)``: reads lists (column, is_string) in order of
+    first use, where is_string says the column is used as text (an argument of
+    a string function, or compared with a string literal); creates lists the
+    SELECT aliases. A pipeline's input scan needs both: a column the statement
+    creates is not a model input, and one it reads but no earlier stage makes
+    is.
+    """
+    if not _SQLGLOT_AVAILABLE:
+        return [], []
+    _init_maps()
+    _init_string_types()
+    ast = sqlglot.parse_one(stmt, dialect="spark")
+    if not isinstance(ast, sge.Select):
+        return [], []
+    string_fns = tuple(_STRING_NODE_TYPES) + (sge.Length,)
+    reads: dict[str, bool] = {}
+    creates: list[str] = []
+    for sel in ast.expressions:
+        if isinstance(sel, sge.Alias):
+            creates.append(sel.alias)
+        for col in sel.find_all(sge.Column):
+            parent = col.parent
+            while isinstance(parent, sge.Paren):
+                parent = parent.parent
+            text = isinstance(parent, string_fns) or (
+                isinstance(parent, (sge.EQ, sge.NEQ, sge.In)) and any(
+                    isinstance(x, sge.Literal) and x.is_string for x in parent.find_all(sge.Literal)))
+            reads[col.name] = reads.get(col.name, False) or bool(text)
+    return list(reads.items()), creates
 
 
 # ── Public entry point ─────────────────────────────────────────────────────────

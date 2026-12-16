@@ -6,6 +6,8 @@ Requires a local SparkSession (pyspark installed). Run with:
 The TestPredictionMatch class additionally requires the omle-spark JAR;
 those tests are automatically skipped when the JAR is not present.
 """
+import json
+
 import numpy as np
 import pytest
 
@@ -29,7 +31,7 @@ import tempfile
 from pathlib import Path
 
 import omle
-from omle_convert.spark import from_spark_live
+from omle_convert.spark import from_spark, from_spark_live
 
 # ── omle-spark availability (for runtime prediction-match tests) ───────────
 #
@@ -148,28 +150,12 @@ skip_no_synapseml = pytest.mark.skipif(
     ),
 )
 
-# TEMPORARY. Remove once _load_lightgbm_spark is reworked.
-#
-# `_load_lightgbm_spark` pulls the booster text out of the saved model's
-# metadata paramMap under the key "modelStr". That key does not exist on a
-# SynapseML >= 1.1 fitted model: `modelStr` is an *estimator* param (a
-# warm-start input), while the fitted model holds the booster in
-# `lightGBMBooster`, declared as
-#     LightGBMBoosterParam extends ComplexParam[LightGBMBooster]
-# and ComplexParam values are deliberately written outside metadata by
-# ComplexParamsWriter. So the booster is not in paramMap under any key, and
-# reading it back needs a different approach — saveNativeModel()/getNativeModel()
-# on the live model, or loading whatever ComplexParamsWriter wrote to disk.
-#
-# Reproducing this locally needs an x86_64 host: every entry point into
-# SynapseML LightGBM (including loadNativeModelFromString) initializes the
-# bundled lib_lightgbm native library, which ships x86_64-only.
-skip_lightgbm_synapseml = pytest.mark.skip(
-    reason=(
-        "SynapseML >= 1.1 stores the booster in the lightGBMBooster ComplexParam, "
-        "not in the metadata paramMap as 'modelStr' — _load_lightgbm_spark needs "
-        "reworking before these can pass."
-    ),
+# Fitting with SynapseML LightGBM initialises its bundled lib_lightgbm, which
+# ships x86_64 only. Building a model from a booster and saving it does not,
+# so TestLightGBMSynapseMLSaved runs everywhere.
+skip_lightgbm_synapseml = pytest.mark.skipif(
+    __import__("platform").machine() not in ("x86_64", "AMD64"),
+    reason="fitting with SynapseML LightGBM needs its x86_64-only native library",
 )
 
 
@@ -534,7 +520,8 @@ class TestTransformers:
         m = from_spark_live(t, dataset=binary_df)
         assert any(n.op == "Normalizer" for n in m.nodes)
         node = next(n for n in m.nodes if n.op == "Normalizer")
-        assert any(a.name == "p" for a in node.attributes)
+        # p = 1, 2, infinity are the operator's named norms; other p as p.
+        assert {a.name: a.s for a in node.attributes}.get("norm") == "l2"
         assert m.inputs[0].name == "features"
         assert m.inputs[0].type.dtype == omle.DataType.FLOAT64
         assert m.inputs[0].type.shape == [-1, 3]
@@ -2130,6 +2117,98 @@ class TestXGBoostLightGBMSpark:
         lgbmr_pred_out = next(o for o in m.outputs if o.name == "prediction")
         assert lgbmr_pred_out.type.dtype == omle.DataType.FLOAT64
         assert lgbmr_pred_out.type.shape == [-1]
+
+
+# ── SynapseML LightGBM, saved and read back ─────────────────────────────────────
+
+def _synapseml_lightgbm(spark, booster, path, kind="classification", **params):
+    """A SynapseML LightGBM model built around a booster trained with the
+    lightgbm package, saved to path: the save writes the booster as the
+    lightGBMBooster ComplexParam, as a fitted model's does."""
+    jvm = spark._jvm
+    ml = jvm.com.microsoft.azure.synapse.ml.lightgbm
+    jbooster = ml.booster.LightGBMBooster(jvm.scala.Option.empty(), jvm.scala.Option.empty(),
+                                          jvm.scala.Option.apply(booster.model_to_string()))
+    model = (ml.LightGBMClassificationModel("lgbm") if kind == "classification"
+             else ml.LightGBMRegressionModel("lgbm"))
+    model.setLightGBMBooster(jbooster)
+    model.setFeaturesCol("features")
+    if "start" in params:
+        model.setStartIteration(params["start"])
+    if "count" in params:
+        model.setNumIterations(params["count"])
+    model.write().overwrite().save(str(path))
+    return str(path)
+
+
+def _lgb_booster(objective, n_rounds=8, feature_names=None, **kw):
+    import lightgbm as lgb
+    rng = np.random.default_rng(0)
+    X = rng.normal(size=(300, 3))
+    y = {"binary": (X[:, 0] + X[:, 1] > 0).astype(int),
+         "multiclass": np.digitize(X[:, 0], [-.5, .5]),
+         "regression": X @ [1.0, -2.0, .5]}[objective]
+    params = {"objective": objective, "num_leaves": 7, "verbose": -1, **kw}
+    if objective == "multiclass":
+        params["num_class"] = 3
+    return lgb.train(params, lgb.Dataset(X, y, feature_name=feature_names or "auto"), n_rounds)
+
+
+def _runtime_outputs(m, X):
+    import omle_runtime as rt
+    from omle_runtime import _ext
+    model = rt.load_bytes(omle.to_proto_bytes(m))
+    return {k: np.asarray(v) for k, v in
+            _ext.model_predict(model._ptr, {m.inputs[0].name: X}, [o.name for o in m.outputs]).items()}
+
+
+@skip_no_synapseml
+class TestLightGBMSynapseMLSaved:
+    """The saved booster (complexParams/lightGBMBooster, a Java-serialized
+    LightGBMBooster) read back without a JVM, against the booster's own
+    predictions."""
+
+    X = np.random.default_rng(1).normal(size=(60, 3))
+
+    @pytest.mark.parametrize("objective", ["binary", "multiclass"])
+    def test_classifier(self, spark, tmp_path, objective):
+        booster = _lgb_booster(objective)
+        m = from_spark(_synapseml_lightgbm(spark, booster, tmp_path / "m"), n_features=3)
+        out = _runtime_outputs(m, self.X)
+        want = booster.predict(self.X)
+        want = np.column_stack([1 - want, want]) if want.ndim == 1 else want
+        np.testing.assert_allclose(out["probability"], want, rtol=1e-12, atol=1e-12)
+        np.testing.assert_array_equal(out["prediction"].ravel(), want.argmax(1))
+
+    def test_regressor(self, spark, tmp_path):
+        booster = _lgb_booster("regression")
+        m = from_spark(_synapseml_lightgbm(spark, booster, tmp_path / "m", "regression"),
+                       n_features=3)
+        np.testing.assert_allclose(_runtime_outputs(m, self.X)["prediction"].ravel(),
+                                   booster.predict(self.X), rtol=1e-12, atol=1e-12)
+
+    def test_iteration_range(self, spark, tmp_path):
+        """startIteration / numIterations: the iterations the model predicts with."""
+        booster = _lgb_booster("regression", n_rounds=10)
+        m = from_spark(_synapseml_lightgbm(spark, booster, tmp_path / "m", "regression",
+                                           start=2, count=5), n_features=3)
+        np.testing.assert_allclose(_runtime_outputs(m, self.X)["prediction"].ravel(),
+                                   booster.predict(self.X, start_iteration=2, num_iteration=5),
+                                   rtol=1e-12, atol=1e-12)
+
+    def test_large_booster_and_unicode_names(self, spark, tmp_path):
+        """Past 64 KiB the model text is a TC_LONGSTRING; non-ASCII feature
+        names are modified UTF-8."""
+        from omle_convert.spark._reader import _lightgbm_spark_model_string
+        booster = _lgb_booster("regression", n_rounds=300, num_leaves=31,
+                               feature_names=["größe", "länge", "特征"])
+        assert len(booster.model_to_string().encode()) > 65535
+        path = _synapseml_lightgbm(spark, booster, tmp_path / "m", "regression")
+        meta = json.loads(open(next((tmp_path / "m" / "metadata").glob("part-*"))).read())
+        assert _lightgbm_spark_model_string(path, meta) == booster.model_to_string()
+        m = from_spark(path, n_features=3)
+        np.testing.assert_allclose(_runtime_outputs(m, self.X)["prediction"].ravel(),
+                                   booster.predict(self.X), rtol=1e-10, atol=1e-10)
 
 
 # ── Model roundtrip (JSON → load back) ──────────────────────────────────────────

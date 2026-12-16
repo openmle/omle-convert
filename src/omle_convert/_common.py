@@ -565,16 +565,23 @@ def make_input_specs(
 ) -> list[omle.InputSpec]:
     """Return per-column InputSpecs when *df* is a DataFrame, else a single 'X' tensor.
 
-    InputSpec.type.dtype reflects the actual training-data dtype:
-    - DataFrame path: actual column dtype (may differ per column).
-    - Numpy path: *input_dtype* (the array's real dtype).
-    - No training data: *feature_dtype* (framework internal precision).
-
-    Feature.type.dtype (set separately via make_model_schema) always reflects the
-    framework's internal *feature_dtype* for float features.
+    An InputSpec's dtype is the precision the model computes in (the spec's
+    numeric precision rule: a consumer converts supplied data to it), so a
+    floating-point input is declared at the framework's own precision,
+    *feature_dtype*, whatever the dtype of the sample data: scikit-learn fed
+    float32 still computes a linear model in float64, XGBoost fed float64
+    still compares in float32. Integer, boolean and string columns keep their
+    own types. *input_dtype*, the sample array's dtype, no longer decides it.
     """
+    floats = (omle.DataType.FLOAT32, omle.DataType.FLOAT64)
+
+    def precision(dtype):
+        return feature_dtype if dtype in floats and feature_dtype in floats else dtype
+
     if df is not None:
         uniform = _df_uniform_dtype(df)
+        if uniform is not None:
+            uniform = precision(uniform)
         if uniform is not None:
             return [omle.InputSpec(
                 name="X",
@@ -584,12 +591,12 @@ def make_input_specs(
         return [
             omle.InputSpec(
                 name=name,
-                type=omle.TensorType(dtype=dtype, shape=[-1]),
+                type=omle.TensorType(dtype=precision(dtype), shape=[-1]),
             )
             for name, dtype, _, _domain in col_info
         ]
     n = len(feature_names)
-    spec_dtype = input_dtype if input_dtype is not None else feature_dtype
+    spec_dtype = precision(input_dtype) if input_dtype is not None else feature_dtype
     return [omle.InputSpec(
         name="X",
         type=omle.TensorType(dtype=spec_dtype, shape=[-1, n]),
@@ -837,8 +844,13 @@ def _producer_version() -> str:
 
 
 def _namespace_version(ns: str) -> str:
+    """The registry version of *ns*; a vendor namespace with no registry entry
+    gets the format's MAJOR.MINOR rather than a stale literal."""
     from omle.registry import namespace_versions
-    return namespace_versions().get(ns, "0.1")
+    found = namespace_versions().get(ns)
+    if found:
+        return found
+    return ".".join(omle.FORMAT_VERSION.split(".")[:2])
 
 
 def make_operator_imports(nodes: list[omle.Node]) -> list[omle.NamespaceImport]:
@@ -990,8 +1002,12 @@ def _make_input_entries(
                     continue
                 te_id = f"{prefix}_{col}"
                 series = chunk[col]
+                first  = series.iloc[0] if len(series) else None
+                # A vector column (a Spark feature vector) is object-typed too.
+                is_vec = first is not None and (hasattr(first, "toArray")
+                                                or isinstance(first, (list, np.ndarray)))
                 is_str = (spec.type is not None and spec.type.dtype == omle.DataType.STRING) \
-                         or _is_str_dtype(series.dtype)
+                         or (_is_str_dtype(series.dtype) and not is_vec)
                 if is_str:
                     rows_in = series.tolist()
                     first_in = rows_in[0] if rows_in else None
@@ -1012,7 +1028,12 @@ def _make_input_entries(
                     )
                 else:
                     dt     = _spec_dtype(spec)
-                    tensor = _numeric_tensor(col, series.to_numpy()[:, np.newaxis], dt)
+                    if is_vec:
+                        arr = np.stack([np.asarray(v.toArray() if hasattr(v, "toArray") else v,
+                                                   dtype=np.float64) for v in series])
+                    else:
+                        arr = series.to_numpy()[:, np.newaxis]
+                    tensor = _numeric_tensor(col, arr, dt)
                 entries.append(omle.TensorEntry(id=te_id, dense=tensor))
                 refs.append(omle.TensorRef(id=te_id))
     else:

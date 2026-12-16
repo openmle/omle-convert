@@ -5,8 +5,10 @@ from pathlib import Path
 
 from omle_convert.catboost import from_catboost, from_catboost_file
 from omle_convert.lightgbm import from_lightgbm, from_lightgbm_text
+from omle_convert.mlxtend import from_mlxtend_rules
 from omle_convert.sklearn import from_sklearn
 from omle_convert.spark import from_spark, from_spark_live
+from omle_convert.statsmodels import from_statsmodels
 from omle_convert.xgboost import from_xgboost, from_xgboost_json
 
 __all__ = [
@@ -17,8 +19,15 @@ __all__ = [
     "from_sklearn",
     "from_catboost", "from_catboost_file",
     "from_spark", "from_spark_live",
+    "from_mlxtend_rules",
+    "from_statsmodels",
 ]
-__version__ = "0.1.0"
+# The installed distribution's version, the same value written into every
+# model's ModelMetadata.producer_version; never a literal.
+from ._common import _producer_version as _pv  # noqa: E402
+
+__version__ = _pv()
+del _pv
 
 
 def to_omle(model, **kwargs):
@@ -30,6 +39,8 @@ def to_omle(model, **kwargs):
     - any sklearn BaseEstimator or Pipeline, including XGBClassifier and LGBMClassifier
     - xgboost.Booster (raw booster, not wrapped in sklearn API)
     - lightgbm.Booster (raw booster, not wrapped in sklearn API)
+    - an mlxtend ``association_rules`` DataFrame (see ``from_mlxtend_rules``)
+    - fitted statsmodels results (see ``from_statsmodels``)
 
     Supported file paths (by extension):
     - ``.json``  → XGBoost JSON model
@@ -113,6 +124,15 @@ def _convert_object(model, **kwargs):
     # lightgbm Booster (not a BaseEstimator)
     if module.startswith("lightgbm"):
         return from_lightgbm(model, **_sample_kwarg(kwargs, "X"))
+
+    # mlxtend association_rules output: a DataFrame of rules, not a model
+    columns = getattr(model, "columns", None)
+    if columns is not None and {"antecedents", "consequents"} <= set(columns):
+        return from_mlxtend_rules(model, **kwargs)
+
+    # statsmodels results (what model.fit() returns)
+    if module.startswith("statsmodels") and hasattr(model, "params") and hasattr(model, "model"):
+        return from_statsmodels(model, **_sample_kwarg(kwargs, "X"))
 
     # live PySpark PipelineModel or single estimator
     if module.startswith("pyspark"):

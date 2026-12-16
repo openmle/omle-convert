@@ -60,22 +60,25 @@ def _convert_gaussian_mixture(estimator, input_name, builder: Builder) -> None:
 
     n_components, n_features = means.shape
 
-    # For full/tied covariance, store precisions_cholesky_ (upper triangular L where P=L^T@L).
-    # Runtime uses y = L@(x-mu), mahal = ||y||^2, log_det_cov = -2*sum(log(diag(L))).
+    # covariances holds the covariances themselves, in the spec's layout:
+    # [K, F, F] full (tied repeated per component), [K, F] diag, [K]
+    # spherical. For full and tied the precision Cholesky factors scikit-learn
+    # scores with ride along, so the runtime uses them rather than refactoring.
     prec_chol_raw = np.asarray(estimator.precisions_cholesky_, dtype=np.float64)
+    prec_chol = None
     if cov_type_str == "tied":
-        # (n_features, n_features) → tile to (n_components, n_features, n_features)
-        covariances = np.tile(prec_chol_raw[np.newaxis], (n_components, 1, 1))
+        covariances = np.tile(cov_raw[np.newaxis], (n_components, 1, 1))
+        prec_chol = np.tile(prec_chol_raw[np.newaxis], (n_components, 1, 1))
         cov_enum = CovarianceType.FULL
     elif cov_type_str == "diag":
-        covariances = cov_raw  # (n_components, n_features)
+        covariances = cov_raw                          # (n_components, n_features)
         cov_enum = CovarianceType.DIAGONAL
     elif cov_type_str == "spherical":
-        # shape (n_components,) → expand to (n_components, n_features)
-        covariances = np.tile(cov_raw[:, np.newaxis], (1, n_features))
+        covariances = cov_raw                          # (n_components,)
         cov_enum = CovarianceType.SPHERICAL
     else:  # full
-        covariances = prec_chol_raw  # (n_components, n_features, n_features)
+        covariances = cov_raw                          # (n_components, n_features, n_features)
+        prec_chol = prec_chol_raw
         cov_enum = CovarianceType.FULL
 
     component_labels = [Scalar.int(i) for i in range(n_components)]
@@ -86,7 +89,11 @@ def _convert_gaussian_mixture(estimator, input_name, builder: Builder) -> None:
         op="Clustering",
         inputs=_node_inputs(input_name),
         outputs=[omle.NodeOutput(name="cluster_id", role=omle.OutputRole.ENTITY_ID,
-                                    type=omle.TensorType(dtype=omle.DataType.INT32, shape=[-1]))],
+                                    type=omle.TensorType(dtype=omle.DataType.INT32, shape=[-1])),
+                 # predict_proba: the Clustering scores output of a mixture.
+                 omle.NodeOutput(name="probability", role=omle.OutputRole.PROBABILITY,
+                                 type=omle.TensorType(dtype=omle.DataType.FLOAT64,
+                                                      shape=[-1, n_components]))],
         clustering=Clustering(
             task_type=TaskType.CLUSTERING,
             gaussian_mixture=GaussianMixtureClustering(
@@ -95,6 +102,8 @@ def _convert_gaussian_mixture(estimator, input_name, builder: Builder) -> None:
                 covariances=builder.body_tensor_value("gmm_covariances", covariances),
                 covariance_type=cov_enum,
                 component_labels=component_labels,
+                precisions_cholesky=(builder.body_tensor_value("gmm_precisions_cholesky", prec_chol)
+                                     if prec_chol is not None else None),
             )
         ),
     ))

@@ -31,6 +31,8 @@ from ._ensemble import (
     _forest,
     _gradient_boosting,
     _hist_gradient_boosting,
+    gb_needs_init_graph,
+    gradient_boosting_with_init,
 )
 from ._linear_model import _LINEAR_ESTIMATOR_CLASSES, _convert_linear
 from ._multiclass import _MULTICLASS_CLASSES, _convert_multiclass
@@ -41,17 +43,20 @@ from ._neural_network import _NN_CLASSES, _convert_mlp
 from ._svm import _SVM_CLASSES, _convert_svm
 from ._tree import _TREE_CLASSES, _decision_tree
 from ._xgboost_lgbm import (
+    _CB_CLASSES,
     _LGB_CLASSES,
     _XGB_CLASSES,
+    _convert_cb,
     _convert_lgb,
     _convert_xgb,
 )
 
 _ISOTONIC_CLASSES: frozenset[str] = frozenset({"IsotonicRegression"})
 
-# Only XGBoost converts inputs to float32 internally.
-# sklearn trees (DT, RF, GB, HGB) store thresholds and leaf values as float64.
-_SKLEARN_FLOAT32_CLASSES: frozenset[str] = _XGB_CLASSES
+# XGBoost and CatBoost convert inputs to float32 internally (from_catboost
+# declares FLOAT32 features for the same reason). sklearn trees (DT, RF, GB,
+# HGB) store thresholds and leaf values as float64.
+_SKLEARN_FLOAT32_CLASSES: frozenset[str] = _XGB_CLASSES | _CB_CLASSES
 
 def cls_snake(estimator) -> str:
     """Return the estimator class name in snake_case, e.g. RandomForestClassifier → random_forest_classifier."""
@@ -80,11 +85,15 @@ def convert_estimator_to_node(
     name_prefix: str = "",
 ) -> list[str]:
     """Dispatch estimator to per-package converter; return output names."""
+    from ._more import MORE_ESTIMATORS, unwrap
+    estimator = unwrap(estimator)
     cls_name = type(estimator).__name__
     n_nodes_before = len(builder.nodes)
     _tree_params: Optional[tuple] = None  # (trees, tree_group, aggregation, post_transform, base_score)
 
-    if cls_name in _TREE_CLASSES:
+    if cls_name in MORE_ESTIMATORS:
+        MORE_ESTIMATORS[cls_name](estimator, input_name, task, n_classes, builder)
+    elif cls_name in _TREE_CLASSES:
         tree = _decision_tree(estimator, task, n_classes, builder)
         builder.add_node(omle.Node(
             name="tree",
@@ -96,6 +105,8 @@ def convert_estimator_to_node(
         ))
     elif cls_name in _FOREST_CLASSES:
         _tree_params = _forest(estimator, task, n_classes, builder)
+    elif cls_name in _GB_CLASSES and gb_needs_init_graph(estimator):
+        gradient_boosting_with_init(estimator, input_name, task, n_classes, builder)
     elif cls_name in _GB_CLASSES:
         _tree_params = _gradient_boosting(estimator, task, n_classes, builder)
     elif cls_name in _HISTGB_CLASSES:
@@ -128,6 +139,8 @@ def convert_estimator_to_node(
         _convert_xgb(estimator, input_name, task, n_classes, builder)
     elif cls_name in _LGB_CLASSES:
         _convert_lgb(estimator, input_name, task, n_classes, builder)
+    elif cls_name in _CB_CLASSES:
+        _convert_cb(estimator, input_name, task, n_classes, builder)
     elif cls_name in _ANOMALY_DETECTION_CLASSES:
         _convert_anomaly_detection(estimator, input_name, builder)
     elif cls_name in _ISOTONIC_CLASSES:
@@ -139,7 +152,8 @@ def convert_estimator_to_node(
             _LINEAR_ESTIMATOR_CLASSES | _CLUSTERING_CLASSES |
             _NAIVE_BAYES_CLASSES | _VOTING_CLASSES | _STACKING_CLASSES |
             _MULTICLASS_CLASSES | _MULTIOUTPUT_CLASSES | _BAGGING_CLASSES | _ADABOOST_CLASSES |
-            _XGB_CLASSES | _LGB_CLASSES | _ANOMALY_DETECTION_CLASSES | _ISOTONIC_CLASSES
+            _XGB_CLASSES | _LGB_CLASSES | _CB_CLASSES |
+            _ANOMALY_DETECTION_CLASSES | _ISOTONIC_CLASSES | set(MORE_ESTIMATORS)
         )
         raise NotImplementedError(
             f"Unsupported estimator type: {cls_name}. "
@@ -172,14 +186,45 @@ def convert_estimator_to_node(
         new_nodes[-1].name = cls_snake(estimator)
 
     if name_prefix:
+        # Every tensor these nodes make is renamed, and so is every reference
+        # to one among them (a converter of several nodes feeds its own).
+        renamed = {o.name: f"{name_prefix}{o.name}" for node in new_nodes for o in node.outputs}
         for node in new_nodes:
             node.name = f"{name_prefix}{node.name}"
             node.outputs = [
-                omle.NodeOutput(name=f"{name_prefix}{o.name}", role=o.role, type=o.type)
+                omle.NodeOutput(name=renamed[o.name], role=o.role, type=o.type)
                 for o in node.outputs
             ]
+            for i in node.inputs:
+                if i.name is not None and i.name.value in renamed:
+                    i.name.value = renamed[i.name.value]
+            for attr in node.attributes:
+                if attr.expr is not None:
+                    _rename_refs(attr.expr, renamed)
 
-    return [o.name for o in builder.nodes[-1].outputs]
+    # The prediction (and probabilities) wherever among the new nodes they
+    # are; the last node's outputs otherwise.
+    produced = {o.name for node in new_nodes for o in node.outputs}
+    named = [f"{name_prefix}{n}" for n in ("y_pred", "y_prob")
+             if f"{name_prefix}{n}" in produced]
+    return named if named else [o.name for o in builder.nodes[-1].outputs]
+
+
+def _rename_refs(expr, renamed: dict) -> None:
+    """Rename the references of an Expression tree in place."""
+    if isinstance(expr.ref, str) and expr.ref in renamed:
+        expr.ref = renamed[expr.ref]
+    apply = getattr(expr, "apply", None)
+    if apply is not None:
+        for arg in apply.arguments:
+            _rename_refs(arg, renamed)
+
+
+# scikit-learn's out_of_bounds -> NormContinuous's outlier_treatment. 'raise'
+# fails the predict call for an input outside the fitted range; a model cannot
+# raise, so it returns missing there instead, as 'nan' does.
+_ISOTONIC_OUT_OF_BOUNDS = {"clip": "as_extreme_values", "nan": "as_missing_values",
+                           "raise": "as_missing_values"}
 
 
 def _convert_isotonic_regression(estimator, input_name: str, builder: Builder) -> None:
@@ -205,6 +250,6 @@ def _convert_isotonic_regression(estimator, input_name: str, builder: Builder) -
             builder.tensor_attr("orig_points", "ir_boundaries", boundaries),
             builder.tensor_attr("norm_points", "ir_predictions", predictions),
             builder.int_tensor_attr("point_offsets", "ir_offsets", offsets),
-            omle.Attribute(name="outlier_treatment", s="as_extreme_values"),
+            omle.Attribute(name="outlier_treatment", s=_ISOTONIC_OUT_OF_BOUNDS[estimator.out_of_bounds]),
         ],
     ))

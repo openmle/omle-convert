@@ -57,12 +57,15 @@ from __future__ import annotations
 
 from typing import Optional, Union
 
+import numpy as np
+
 import omle
 
 from .._common import (
     TaskType,
     _df_uniform_dtype,
     _is_str_dtype,
+    _namespace_version,
     make_auxiliary_data,
     make_input_spec,
     make_input_specs,
@@ -85,7 +88,7 @@ from ._estimators import (
     convert_estimator_to_node,
 )
 from ._transformers import convert_transformer
-from ._xgboost_lgbm import _LGB_CLASSES, _XGB_CLASSES
+from ._xgboost_lgbm import _CB_CLASSES, _LGB_CLASSES, _XGB_CLASSES
 
 # ── Public API ────────────────────────────────────────────────────────────────
 
@@ -170,8 +173,15 @@ def from_sklearn(
 
     builder = Builder()
 
+    from ._more import unwrap
+    model = unwrap(model)
     raw_feat_names = feature_names or _infer_input_feature_names(model)
     estimator, pre_steps = _decompose_model(model)
+    if _is_transformer(estimator):
+        return _transformer_model(
+            model, pre_steps + [(_last_step_name(model), estimator)], X, raw_feat_names,
+            model_name, model_version, copyright, n_verify, n_warmup, n_warmup_repeat,
+            n_sample, verify_atol, verify_rtol, random_state)
 
     # Detect text-vectorizer pipelines: first step consumes raw string documents.
     _text_input = _is_text_pipeline(pre_steps)
@@ -239,7 +249,14 @@ def from_sklearn(
             type=omle.TensorType(dtype=omle.DataType.STRING, shape=[-1]),
         )]
     else:
-        input_specs = make_input_specs(raw_feat_names, df=_df, feature_dtype=feat_dtype,
+        # The input's dtype is the precision the model computes in. A bare
+        # estimator gets its framework's own (float32 for XGBoost and CatBoost);
+        # behind scikit-learn preprocessing, which computes in float64, the
+        # input is float64, and a booster at the end still compares in float32
+        # because its thresholds are stored as float32.
+        input_specs = make_input_specs(raw_feat_names, df=_df,
+                                       feature_dtype=feat_dtype if not pre_steps
+                                       else omle.DataType.FLOAT64,
                                        input_dtype=numpy_input_dtype(X))
     metadata = make_metadata("sklearn", _sk_version(), model_name, version=model_version, copyright=copyright)
     sec = _secondary_framework(estimator)
@@ -250,8 +267,10 @@ def from_sklearn(
         )
 
     top_cls = type(estimator).__name__
-    if top_cls in _MULTIOUTPUT_CLASSES:
-        n_outputs = len(getattr(estimator, "estimators_", []))
+    per_output = _output_classes(estimator)
+    if top_cls in _MULTIOUTPUT_CLASSES or per_output is not None:
+        n_outputs = (len(per_output) if per_output is not None
+                     else len(getattr(estimator, "estimators_", [])))
         is_reg = "Regressor" in top_cls
         output_specs = [omle.OutputSpec(
             name="y_pred",
@@ -261,18 +280,27 @@ def from_sklearn(
                 shape=[-1, n_outputs],
             ),
         )]
-        if top_cls in ("ClassifierChain", "MultiOutputClassifier"):
-            # Export y_prob when the converter produces it (binary children only).
-            child_estimators = getattr(estimator, "estimators_", [])
-            all_binary = all(
-                len(getattr(e, "classes_", [])) <= 2 for e in child_estimators
-            )
-            if top_cls == "ClassifierChain" or all_binary:
+        if per_output is not None:
+            # One positive-class probability per target: only when every
+            # target is binary.
+            if all(len(c) <= 2 for c in per_output):
                 output_specs.append(omle.OutputSpec(
                     name="y_prob",
                     role=omle.OutputRole.PROBABILITY,
                     type=omle.TensorType(dtype=omle.DataType.FLOAT64, shape=[-1, n_outputs]),
                 ))
+    elif task == TaskType.REGRESSION and _n_targets(estimator) > 1:
+        # One column per target (a multi-target LinearRegression, MultiTaskLasso,
+        # tree or forest, ...).
+        output_specs = [omle.OutputSpec(
+            name="y_pred", role=omle.OutputRole.PREDICTION,
+            type=omle.TensorType(dtype=omle.DataType.FLOAT64,
+                                 shape=[-1, _n_targets(estimator)]))]
+        for node in builder.nodes:
+            for o in node.outputs:
+                if o.name == "y_pred" and o.type is not None:
+                    o.type = omle.TensorType(dtype=o.type.dtype,
+                                             shape=[-1, _n_targets(estimator)])
     elif (top_cls == "VotingClassifier" and
           getattr(estimator, "voting", "hard") == "hard"):
         # Hard voting produces no y_prob — only y_pred.
@@ -281,12 +309,30 @@ def from_sklearn(
             role=omle.OutputRole.PREDICTION,
             type=omle.TensorType(dtype=omle.DataType.INT64, shape=[-1]),
         )]
+    elif task == TaskType.ANOMALY_DETECTION:
+        # The detector node's outputs: score, decision value and prediction.
+        from ._anomaly_detection import anomaly_outputs
+        output_specs = [omle.OutputSpec(name=o.name, role=o.role, type=o.type)
+                        for o in anomaly_outputs()]
     else:
         output_specs = make_output_specs(task, n_classes)
+    if task == TaskType.CLUSTERING and type(estimator).__name__ in (
+            "GaussianMixture", "BayesianGaussianMixture"):
+        output_specs.append(omle.OutputSpec(
+            name="probability", role=omle.OutputRole.PROBABILITY,
+            type=omle.TensorType(dtype=omle.DataType.FLOAT64,
+                                 shape=[-1, int(estimator.n_components)])))
 
+    # The outputs some node makes: a classifier without probabilities (a
+    # nearest centroid with a manhattan metric, one-vs-one voting) has none.
+    produced = {o.name for n in builder.nodes for o in n.outputs}
+    output_specs = [o for o in output_specs if o.name in produced] or output_specs
     omle_model = omle.OMLEModel(
         metadata=metadata,
         operator_imports=builder.namespace_imports(),
+        function_imports=[omle.NamespaceImport(
+            namespace="omle.functions", version=_namespace_version("omle.functions"))]
+        if any(n.op == "Derive" for n in builder.nodes) else [],
         inputs=input_specs,
         outputs=output_specs,
         model_schema=make_model_schema(raw_feat_names, task, target_name, class_labels,
@@ -310,16 +356,123 @@ def from_sklearn(
 
 # ── Decomposition helpers ─────────────────────────────────────────────────────
 
+def _is_transformer(estimator) -> bool:
+    """A fitted step that transforms rather than predicts (a scaler, PCA, an
+    encoder, ...): a Pipeline ending in one, or one alone, converts to a
+    model whose output is the transformed data."""
+    try:
+        from sklearn.base import is_classifier, is_regressor
+        if is_classifier(estimator) or is_regressor(estimator):
+            return False
+    except Exception:
+        return False
+    # FeatureAgglomeration is a ClusterMixin that only transforms.
+    return hasattr(estimator, "transform") and not hasattr(estimator, "predict")
+
+
+def _last_step_name(model) -> str:
+    steps = getattr(model, "steps", None)
+    return steps[-1][0] if steps else _cls_snake_name(model)
+
+
+def _cls_snake_name(obj) -> str:
+    import re
+    return re.sub(r"(?<!^)(?=[A-Z])", "_", type(obj).__name__).lower()
+
+
+def _transformer_model(model, steps, X, raw_feat_names, model_name, model_version, copyright,
+                       n_verify, n_warmup, n_warmup_repeat, n_sample, verify_atol, verify_rtol,
+                       random_state) -> omle.OMLEModel:
+    """A Pipeline of transformers, or one transformer: its transform, as the
+    model's one output, ``transformed``, [N, n_features_out]."""
+    builder = Builder()
+    text_input = _is_text_pipeline(steps)
+    if text_input and raw_feat_names is None:
+        raw_feat_names = ["text"]
+    if raw_feat_names is None:
+        raw_feat_names = [f"x{i}" for i in range(_n_features_in(model, None))]
+    try:
+        import pandas as pd
+        df = X if isinstance(X, pd.DataFrame) else None
+    except ImportError:
+        df = None
+    if df is not None:
+        for col in df.columns:
+            if _is_str_dtype(df[col].dtype):
+                builder.str_columns.add(str(col))
+        current = "X" if _df_uniform_dtype(df) is not None else list(df.columns)
+    else:
+        current = "X"
+    for step_name, transformer in steps:
+        current = convert_transformer(transformer, current, step_name, builder)
+    if isinstance(current, list):
+        raise NotImplementedError("from_sklearn: a transformer whose output is several "
+                                  "columns of different types")
+    try:
+        width = len(model.get_feature_names_out())
+    except Exception:
+        width = -1
+    out = "transformed"
+    # A sparse result (a one-hot) is the output densified, as a dense matrix.
+    producer = next((n for n in reversed(builder.nodes)
+                     if any(o.name == current for o in n.outputs)), None)
+    final_op = "SparseToDense" if producer is not None and producer.op == "DenseToSparse" \
+        else "Identity"
+    builder.add_node(omle.Node(
+        name=builder.unique_name("transformed_output"), domain="omle.core", op=final_op,
+        inputs=[omle.NodeInput(name=current)],
+        outputs=[omle.NodeOutput(name=out, role=omle.OutputRole.TRANSFORMED_VALUE,
+                                 type=omle.TensorType(dtype=omle.DataType.FLOAT64,
+                                                      shape=[-1, width]))]))
+    if text_input:
+        input_specs = [omle.InputSpec(name="X", type=omle.TensorType(
+            dtype=omle.DataType.STRING, shape=[-1]))]
+    else:
+        input_specs = make_input_specs(raw_feat_names, df=df, feature_dtype=omle.DataType.FLOAT64,
+                                       input_dtype=numpy_input_dtype(X))
+    omle_model = omle.OMLEModel(
+        metadata=make_metadata("sklearn", _sk_version(), model_name, version=model_version,
+                               copyright=copyright),
+        operator_imports=builder.namespace_imports(),
+        function_imports=[omle.NamespaceImport(
+            namespace="omle.functions", version=_namespace_version("omle.functions"))]
+        if any(n.op == "Derive" for n in builder.nodes) else [],
+        inputs=input_specs,
+        outputs=[omle.OutputSpec(name=out, role=omle.OutputRole.TRANSFORMED_VALUE,
+                                 type=omle.TensorType(dtype=omle.DataType.FLOAT64,
+                                                      shape=[-1, width]))],
+        nodes=builder.nodes,
+        tensor_entries=builder.tensor_entries,
+    )
+    if X is not None:
+        output_map = None
+        if n_verify > 0:
+            t = model.transform(X)
+            t = t.toarray() if hasattr(t, "toarray") else t
+            output_map = {out: np.asarray(t, dtype=np.float64)}
+        make_auxiliary_data(
+            omle_model, X, output_map,
+            n_verify=n_verify, n_warmup=n_warmup, n_warmup_repeat=n_warmup_repeat,
+            n_sample=n_sample, verify_atol=verify_atol, verify_rtol=verify_rtol,
+            random_state=random_state)
+    return omle_model
+
+
 def _decompose_model(model):
     """Return (final_estimator, pre_steps).
 
     For a Pipeline, pre_steps are all steps except the last.
     For a plain estimator, pre_steps is empty.
     """
+    from ._more import unwrap
     try:
         from sklearn.pipeline import Pipeline
         if isinstance(model, Pipeline):
-            return model.steps[-1][1], model.steps[:-1]
+            last = unwrap(model.steps[-1][1])
+            if isinstance(last, Pipeline):     # a search over a Pipeline
+                inner, inner_pre = _decompose_model(last)
+                return inner, model.steps[:-1] + inner_pre
+            return last, model.steps[:-1]
     except ImportError:
         pass
     return model, []
@@ -360,7 +513,8 @@ def _task_type(estimator) -> TaskType:
     if cls in _ANOMALY_DETECTION_CLASSES:
         return TaskType.ANOMALY_DETECTION
 
-    if cls in _CLUSTERING_CLASSES:
+    from ._more import MORE_CLUSTERING
+    if cls in _CLUSTERING_CLASSES or cls in MORE_CLUSTERING:
         return TaskType.CLUSTERING
 
     # Multi-output wrappers: task determined by class name suffix
@@ -381,6 +535,24 @@ def _task_type(estimator) -> TaskType:
     if "Regressor" in cls or "Ranker" in cls or cls in ("SVR", "NuSVR", "LinearSVR"):
         return TaskType.REGRESSION
 
+    # scikit-learn's own estimator tags: a regressor is a regressor whatever
+    # its name (ARDRegression, MultiTaskLasso, PLSRegression, KernelRidge, ...).
+    # Without them a class missing from the list below would be taken for a
+    # binary classifier.
+    try:
+        from sklearn.base import is_classifier, is_regressor
+        if is_regressor(estimator):
+            return TaskType.REGRESSION
+        if is_classifier(estimator):
+            classes = getattr(estimator, "classes_", None)
+            n = getattr(estimator, "n_classes_", None)
+            if n is None:
+                n = len(classes) if classes is not None else 2
+            if not np.ndim(n):
+                return TaskType.MULTICLASS if int(n) > 2 else TaskType.BINARY
+    except Exception:
+        pass
+
     # sklearn linear regressors that don't have "Regressor" in the class name
     _REGRESSION_BY_NAME = {
         "LinearRegression", "Ridge", "Lasso", "ElasticNet", "Lars", "LassoLars",
@@ -394,14 +566,59 @@ def _task_type(estimator) -> TaskType:
     if n is None:
         classes = getattr(estimator, "classes_", None)
         n = len(classes) if classes is not None else 2
-    return TaskType.MULTICLASS if int(n) > 2 else TaskType.BINARY
+    # A multi-output classifier has one count per output.
+    return TaskType.MULTICLASS if int(np.max(n)) > 2 else TaskType.BINARY
+
+
+def _output_classes(estimator):
+    """Each output's classes_ for a classifier of several outputs (a
+    MultiOutputClassifier, a ClassifierChain, a multi-output
+    DummyClassifier); None for any other estimator."""
+    name = type(estimator).__name__
+    if name == "MultiOutputClassifier":
+        return [e.classes_ for e in estimator.estimators_]
+    if name == "ClassifierChain":                  # estimators_ are in chain order
+        order = list(getattr(estimator, "order_", range(len(estimator.estimators_))))
+        return [estimator.estimators_[order.index(j)].classes_ for j in range(len(order))]
+    classes = getattr(estimator, "classes_", None)
+    return classes if isinstance(classes, list) else None
+
+
+def _output_indices(per_output, labels):
+    """predict's labels [n, T] as each output's class indices, which y_pred holds."""
+    labels = np.asarray(labels)
+    cols = []
+    for j, classes in enumerate(per_output):
+        index = {c: i for i, c in enumerate(np.asarray(classes).tolist())}
+        cols.append([index.get(v, v) for v in labels[:, j].tolist()])
+    return np.array(cols, dtype=np.float32).T.reshape(labels.shape)
+
+
+def _n_targets(estimator) -> int:
+    """The number of regression targets a fitted regressor predicts."""
+    n = getattr(estimator, "n_outputs_", None)
+    if n is not None:
+        return int(n)
+    name = type(estimator).__name__
+    if name == "PLSRegression":
+        return int(np.shape(estimator.coef_)[0])
+    if name == "TransformedTargetRegressor":
+        return _n_targets(estimator.regressor_)
+    if name == "GaussianProcessRegressor":
+        alpha = np.asarray(estimator.alpha_)
+        return int(alpha.shape[1]) if alpha.ndim == 2 else 1
+    coef = getattr(estimator, "coef_", None)
+    if coef is not None and np.ndim(coef) == 2 and type(estimator).__name__ not in (
+            "PLSRegression", "CCA", "PLSCanonical"):
+        return int(np.shape(coef)[0])
+    return 1
 
 
 def _n_classes(estimator, task: TaskType) -> int:
     if task in (TaskType.REGRESSION, TaskType.CLUSTERING, TaskType.ANOMALY_DETECTION):
         return 1
     n = getattr(estimator, "n_classes_", None)
-    if n is not None:
+    if n is not None and np.ndim(n) == 0:      # a list, one per output, for multi-output
         return int(n)
     classes = getattr(estimator, "classes_", None)
     return len(classes) if classes is not None else 2
@@ -455,6 +672,12 @@ def _secondary_framework(estimator) -> Optional[tuple[str, str]]:
             return ("lightgbm", lightgbm.__version__)
         except ImportError:
             pass
+    if cls in _CB_CLASSES:
+        try:
+            import catboost
+            return ("catboost", catboost.__version__)
+        except ImportError:
+            pass
     return None
 
 
@@ -468,25 +691,28 @@ def _get_sklearn_outputs(model, X, task: TaskType) -> dict:
     # ClassifierChain and all-binary MultiOutputClassifier also produce y_prob
     # as (n, n_outputs) positive-class probabilities.
     cls_name = type(model).__name__
-    if cls_name in _MULTIOUTPUT_CLASSES:
-        pred = np.asarray(model.predict(X), dtype=np.float32)
+    per_output = _output_classes(model)
+    if cls_name in _MULTIOUTPUT_CLASSES or per_output is not None:
+        if per_output is None:                              # the regressors
+            return {"y_pred": np.asarray(model.predict(X), dtype=np.float32)}
+        pred = _output_indices(per_output, model.predict(X))
+        if not all(len(c) == 2 for c in per_output):
+            return {"y_pred": pred}
         if cls_name == "ClassifierChain":
             prob = np.asarray(model.predict_proba(X), dtype=np.float32)
-            return {"y_pred": pred, "y_prob": prob}
-        if cls_name == "MultiOutputClassifier":
-            raw = model.predict_proba(X)  # list of (n, k_i) arrays
-            if isinstance(raw, list) and all(a.shape[1] == 2 for a in raw):
-                prob = np.column_stack([a[:, 1] for a in raw]).astype(np.float32)
-                return {"y_pred": pred, "y_prob": prob}
-        return {"y_pred": pred}
+        else:
+            raw = model.predict_proba(X)  # list of (n, 2) arrays
+            prob = np.column_stack([a[:, 1] for a in raw]).astype(np.float32)
+        return {"y_pred": pred, "y_prob": prob}
 
     if task == TaskType.ANOMALY_DETECTION:
         score_fn = getattr(model, "score_samples", None)
         if score_fn is None:
             return {}
         try:
-            score = np.asarray(score_fn(X), dtype=np.float32)
-            return {"anomaly_score": score}
+            return {"anomaly_score": np.asarray(score_fn(X), dtype=np.float32),
+                    "decision_value": np.asarray(model.decision_function(X), dtype=np.float32),
+                    "prediction": np.asarray(model.predict(X), dtype=np.float32)}
         except Exception:
             return {}
 
@@ -496,8 +722,13 @@ def _get_sklearn_outputs(model, X, task: TaskType) -> dict:
         return {"cluster_id": np.asarray(model.predict(X), dtype=np.int32)}
 
     predict_proba = getattr(model, "predict_proba", None)
+    raw = None
     if predict_proba is not None:
-        raw = predict_proba(X)
+        try:
+            raw = predict_proba(X)
+        except ValueError:      # a mode without probabilities (one-vs-one GPC)
+            raw = None
+    if raw is not None:
         if isinstance(raw, list):
             # MultiOutputClassifier: predict_proba returns a list of (n, k) arrays,
             # one per output. Only y_pred is meaningful here; skip y_prob entirely.
@@ -509,11 +740,19 @@ def _get_sklearn_outputs(model, X, task: TaskType) -> dict:
                 "y_pred": np.asarray(model.predict(X), dtype=np.float32),
                 "y_prob": raw,
             }
-        return {
-            "y_pred": np.argmax(raw, axis=1).astype(np.float32),
-            "y_prob": raw,
-        }
+        # predict, not the most probable class: an SVC's label is its
+        # one-vs-one vote, which its probabilities need not agree with.
+        return {"y_pred": _class_index(model, model.predict(X)), "y_prob": raw}
 
     # Models without predict_proba (e.g. LinearSVC)
-    pred = np.asarray(model.predict(X), dtype=np.float32)
-    return {"y_pred": pred}
+    return {"y_pred": _class_index(model, model.predict(X))}
+
+
+def _class_index(model, labels) -> np.ndarray:
+    """predict's labels as indices into classes_, which y_pred holds."""
+    classes = getattr(model, "classes_", None)
+    labels = np.asarray(labels)
+    if classes is None or np.ndim(classes) != 1 or labels.ndim != 1:
+        return labels.astype(np.float32)
+    index = {c: i for i, c in enumerate(np.asarray(classes).tolist())}
+    return np.array([index.get(v, v) for v in labels.tolist()], dtype=np.float32)

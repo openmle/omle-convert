@@ -13,7 +13,7 @@ requires-python = ">=3.10"
 authors = [{ name = "OMLE" }]
 keywords = [
     "machine learning", "model conversion", "omle", "scikit-learn",
-    "xgboost", "lightgbm", "catboost", "spark ml", "inference",
+    "xgboost", "lightgbm", "catboost", "spark ml", "statsmodels", "inference",
 ]
 classifiers = [
     "Development Status :: 4 - Beta",
@@ -21,11 +21,6 @@ classifiers = [
     "Intended Audience :: Science/Research",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
-    "Programming Language :: Python :: 3.11",
-    "Programming Language :: Python :: 3.12",
-    "Programming Language :: Python :: 3.13",
-    "Programming Language :: Python :: 3.14",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
     "Topic :: Software Development :: Libraries :: Python Modules",
 ]
@@ -52,7 +47,7 @@ Issues = "https://github.com/openmle/omle-convert/issues"
 # The ML frameworks are intentionally absent — see the dependencies note above.
 dev = [
     "pytest>=8.0",
-    "ruff>=0.16",
+    "ruff==0.16.7",  # same as the ruff-pre-commit rev in .pre-commit-config.yaml
     # Local enforcement of .pre-commit-config.yaml. The hook lives in
     # .git/hooks/, which no clone inherits, so it needs a one-time
     # `pre-commit install` per checkout; CI runs the same config.
@@ -63,8 +58,20 @@ dev = [
     "scikit-learn>=1.6",
     "xgboost>=2.1",
     "lightgbm>=4.6",
-    "catboost>=1.2.7",
+    # catboost publishes no cp315 wheel yet, and building it from source is not
+    # something a dev install should attempt. Its tests importorskip it, so the
+    # 3.15 row skips them; the 3.14 row still covers the latest catboost. Drop
+    # the marker once a cp315 wheel exists.
+    # 1.2.8: the first release that runs on numpy 2. 1.2.7 requires numpy < 2,
+    # which pyarrow 21+ (a core dependency) refuses to import with.
+    "catboost>=1.2.8; python_version < '3.15'",
     "category_encoders>=2.6.4",
+    # Association rules for from_mlxtend_rules; its tests importorskip it.
+    "mlxtend>=0.23",
+    # from_statsmodels; its tests importorskip it, and run each formula under
+    # patsy and, from statsmodels 0.15, formulaic.
+    "statsmodels>=0.14",
+    "formulaic>=1.1",
     "pyspark>=3.5",
     "synapseml",
     # The numerical verification tests load converted models into the real

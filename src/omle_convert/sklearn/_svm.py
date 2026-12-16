@@ -8,7 +8,7 @@ import numpy as np
 import omle
 from omle.ir.bodies import SVM, KernelSVM, LinearSVM
 from omle.ir.enums import SVMKernelType, SVMMulticlassStrategy, TaskType
-from omle.ir.types import Scalar, TensorRef, TensorValue
+from omle.ir.types import Scalar, TensorValue
 
 from .._common import make_node_outputs
 from ._builder import Builder, _node_inputs
@@ -42,22 +42,17 @@ def _convert_svm(estimator, input_name, task: TaskType, n_classes: int, builder:
         )
     else:
         # SVC / SVR / NuSVC / NuSVR — kernel SVM
-        try:
-            import scipy.sparse as sp
-            sv_is_sparse = sp.issparse(estimator.support_vectors_)
-        except ImportError:
-            sv_is_sparse = False
+        # Dense even when fitted on sparse data: the SVM body's support vectors
+        # are a dense tensor value (runtimes do not resolve a sparse entry there).
+        sv = estimator.support_vectors_
+        sv_tv = builder.body_tensor_value(
+            "svm_sv", np.asarray(sv.toarray() if hasattr(sv, "toarray") else sv, dtype=np.float64)
+        )
 
-        if sv_is_sparse:
-            sv_name = builder.add_sparse_tensor("svm_sv", estimator.support_vectors_)
-            sv_tv = TensorValue(tensor_ref=TensorRef(id=sv_name))
-        else:
-            sv_tv = builder.body_tensor_value(
-                "svm_sv", np.asarray(estimator.support_vectors_, dtype=np.float64)
-            )
-
+        dual = estimator.dual_coef_                # sparse when fitted on sparse data
         dual_coef_tv = builder.body_tensor_value(
-            "svm_dual_coef", np.asarray(estimator.dual_coef_, dtype=np.float64)
+            "svm_dual_coef", np.asarray(dual.toarray() if hasattr(dual, "toarray") else dual,
+                                        dtype=np.float64)
         )
         intercept = np.asarray(estimator.intercept_, dtype=np.float64)
 

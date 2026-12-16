@@ -349,8 +349,12 @@ def titanic_pipeline():
     from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
     try:
-        X, y = fetch_openml("titanic", version=1, as_frame=True, return_X_y=True)
-    except Exception as exc:  # network down, OpenML outage, no cache
+        # liac-arff: the default pandas parser of scikit-learn 1.9 fails under
+        # pandas 3, which reads some ARFF categories as integers that its
+        # quote stripping expects as strings.
+        X, y = fetch_openml("titanic", version=1, as_frame=True, return_X_y=True,
+                            parser="liac-arff")
+    except OSError as exc:  # network down, OpenML outage, certificates (URLError)
         pytest.skip(f"titanic could not be fetched from OpenML: {exc}")
 
     numeric_transformer = Pipeline(steps=[
@@ -468,3 +472,35 @@ def test_categorical_pipeline_loads_and_matches(frame, label):
     rt = omr.load_bytes(ir_to_proto(to_omle(pipe, X=df)).SerializeToString())
     np.testing.assert_allclose(
         rt.predict_proba(df), pipe.predict_proba(df), rtol=1e-6, atol=1e-6)
+
+
+def test_column_transformer_integer_columns_on_mixed_dataframe():
+    """A group selected by position, fitted on a mixed-type DataFrame.
+
+    The per-column path names tensors after DataFrame columns, so a position
+    has to be mapped to its name. scikit-learn < 1.7 records the
+    remainder='passthrough' columns this way even when fitted on a DataFrame,
+    which emitted a node input named by the integer itself and failed to
+    serialise.
+    """
+    pd = pytest.importorskip("pandas")
+    omr = pytest.importorskip("omle_runtime")
+    from sklearn.compose import ColumnTransformer
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.pipeline import Pipeline
+    from sklearn.preprocessing import OrdinalEncoder
+
+    from omle.proto.convert import ir_to_proto
+
+    rng = np.random.default_rng(0)
+    df = pd.DataFrame({"x": rng.normal(size=200), "c": rng.choice(["a", "b", "c"], 200),
+                       "w": rng.normal(size=200)})
+    y = ((df.x > 0) ^ (df.c == "a")).astype(int).to_numpy()
+    pipe = Pipeline([
+        ("pre", ColumnTransformer([("cat", OrdinalEncoder(), ["c"]),
+                                   ("num", "passthrough", [0, 2])])),
+        ("clf", LogisticRegression()),
+    ]).fit(df, y)
+    rt = omr.load_bytes(ir_to_proto(to_omle(pipe, X=df)).SerializeToString())
+    np.testing.assert_allclose(rt.predict_proba(df), pipe.predict_proba(df),
+                               rtol=1e-6, atol=1e-6)

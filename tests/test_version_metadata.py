@@ -55,6 +55,28 @@ def test_no_hardcoded_schema_version_in_the_package():
     )
 
 
+def test_no_hardcoded_namespace_or_package_version_in_the_package():
+    """Namespace versions come from omle's registry and the package version from
+    its installed metadata; a literal for either goes stale at the next bump."""
+    from pathlib import Path
+
+    src = Path(__file__).resolve().parent.parent / "src" / "omle_convert"
+    patterns = [
+        re.compile(r"""NamespaceImport\([^)]*version\s*=\s*["']\d"""),
+        re.compile(r"""^__version__\s*=\s*["']"""),
+    ]
+    offenders = [f"{path.name}:{lineno}: {line.strip()}"
+                 for path in sorted(src.rglob("*.py")) if path.name != "_version.py"
+                 for lineno, line in enumerate(path.read_text().splitlines(), 1)
+                 if any(p.search(line) for p in patterns)]
+    assert not offenders, "\n  ".join(["version literals:", *offenders])
+
+
+def test_package_version_is_the_producer_version():
+    import omle_convert
+    assert omle_convert.__version__ == _producer_version()
+
+
 def test_producer_version_is_the_installed_package_version():
     v = _producer_version()
     # Empty is the documented fallback when metadata is unavailable, but in a
@@ -106,4 +128,5 @@ def test_operator_imports_record_the_registry_version():
 def test_unknown_namespace_falls_back_rather_than_raising():
     # A vendor namespace is legal per omle.proto and has no registry entry; a
     # converter emitting one should not crash on the version lookup.
-    assert _namespace_version("vendor.example")
+    assert _namespace_version("vendor.example") == ".".join(
+        omle.FORMAT_VERSION.split(".")[:2])
