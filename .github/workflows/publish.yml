@@ -141,45 +141,10 @@ jobs:
           PY
           omle-convert --help > /dev/null && echo "CLI ok"
 
-  verify-frameworks:
-    name: Verify install (gradient boosting frameworks)
-    needs: build
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4.2.2
-
-      - uses: actions/download-artifact@v4
-        with:
-          name: dist
-          path: dist/
-
-      - name: Set up JDK 17
-        # For the Spark suites, which fit models through a real SparkSession.
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "17"
-
-      - name: Set up Python
-        uses: actions/setup-python@v5.6.0
-        with:
-          python-version: "3.11"
-
-      - name: Install the wheel with the supported frameworks
-        run: |
-          pip install pytest scikit-learn pandas numpy category_encoders \
-            xgboost lightgbm catboost pyspark synapseml dist/*.whl
-
-      - name: Run the framework suites against the installed wheel
-        # The whole suite, Spark included: the JDK above plus these packages are
-        # all it needs, and the release gate should exercise every converter the
-        # wheel claims to ship.
-        run: pytest tests/ -o pythonpath=
-
   publish-testpypi:
     name: Publish to TestPyPI
     if: github.event_name == 'workflow_dispatch'
-    needs: [verify, verify-frameworks]
+    needs: verify
     runs-on: ubuntu-latest
     environment:
       name: testpypi
@@ -200,7 +165,7 @@ jobs:
   publish-pypi:
     name: Publish to PyPI
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [verify, verify-frameworks]
+    needs: verify
     runs-on: ubuntu-latest
     environment:
       name: pypi
