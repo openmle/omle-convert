@@ -36,6 +36,7 @@ from .._common import (
     make_body_tensor_value,
     make_metadata,
     make_operator_imports,
+    propagate_field_names,
 )
 from ._design import DesignColumn, design_columns
 from ._expr import UnsupportedFormulaError
@@ -573,6 +574,7 @@ def from_statsmodels(
         nodes=graph.nodes,
         tensor_entries=graph.tensor_entries,
     )
+    propagate_field_names(omle_model)
     if X is not None:
         output_map = None
         if n_verify:

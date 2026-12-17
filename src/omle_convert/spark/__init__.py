@@ -28,6 +28,7 @@ import omle
 from ._reader import (
     _read_metadata,
     _short_class,
+    converts_as_pipeline,
     from_saved_model,
     from_saved_pipeline,
 )
@@ -79,9 +80,9 @@ def from_spark(
         (e.g. ``"© 2025 Acme Corp"``).
     """
     meta = _read_metadata(spark_save_path)
-    # RFormulaModel and ALSModel convert as pipelines of their own (see
-    # _AS_OWN_PIPELINE).
-    if _short_class(meta.get("class", "")) in ("PipelineModel", "RFormulaModel", "ALSModel"):
+    # RFormulaModel, ALSModel and stages with several inputCols convert as
+    # pipelines of their own (see converts_as_pipeline).
+    if _short_class(meta.get("class", "")) == "PipelineModel" or converts_as_pipeline(meta):
         return from_saved_pipeline(
             spark_save_path,
             feature_names=feature_names,
@@ -332,9 +333,16 @@ def _attach_auxiliary(
                     )
                     break
         elif spec.role == omle.OutputRole.TRANSFORMED_VALUE:
-            # With variadic outputs, spec.name equals the Spark column name directly.
-            # Fall back to getOutputCol() for single-col transformers whose output
-            # was renamed via explicit_pm but the internal name differs.
+            out_cols = _get_stage_cols(spark_model, "getOutputCols")
+            if (spec.name not in transformed_pd.columns and len(out_cols) > 1
+                    and all(c in transformed_pd.columns for c in out_cols)):
+                # A stage with several inputCols has one output: its Spark
+                # columns side by side, each vector as its own columns.
+                output_map[spec.name] = np.hstack(
+                    [_column_matrix(transformed_pd[c]) for c in out_cols])
+                continue
+            # spec.name is the Spark column; fall back to getOutputCol() for a
+            # single-column transformer whose output was renamed.
             col = spec.name if spec.name in transformed_pd.columns else \
                   _get_stage_col(spark_model, "getOutputCol", "")
             if col and col in transformed_pd.columns:
@@ -360,6 +368,15 @@ def _attach_auxiliary(
         n_sample=n_sample, verify_atol=verify_atol, verify_rtol=verify_rtol,
         random_state=random_state,
     )
+
+
+def _column_matrix(col_data):
+    """A Spark column as an [n, width] float64 matrix: a vector's entries, or the value."""
+    import numpy as np
+    first = col_data.iloc[0] if len(col_data) > 0 else None
+    if first is not None and hasattr(first, "toArray"):
+        return np.stack(col_data.apply(lambda v: v.toArray())).astype(np.float64)
+    return np.asarray(col_data, dtype=np.float64).reshape(-1, 1)
 
 
 def _infer_n_features(spark_model, dataset) -> int:

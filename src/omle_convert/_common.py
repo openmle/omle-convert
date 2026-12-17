@@ -1261,3 +1261,109 @@ def make_auxiliary_data(
     model.verification = verification
     model.warmup = warmup
     model.sample_inputs = sample_inputs
+
+
+# ── Column names through the graph ───────────────────────────────────────────
+# A node output's field_names name its columns (omle.proto: for [N, D], D
+# names). An operator that keeps its input's columns, or selects some of them,
+# passes their names on; one that makes new columns (PCA, a one-hot encoding
+# without a converter naming it, a model's scores) leaves them unnamed, and so
+# does any operator whose inputs are all unnamed. With several inputs of which
+# some are named, an unnamed one is named after its tensor: <tensor> for an [N]
+# column, <tensor>_0, <tensor>_1, … for an [N, k] one.
+
+# Output column j is input column j, in order (counting every input's columns).
+_KEEPS_COLUMNS = frozenset({
+    "Identity", "Cast", "Clip", "SparseToDense", "DenseToSparse",
+    "StandardScaler", "MinMaxScaler", "RobustScaler", "MaxAbsScaler", "Normalizer",
+    "PowerTransformer", "QuantileTransformer", "Bucketizer", "Discretizer",
+    "NormContinuous", "OrdinalEncoder", "LabelEncoder", "NormDiscrete", "MapValues",
+    "Imputer", "KNNImputer", "Binarizer", "TfIdfTransformer",
+    "Concat",
+})
+
+
+def _width(t) -> int:
+    """The column count a type declares: 1 for [N], else the last dim (-1 if unknown)."""
+    if t is None or not t.shape:
+        return -1
+    return 1 if len(t.shape) == 1 else int(t.shape[-1])
+
+
+def _ref(inp) -> tuple[str, str]:
+    name = inp.name
+    return (name.value, name.field) if hasattr(name, "value") else (str(name), "")
+
+
+def propagate_field_names(model: omle.OMLEModel) -> omle.OMLEModel:
+    """Name the columns of every node output that keeps or selects named columns.
+
+    Only fills outputs that have no field_names, and only when the names fit the
+    declared width; model outputs then take their node output's names. A model
+    input's columns are named by the schema features that cover all of them.
+    """
+    names: dict[str, list[str]] = {}
+    width = {i.name: _width(i.type) for i in model.inputs}
+    rank1 = {i.name for i in model.inputs if i.type is not None and len(i.type.shape) == 1}
+    schema = model.model_schema
+    by_source: dict[str, dict[int, str]] = {}
+    for f in (schema.features if schema is not None else []):
+        if f.source:
+            for k, n in enumerate(f.expand_names()):
+                by_source.setdefault(f.source, {})[f.index + k] = n
+    for i in model.inputs:
+        cols = by_source.get(i.name, {})
+        w = width[i.name]
+        if w > 1 and sorted(cols) == list(range(w)):
+            names[i.name] = [cols[j] for j in range(w)]
+
+    def input_names(inp):
+        value, fld = _ref(inp)
+        if fld:
+            return [fld]
+        return names.get(value)
+
+    def tensor_names(inp):
+        """An unnamed input's columns, named after its tensor; None if its width is unknown."""
+        value, _ = _ref(inp)
+        w = width.get(value, -1)
+        if value in rank1:
+            return [value]
+        return [f"{value}_{j}" for j in range(w)] if w > 0 else None
+
+    def walk(nodes):
+        for node in nodes:
+            if node.composite is not None:
+                walk(node.composite.nodes)
+            for o in node.outputs:
+                width[o.name] = _width(o.type)
+                if o.type is not None and len(o.type.shape) == 1:
+                    rank1.add(o.name)
+                if o.field_names:
+                    names[o.name] = list(o.field_names)
+                    continue
+                got = None
+                if node.op in _KEEPS_COLUMNS:
+                    parts = [input_names(i) for i in node.inputs]
+                    if parts and any(parts):
+                        parts = [p or tensor_names(i) for p, i in zip(parts, node.inputs,
+                                                                     strict=True)]
+                        if all(parts):
+                            got = [n for p in parts for n in p]
+                elif node.op == "TakeSlots" and len(node.inputs) == 1:
+                    src = input_names(node.inputs[0])
+                    idx = next((a.ints for a in node.attributes
+                                if a.name == "indices" and a.ints is not None), None)
+                    if src and idx and all(0 <= k < len(src) for k in idx):
+                        got = [src[k] for k in idx]
+                w = _width(o.type)
+                if got and w > 0 and len(got) == w:
+                    o.field_names = got
+                    names[o.name] = got
+
+    walk(model.nodes)
+    for spec in model.outputs:
+        if not spec.field_names and spec.name in names \
+                and len(names[spec.name]) == _width(spec.type):
+            spec.field_names = list(names[spec.name])
+    return model

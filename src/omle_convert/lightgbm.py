@@ -55,6 +55,7 @@ from ._common import (
     make_operator_imports,
     make_output_specs,
     numpy_input_dtype,
+    propagate_field_names,
 )
 
 # ── Public API ────────────────────────────────────────────────────────────────
@@ -252,6 +253,7 @@ def from_lightgbm(
         nodes=nodes,
         tensor_entries=tensor_entries,
     )
+    propagate_field_names(omle_model)
 
     if X is not None:
         output_map = _get_lgb_outputs(model, booster, X, task, n_classes) if n_verify > 0 else None

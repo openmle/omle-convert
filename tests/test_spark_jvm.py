@@ -183,6 +183,20 @@ def _omle_prob(df_out):
 
 
 
+def _one_output(m, node, field_names):
+    """A stage with several inputCols: one node output, [n, len(field_names)],
+    naming each column, and the model output that is that tensor."""
+    assert len(node.outputs) == 1
+    out = node.outputs[0]
+    assert out.field_names == field_names
+    assert out.type.dtype == omle.DataType.FLOAT64
+    assert out.type.shape == [-1, len(field_names)]
+    spec = next(o for o in m.outputs if o.name == out.name)
+    assert spec.field_names == field_names and spec.type.shape == [-1, len(field_names)]
+    return out
+
+
+
 # ── Transformers ────────────────────────────────────────────────────────────────
 
 class TestTransformers:
@@ -298,8 +312,8 @@ class TestTransformers:
         assert m.outputs[0].type.shape == [-1]
 
     def test_string_indexer_multi(self, spark):
-        """StringIndexer with inputCols/outputCols: single LabelEncoder node with
-        variadic xs/ys — one node handles all columns, no Concat needed."""
+        """StringIndexer with inputCols/outputCols: one LabelEncoder node, one
+        [n, 2] output whose field_names are the outputCols."""
         data = spark.createDataFrame(
             [("cat", "red"), ("dog", "blue"), ("cat", "red"), ("bird", "green")],
             ["animal", "color"],
@@ -307,7 +321,7 @@ class TestTransformers:
         model = F.StringIndexer(inputCols=["animal", "color"], outputCols=["animal_idx", "color_idx"]).fit(data)
         m = from_spark_live(model, dataset=data)
         ops = [n.op for n in m.nodes]
-        # single LabelEncoder node with two inputs/outputs — no separate nodes per column
+        # one LabelEncoder node for both columns
         assert ops.count("LabelEncoder") == 1
         node = next(n for n in m.nodes if n.op == "LabelEncoder")
         assert node.name == "string_indexer_model"
@@ -334,16 +348,7 @@ class TestTransformers:
         else:
             offsets = list(offsets_attr.tensor.int64_data)
         assert offsets == [0, 3, 6]
-        # node outputs match outputCols
-        node_out_names = {o.name for o in node.outputs}
-        assert node_out_names == {"animal_idx", "color_idx"}
-        # model outputs: one per outputCol
-        out_map = {o.name: o for o in m.outputs}
-        assert "animal_idx" in out_map
-        assert "color_idx" in out_map
-        for out in m.outputs:
-            assert out.type.dtype == omle.DataType.FLOAT64
-            assert out.type.shape == [-1]
+        _one_output(m, node, ["animal_idx", "color_idx"])
         # pure transformer — no ML estimator, so no model schema
         assert m.model_schema is None
 
@@ -365,7 +370,8 @@ class TestTransformers:
         assert m.outputs[0].type.dtype == omle.DataType.FLOAT64
 
     def test_one_hot_encoder_input_cols_multi(self, spark):
-        """OHE with plural inputCols/outputCols: single variadic node with named ys outputs."""
+        """OHE with plural inputCols/outputCols: one node, one output naming each
+        indicator column <outputCol>_<index> (no StringIndexer labels here)."""
         data = spark.createDataFrame(
             [(0.0, 1.0), (1.0, 0.0), (2.0, 2.0), (0.0, 1.0)],
             ["idx1", "idx2"],
@@ -382,18 +388,8 @@ class TestTransformers:
         attr_names = {a.name for a in node.attributes}
         assert "categories" in attr_names
         assert "category_offsets" in attr_names
-        # two named outputs, one per inputCol, shape [-1, 2] each (3 cats, dropLast=True)
-        node_out_map = {o.name: o for o in node.outputs}
-        assert "ohe1" in node_out_map
-        assert "ohe2" in node_out_map
-        assert node_out_map["ohe1"].type.shape == [-1, 2]
-        assert node_out_map["ohe2"].type.shape == [-1, 2]
-        # model outputs: one OutputSpec per outputCols entry
-        out_map = {o.name: o for o in m.outputs}
-        assert "ohe1" in out_map
-        assert "ohe2" in out_map
-        assert out_map["ohe1"].type.shape == [-1, 2]
-        assert out_map["ohe2"].type.shape == [-1, 2]
+        # 3 categories each, dropLast=True: two columns per input
+        _one_output(m, node, ["ohe1_0", "ohe1_1", "ohe2_0", "ohe2_1"])
         in_map = {i.name: i for i in m.inputs}
         assert "idx1" in in_map
         assert "idx2" in in_map
@@ -416,7 +412,7 @@ class TestTransformers:
         assert m.outputs[0].type.shape == [-1]
 
     def test_imputer_multi(self, spark):
-        """Imputer with inputCols/outputCols: single variadic node with named xs/ys."""
+        """Imputer with inputCols/outputCols: one node, one [n, 2] output."""
         data = spark.createDataFrame(
             [(1.0, 10.0), (None, 20.0), (3.0, None), (2.0, 40.0)], ["a", "b"]
         )
@@ -426,17 +422,11 @@ class TestTransformers:
         node = next(n for n in m.nodes if n.op == "Imputer")
         assert node.name == "imputer_model"
         assert {inp.name for inp in node.inputs} == {"a", "b"}
-        assert {o.name for o in node.outputs} == {"a_imp", "b_imp"}
         assert any(a.name == "fill_tensor" for a in node.attributes)
-        out_map = {o.name: o for o in m.outputs}
-        assert "a_imp" in out_map
-        assert "b_imp" in out_map
+        _one_output(m, node, ["a_imp", "b_imp"])
         for inp in m.inputs:
             assert inp.type.dtype == omle.DataType.FLOAT64
             assert inp.type.shape == [-1]
-        for out in m.outputs:
-            assert out.type.dtype == omle.DataType.FLOAT64
-            assert out.type.shape == [-1]
         assert m.model_schema is None
 
     def test_binarizer(self, binary_df):
@@ -457,7 +447,7 @@ class TestTransformers:
         assert m.outputs[0].type.shape == [-1]
 
     def test_binarizer_multi(self, spark):
-        """Binarizer with inputCols/outputCols: single variadic node, per-column thresholds."""
+        """Binarizer with inputCols/outputCols: one node, per-column thresholds, one output."""
         data = spark.createDataFrame([(1.0, 2.0), (3.0, 4.0), (5.0, 6.0)], ["a", "b"])
         t = F.Binarizer(inputCols=["a", "b"], outputCols=["a_bin", "b_bin"], thresholds=[2.5, 4.0])
         m = from_spark_live(t, dataset=data)
@@ -465,23 +455,17 @@ class TestTransformers:
         node = next(n for n in m.nodes if n.op == "Binarizer")
         assert node.name == "binarizer"
         assert {inp.name for inp in node.inputs} == {"a", "b"}
-        assert {o.name for o in node.outputs} == {"a_bin", "b_bin"}
+        _one_output(m, node, ["a_bin", "b_bin"])
         thr_attr = next(a for a in node.attributes if a.name == "thresholds")
         thr_vals = (thr_attr.tensor.float64_data if thr_attr.tensor_ref is None
                     else m.get_tensor_entry(thr_attr.tensor_ref.id).dense.float64_data)
         assert list(thr_vals) == [2.5, 4.0]
-        out_map = {o.name: o for o in m.outputs}
-        assert "a_bin" in out_map
-        assert "b_bin" in out_map
         in_map = {i.name: i for i in m.inputs}
         assert "a" in in_map
         assert "b" in in_map
         for inp in m.inputs:
             assert inp.type.dtype == omle.DataType.FLOAT64
             assert inp.type.shape == [-1]
-        for out in m.outputs:
-            assert out.type.dtype == omle.DataType.FLOAT64
-            assert out.type.shape == [-1]
         assert m.model_schema is None
 
     def test_pca(self, binary_df):
@@ -546,7 +530,7 @@ class TestTransformers:
         assert m.model_schema is None
 
     def test_bucketizer_multi(self, spark):
-        """Bucketizer with inputCols/outputCols/splitsArray: single variadic node."""
+        """Bucketizer with inputCols/outputCols/splitsArray: one node, one output."""
         data = spark.createDataFrame([(1.0, 5.0), (3.0, 15.0), (7.0, 25.0)], ["x", "y"])
         t = F.Bucketizer(
             inputCols=["x", "y"], outputCols=["x_buck", "y_buck"],
@@ -558,22 +542,16 @@ class TestTransformers:
         node = next(n for n in m.nodes if n.op == "Bucketizer")
         assert node.name == "bucketizer"
         assert {inp.name for inp in node.inputs} == {"x", "y"}
-        assert {o.name for o in node.outputs} == {"x_buck", "y_buck"}
+        _one_output(m, node, ["x_buck", "y_buck"])
         attr_names = {a.name for a in node.attributes}
         assert "boundaries" in attr_names
         assert "boundary_offsets" in attr_names
-        out_map = {o.name: o for o in m.outputs}
-        assert "x_buck" in out_map
-        assert "y_buck" in out_map
         in_map = {i.name: i for i in m.inputs}
         assert "x" in in_map
         assert "y" in in_map
         for inp in m.inputs:
             assert inp.type.dtype == omle.DataType.FLOAT64
             assert inp.type.shape == [-1]
-        for out in m.outputs:
-            assert out.type.dtype == omle.DataType.FLOAT64
-            assert out.type.shape == [-1]
         assert m.model_schema is None
 
     def test_elementwise_product(self, binary_df):
@@ -1446,7 +1424,9 @@ class TestPipeline:
         assert prob_out.type.shape == [-1, 2]
 
     def test_multi_col_ohe_pipeline(self, spark):
-        """Multi-column OHE inside a pipeline: single variadic OHE node with named ys outputs."""
+        """Multi-column StringIndexer and OHE in a pipeline: one node each, each with
+        one output; the OHE reads the indexer's whole and names its columns
+        <outputCol>_<label>, and the assembler's field_names name every column."""
         data = spark.createDataFrame([
             ("red",   "small",  1.0, 0.0),
             ("blue",  "large",  2.0, 1.0),
@@ -1465,33 +1445,31 @@ class TestPipeline:
         model = pipeline.fit(data)
         m = from_spark_live(model, dataset=data)
         ops = [n.op for n in m.nodes]
-        # Multi-col StringIndexer → single LabelEncoder node with variadic inputs
+        assert "TakeSlots" not in ops
+        # Multi-col StringIndexer → one LabelEncoder node, one [n, 2] output
         assert ops.count("LabelEncoder") == 1
         enc_node = next(n for n in m.nodes if n.op == "LabelEncoder")
-        enc_inputs = {inp.name for inp in enc_node.inputs}
-        assert "color" in enc_inputs
-        assert "size_cat" in enc_inputs
-        # LabelEncoder outputs: color_idx and size_idx are float scalars
-        le_out_map = {o.name: o for o in enc_node.outputs}
-        assert "color_idx" in le_out_map
-        assert "size_idx" in le_out_map
-        for le_name in ("color_idx", "size_idx"):
-            assert le_out_map[le_name].type.dtype == omle.DataType.FLOAT64
-            assert le_out_map[le_name].type.shape == [-1]
-        # Single variadic OHE node with two named outputs
+        assert [inp.name for inp in enc_node.inputs] == ["color", "size_cat"]
+        assert len(enc_node.outputs) == 1
+        indexed = enc_node.outputs[0]
+        assert indexed.field_names == ["color_idx", "size_idx"]
+        assert indexed.type.shape == [-1, 2]
+        # One OHE node reading it whole; 3 categories each, dropLast=True → 2 + 2
         assert ops.count("OneHotEncoder") == 1
         ohe_node = next(n for n in m.nodes if n.op == "OneHotEncoder")
-        assert {inp.name for inp in ohe_node.inputs} == {"color_idx", "size_idx"}
-        assert {o.name for o in ohe_node.outputs} == {"color_vec", "size_vec"}
-        # OHE outputs: color(3 cats, dropLast=True)→2 dims, size_cat(3 cats)→2 dims
-        ohe_out_map = {o.name: o for o in ohe_node.outputs}
-        assert ohe_out_map["color_vec"].type.shape == [-1, 2]
-        assert ohe_out_map["size_vec"].type.shape == [-1, 2]
-        # VectorAssembler: color_vec(2) + size_vec(2) + weight(1) = 5
+        assert [inp.name for inp in ohe_node.inputs] == [indexed.name]
+        labels = model.stages[0].labelsArray
+        vec_names = ([f"color_vec_{label}" for label in labels[0][:2]]
+                     + [f"size_vec_{label}" for label in labels[1][:2]])
+        assert len(ohe_node.outputs) == 1
+        assert ohe_node.outputs[0].field_names == vec_names
+        assert ohe_node.outputs[0].type.shape == [-1, 4]
+        # VectorAssembler: the encoded block (4) + weight (1) = 5, every column named
         concat_out = next(o for nd in m.nodes if nd.op == "Concat" for o in nd.outputs)
         assert concat_out.name == "features"
         assert concat_out.type.dtype == omle.DataType.FLOAT64
         assert concat_out.type.shape == [-1, 5]
+        assert concat_out.field_names == vec_names + ["weight"]
         assert "Linear" in ops
         in_map = {i.name: i for i in m.inputs}
         assert "color" in in_map
@@ -2454,3 +2432,216 @@ class TestPredictionMatch:
         omle_out  = _to_omle(from_spark_live(fitted, dataset=spark_mixed_df)).transform(spark_mixed_df)
         np.testing.assert_array_equal(_omle_pred(omle_out), _spark_pred(spark_out))
         np.testing.assert_allclose(_omle_prob(omle_out), _spark_prob(spark_out), atol=1e-4)
+
+
+# ── Multi-column stages ──────────────────────────────────────────────────────
+
+def _multi_col_stages():
+    """(id, unfitted stage, columns of the fixture DataFrame it reads)."""
+    return [
+        ("imputer", lambda: F.Imputer(inputCols=["a", "b"], outputCols=["a_imp", "b_imp"])),
+        ("imputer_missing_value", lambda: F.Imputer(
+            inputCols=["a", "b"], outputCols=["a_imp", "b_imp"], missingValue=0.0)),
+        ("string_indexer", lambda: F.StringIndexer(
+            inputCols=["s", "t"], outputCols=["s_idx", "t_idx"])),
+        ("string_indexer_keep", lambda: F.StringIndexer(
+            inputCols=["s", "t"], outputCols=["s_idx", "t_idx"], handleInvalid="keep")),
+        ("one_hot_encoder", lambda: F.OneHotEncoder(
+            inputCols=["i", "j"], outputCols=["i_vec", "j_vec"])),
+        ("one_hot_encoder_keep", lambda: F.OneHotEncoder(
+            inputCols=["i", "j"], outputCols=["i_vec", "j_vec"], handleInvalid="keep")),
+        ("binarizer", lambda: F.Binarizer(
+            inputCols=["a", "b"], outputCols=["a_bin", "b_bin"], thresholds=[1.5, 4.0])),
+        ("bucketizer", lambda: F.Bucketizer(
+            inputCols=["a", "b"], outputCols=["a_b", "b_b"],
+            splitsArray=[[-float("inf"), 2.0, float("inf")], [-float("inf"), 5.0, float("inf")]])),
+    ]
+
+
+def _runtime_columns(m, frame):
+    """Run a converted model on a pandas frame, one named input per column."""
+    import omle_runtime as rt
+    from omle_runtime import _ext
+    model = rt.load_bytes(omle.to_proto_bytes(m))
+    names = [i.name for i in m.inputs]
+    arrays = [frame[n].to_numpy(dtype=object if i.type.dtype == omle.DataType.STRING
+                                else np.float64) for n, i in zip(names, m.inputs, strict=True)]
+    return _ext.model_predict_columns(model._ptr, names, arrays, [o.name for o in m.outputs])
+
+
+def _runtime_version():
+    try:
+        from importlib.metadata import version
+        return tuple(int(v) for v in version("omle-runtime").split(".")[:3])
+    except Exception:
+        return (0, 0, 0)
+
+
+class TestMultiColumnStages:
+    """A stage with several inputCols converts to one node with one output.
+
+    That output is [n, width], its field_names naming each column after
+    Spark's outputCols (a one-hot vector's columns as <outputCol>_<label>), and
+    it is what the model outputs, standalone. These check the structure, that
+    the model validates, and that it computes what Spark does.
+    """
+
+    @pytest.fixture
+    def df(self, spark):
+        return spark.createDataFrame([
+            (1.0, 4.0, "x", "p", 0.0, 1.0),
+            (2.0, None, "y", "q", 1.0, 0.0),
+            (None, 6.0, "x", "r", 2.0, 1.0),
+            (3.0, 7.0, "z", "p", 0.0, 2.0),
+        ], "a double, b double, s string, t string, i double, j double")
+
+    @pytest.mark.parametrize("make_stage", [s for _, s in _multi_col_stages()],
+                             ids=[i for i, _ in _multi_col_stages()])
+    def test_standalone(self, df, make_stage):
+        stage = make_stage()
+        model = stage.fit(df) if hasattr(stage, "fit") else stage
+        m = from_spark_live(model, dataset=df)
+        result = omle.validate(m)
+        assert result.is_valid, result
+        out_cols = model.getOutputCols()
+        if isinstance(model, F.ImputerModel) and model.getMissingValue() == model.getMissingValue():
+            # A non-NaN missingValue: an expression per column, each its own output.
+            assert [o.name for o in m.outputs] == out_cols
+            return
+        assert len(m.outputs) == 1
+        spec = m.outputs[0]
+        assert spec.role == omle.OutputRole.TRANSFORMED_VALUE
+        if isinstance(model, F.OneHotEncoderModel):
+            assert spec.field_names[0].startswith(out_cols[0] + "_")
+            assert spec.field_names[-1].startswith(out_cols[1] + "_")
+        else:
+            assert spec.field_names == out_cols
+        producer = next(n for n in m.nodes for o in n.outputs if o.name == spec.name)
+        assert len(producer.outputs) == 1
+        # Spark's output columns side by side are what the model is checked against
+        assert m.verification is not None and m.verification.cases
+
+        pytest.importorskip("omle_runtime")
+        thresholds = isinstance(model, (F.Binarizer, F.Bucketizer))
+        if thresholds and _runtime_version() < (0, 5, 6):
+            pytest.skip("a Binarizer or Bucketizer with several inputs and one output "
+                        "needs omle-runtime 0.5.6")
+        if thresholds:
+            # Spark gives null for a null input; a converted model sees NaN
+            # and compares it, so missing values are left out here.
+            df = df.na.drop()
+        rows = model.transform(df).toPandas()
+        want = np.hstack([np.stack(rows[c].apply(lambda v: v.toArray()))
+                          if hasattr(rows[c].iloc[0], "toArray")
+                          else rows[c].to_numpy(dtype=np.float64).reshape(-1, 1)
+                          for c in out_cols])
+        got = np.asarray(_runtime_columns(m, df.toPandas())[spec.name]).reshape(want.shape)
+        np.testing.assert_allclose(got, want, rtol=0, atol=1e-12)
+
+    @pytest.mark.parametrize("ohe_invalid", ["error", "keep"])
+    def test_titanic_shaped_pipeline(self, spark, ohe_invalid):
+        """One Imputer, StringIndexer and OneHotEncoder for all their columns.
+
+        The shape omle-models' Spark notebooks use: missing floats are imputed,
+        and a null or unseen string takes StringIndexer's 'keep' index, which
+        the encoder (fitted over the whole index domain, dropLast) turns into
+        all zeros. No COALESCE stage is needed for the unseen index.
+
+        The encoder reads the indexer's [n, k] output whole, so the graph has
+        no per-column TakeSlots.
+        """
+        omr = pytest.importorskip("omle_runtime")
+        rng = np.random.default_rng(7)
+        rows = [(int(rng.integers(1, 4)),
+                 None if rng.random() < .2 else float(rng.uniform(1, 80)),
+                 None if rng.random() < .1 else float(rng.uniform(5, 300)),
+                 str(rng.choice(["female", "male"])),
+                 None if rng.random() < .1 else str(rng.choice(["C", "Q", "S"])),
+                 int(rng.random() < .4)) for _ in range(200)]
+        schema = "pclass long, age double, fare double, sex string, embarked string, label int"
+        train = spark.createDataFrame(rows, schema)
+        cat, flt = ["sex", "embarked"], ["age", "fare"]
+        idx_cols = [c + "_idx" for c in cat]
+        indexer = F.StringIndexer(inputCols=cat, outputCols=idx_cols, handleInvalid="keep",
+                                  stringOrderType="alphabetAsc").fit(train)
+        sizes = [len(labels) for labels in indexer.labelsArray]
+        domain = spark.createDataFrame(
+            [tuple(float(min(i, s)) for s in sizes) for i in range(max(sizes) + 1)], idx_cols)
+        encoder = F.OneHotEncoder(inputCols=idx_cols, outputCols=[c + "_vec" for c in cat],
+                                  dropLast=True, handleInvalid=ohe_invalid).fit(domain)
+        fitted = Pipeline(stages=[
+            F.Imputer(inputCols=flt, outputCols=[c + "_imp" for c in flt], strategy="median"),
+            indexer,
+            encoder,
+            F.VectorAssembler(inputCols=["pclass"] + [c + "_imp" for c in flt]
+                              + [c + "_vec" for c in cat], outputCol="features"),
+            C.LogisticRegression(featuresCol="features", labelCol="label", regParam=0.01),
+        ]).fit(train)
+
+        m = from_spark_live(fitted, dataset=train)
+        result = omle.validate(m)
+        assert result.is_valid, result
+        ops = [n.op for n in m.nodes]
+        assert ops.count("Imputer") == 1
+        # StringIndexer (handleInvalid='keep'), plus, under the encoder's own
+        # 'keep', the mapping of invalid indices onto its extra category.
+        assert ops.count("OrdinalEncoder") == (2 if ohe_invalid == "keep" else 1)
+        assert ops.count("OneHotEncoder") == 1
+        assert "TakeSlots" not in ops
+        ohe = next(n for n in m.nodes if n.op == "OneHotEncoder")
+        assert len(ohe.inputs) == 1 and len(ohe.outputs) == 1
+        # <outputCol>_<label>, the encoder fitted over every index. dropLast
+        # drops the last: the indexer's unknown index, or under the encoder's
+        # own 'keep' the category it adds, which leaves the unknown index in.
+        unknown = ["__unknown"] if ohe_invalid == "keep" else []
+        assert ohe.outputs[0].field_names == (
+            [f"sex_vec_{v}" for v in [*indexer.labelsArray[0], *unknown]]
+            + [f"embarked_vec_{v}" for v in [*indexer.labelsArray[1], *unknown]])
+        imputer = next(n for n in m.nodes if n.op == "Imputer")
+        assert imputer.outputs[0].field_names == ["age_imp", "fare_imp"]
+        assembled = next(o for n in m.nodes if n.op == "Concat" for o in n.outputs)
+        assert assembled.field_names == (["pclass", "age_imp", "fare_imp"]
+                                         + ohe.outputs[0].field_names)
+
+        probes = spark.createDataFrame([
+            (1, None, None, "female", "S", 0),       # missing floats
+            (2, 30.0, 50.0, "male", None, 0),        # missing string
+            (3, 30.0, 50.0, "other", "X", 0),        # unseen strings
+        ], schema)
+        test = train.unionByName(probes)
+        want = np.array([r.probability.toArray() for r in
+                         fitted.transform(test).select("probability").collect()])
+        pdf = test.drop("label").toPandas()
+        pdf[flt] = pdf[flt].astype(float)
+        got = np.asarray(omr.load_bytes(omle.to_proto_bytes(m)).predict_proba(pdf))
+        np.testing.assert_allclose(got, want, rtol=0, atol=1e-9)
+
+    def test_indexed_columns_read_one_by_one(self, spark):
+        """Indexed columns going straight into a VectorAssembler keep their slices.
+
+        Only a stage that reads every column of the indexer's output, in order,
+        reads it whole; here the assembler interleaves them with a number, so
+        each column is still taken from the [n, k] output on its own.
+        """
+        omr = pytest.importorskip("omle_runtime")
+        df = spark.createDataFrame(
+            [("a", "x", 1.0, 0), ("b", "y", 2.0, 1), ("a", "y", 3.0, 1),
+             ("c", "x", 4.0, 0), ("b", "x", 5.0, 1), ("c", "y", 6.0, 0)],
+            "s string, t string, v double, label int")
+        fitted = Pipeline(stages=[
+            F.StringIndexer(inputCols=["s", "t"], outputCols=["s_idx", "t_idx"],
+                            handleInvalid="keep"),
+            F.VectorAssembler(inputCols=["t_idx", "v", "s_idx"], outputCol="features"),
+            C.DecisionTreeClassifier(featuresCol="features", labelCol="label", seed=1),
+        ]).fit(df)
+        m = from_spark_live(fitted, dataset=df)
+        result = omle.validate(m)
+        assert result.is_valid, result
+        assert [n.op for n in m.nodes].count("TakeSlots") == 2
+        probes = spark.createDataFrame([("zz", None, 2.5, 0)], "s string, t string, v double, label int")
+        test = df.unionByName(probes)
+        want = np.array([r.probability.toArray() for r in
+                         fitted.transform(test).select("probability").collect()])
+        got = np.asarray(omr.load_bytes(omle.to_proto_bytes(m)).predict_proba(
+            test.drop("label").toPandas()))
+        np.testing.assert_allclose(got, want, rtol=0, atol=1e-12)

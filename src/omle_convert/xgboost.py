@@ -55,6 +55,7 @@ from ._common import (
     make_operator_imports,
     make_output_specs,
     numpy_input_dtype,
+    propagate_field_names,
 )
 
 # ── Public API ────────────────────────────────────────────────────────────────
@@ -264,6 +265,7 @@ def from_xgboost(
         nodes=nodes,
         tensor_entries=tensor_entries,
     )
+    propagate_field_names(omle_model)
 
     if X is not None:
         X_arr = _prepare_X_arr(X)

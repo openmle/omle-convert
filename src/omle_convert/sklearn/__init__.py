@@ -73,6 +73,7 @@ from .._common import (
     make_model_schema,
     make_output_specs,
     numpy_input_dtype,
+    propagate_field_names,
 )
 from ._builder import Builder
 from ._estimators import (
@@ -87,7 +88,7 @@ from ._estimators import (
     _VOTING_CLASSES,
     convert_estimator_to_node,
 )
-from ._transformers import convert_transformer
+from ._transformers import _placeholder_names, convert_transformer
 from ._xgboost_lgbm import _CB_CLASSES, _LGB_CLASSES, _XGB_CLASSES
 
 # ── Public API ────────────────────────────────────────────────────────────────
@@ -341,6 +342,7 @@ def from_sklearn(
         nodes=builder.nodes,
         tensor_entries=builder.tensor_entries,
     )
+    propagate_field_names(omle_model)
 
     if X is not None:
         output_map = _get_sklearn_outputs(model, X, task) if n_verify > 0 else None
@@ -408,20 +410,33 @@ def _transformer_model(model, steps, X, raw_feat_names, model_name, model_versio
     if isinstance(current, list):
         raise NotImplementedError("from_sklearn: a transformer whose output is several "
                                   "columns of different types")
-    try:
-        width = len(model.get_feature_names_out())
-    except Exception:
-        width = -1
-    out = "transformed"
     # A sparse result (a one-hot) is the output densified, as a dense matrix.
     producer = next((n for n in reversed(builder.nodes)
                      if any(o.name == current for o in n.outputs)), None)
+    # The width the graph declares, else one column per get_feature_names_out()
+    # name; the names only when there is one per column (see _names_fit).
+    src = (next(o for o in producer.outputs if o.name == current)
+           if producer is not None else None)
+    try:
+        names = [str(n) for n in model.get_feature_names_out()]
+    except Exception:
+        names = []
+    if _placeholder_names(names):
+        names = []
+    declared = (src.type.shape[-1] if src is not None and src.type is not None
+                and len(src.type.shape) >= 2 else -1)
+    width = declared if declared > 0 else (len(names) or -1)
+    field_names = (names if len(names) == width
+                   else list(src.field_names) if src is not None
+                   and len(src.field_names) == width else [])
+    out = "transformed"
     final_op = "SparseToDense" if producer is not None and producer.op == "DenseToSparse" \
         else "Identity"
     builder.add_node(omle.Node(
         name=builder.unique_name("transformed_output"), domain="omle.core", op=final_op,
         inputs=[omle.NodeInput(name=current)],
         outputs=[omle.NodeOutput(name=out, role=omle.OutputRole.TRANSFORMED_VALUE,
+                                 field_names=field_names,
                                  type=omle.TensorType(dtype=omle.DataType.FLOAT64,
                                                       shape=[-1, width]))]))
     if text_input:
@@ -439,11 +454,13 @@ def _transformer_model(model, steps, X, raw_feat_names, model_name, model_versio
         if any(n.op == "Derive" for n in builder.nodes) else [],
         inputs=input_specs,
         outputs=[omle.OutputSpec(name=out, role=omle.OutputRole.TRANSFORMED_VALUE,
+                                 field_names=field_names,
                                  type=omle.TensorType(dtype=omle.DataType.FLOAT64,
                                                       shape=[-1, width]))],
         nodes=builder.nodes,
         tensor_entries=builder.tensor_entries,
     )
+    propagate_field_names(omle_model)
     if X is not None:
         output_map = None
         if n_verify > 0:

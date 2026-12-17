@@ -105,13 +105,17 @@ def from_mlxtend_rules(
                                  type=omle.TensorType(dtype=string, shape=[-1, width]))],
         attributes=attrs,
     )
-    from ._common import _namespace_version, make_metadata
+    from ._common import (
+        _namespace_version,
+        make_metadata,
+        propagate_field_names,
+    )
     try:
         import mlxtend
         framework_version = getattr(mlxtend, "__version__", "")
     except ImportError:
         framework_version = ""
-    return omle.OMLEModel(
+    return propagate_field_names(omle.OMLEModel(
         metadata=make_metadata("mlxtend", framework_version, model_name or "association_rules",
                                version=version, copyright=copyright),
         operator_imports=[omle.NamespaceImport(namespace="omle.ml", version=_namespace_version("omle.ml"))],
@@ -120,4 +124,4 @@ def from_mlxtend_rules(
         outputs=[omle.OutputSpec(name=output_name, role=omle.OutputRole.PREDICTION,
                                  type=omle.TensorType(dtype=string, shape=[-1, width]))],
         nodes=[node],
-    )
+    ))

@@ -139,7 +139,7 @@ class TestFeatureTransformers:
         model = F.StringIndexer(inputCols=["animal", "color"], outputCols=["a_idx", "c_idx"]).fit(df)
         model.save(str(tmp_path / "si_multi"))
         m = from_spark(str(tmp_path / "si_multi"))
-        # single LabelEncoder node handles all columns (variadic xs/ys), no Concat needed
+        # one LabelEncoder node for both columns, one [n, 2] output named per column
         ops = [n.op for n in m.nodes]
         assert ops.count("LabelEncoder") == 1
         enc_node = next(n for n in m.nodes if n.op == "LabelEncoder")
@@ -149,16 +149,13 @@ class TestFeatureTransformers:
         input_names = {i.name for i in m.inputs}
         assert "animal" in input_names
         assert "color"  in input_names
-        node_out_names = {o.name for o in enc_node.outputs}
-        assert node_out_names == {"a_idx", "c_idx"}
-        for o in enc_node.outputs:
-            assert o.type.dtype == omle.DataType.FLOAT64
-            assert o.type.shape == [-1]
-        output_names = {o.name for o in m.outputs}
-        assert output_names == {"a_idx", "c_idx"}
-        for o in m.outputs:
-            assert o.type.dtype == omle.DataType.FLOAT64
-            assert o.type.shape == [-1]
+        assert len(enc_node.outputs) == 1
+        out = enc_node.outputs[0]
+        assert out.field_names == ["a_idx", "c_idx"]
+        assert out.type.dtype == omle.DataType.FLOAT64
+        assert out.type.shape == [-1, 2]
+        assert [(o.name, o.field_names, o.type.shape) for o in m.outputs] == [
+            (out.name, ["a_idx", "c_idx"], [-1, 2])]
 
     def test_one_hot_encoder(self, spark, tmp_path):
         from pyspark.ml import Pipeline
@@ -222,14 +219,13 @@ class TestFeatureTransformers:
         for inp in m.inputs:
             assert inp.type.dtype == omle.DataType.FLOAT64
             assert inp.type.shape == [-1]
-        output_names = {o.name for o in m.outputs}
-        assert output_names == {"a_out", "b_out"}
-        for out in m.outputs:
-            assert out.type.dtype == omle.DataType.FLOAT64
-            assert out.type.shape == [-1]
+        # one Imputer node, one [n, 2] output named per column
         nd = next(n for n in m.nodes if n.op == "Imputer")
-        for o in nd.outputs:
-            assert o.name in {"a_out", "b_out"}
+        assert len(nd.outputs) == 1
+        assert nd.outputs[0].field_names == ["a_out", "b_out"]
+        assert nd.outputs[0].type.shape == [-1, 2]
+        assert [(o.name, o.field_names) for o in m.outputs] == [
+            (nd.outputs[0].name, ["a_out", "b_out"])]
 
     def test_pca(self, binary_df, tmp_path):
         model = F.PCA(k=2, inputCol="features", outputCol="pca_out").fit(binary_df)
@@ -1446,10 +1442,12 @@ class TestInferenceParameters:
         rows = [("cat", "pink"), ("fish", "blue")]
         want = [[r["a"], r["c"]] for r in model.transform(
             spark.createDataFrame(rows, ["animal", "color"])).collect()]
+        m = from_spark(str(tmp_path / "si"))
+        assert m.outputs[0].field_names == ["a", "c"]
         got = _predict_columns(_omle_runtime(tmp_path / "si"),
                                {"animal": np.array([r[0] for r in rows], dtype=object),
                                 "color": np.array([r[1] for r in rows], dtype=object)},
-                               ["a", "c"])
+                               [m.outputs[0].name])
         np.testing.assert_array_equal(got, want)
 
     @pytest.mark.parametrize("drop_last", [True, False])
@@ -1472,9 +1470,11 @@ class TestInferenceParameters:
         rows = [(2.0, 5.0), (9.0, 1.0)]
         want = [r["vi"].toArray().tolist() + r["vj"].toArray().tolist()
                 for r in model.transform(spark.createDataFrame(rows, ["i", "j"])).collect()]
+        m = from_spark(str(tmp_path / "ohe"))
+        assert [n[:3] for n in m.outputs[0].field_names] == ["vi_"] * 3 + ["vj_"] * 2
         got = _predict_columns(_omle_runtime(tmp_path / "ohe"),
                                {"i": np.array([r[0] for r in rows]),
-                                "j": np.array([r[1] for r in rows])}, ["vi", "vj"])
+                                "j": np.array([r[1] for r in rows])}, [m.outputs[0].name])
         np.testing.assert_array_equal(got, want)
 
     @pytest.mark.parametrize("strategy", ["mean", "median"])

@@ -72,7 +72,7 @@ from omle_convert._common import (
 )
 
 from ._breeze_gamma import gamma_draws
-from ._builder import Builder, core_node, feature_node
+from ._builder import Builder, ColumnMap, core_node, feature_node
 from ._sql_transforms import apply_sql_transformer, sql_statement_columns
 
 
@@ -446,31 +446,28 @@ def _load_normalizer(path, input_name, prefix, builder, meta):
                         node_name=builder.unique_name("normalizer"))
 
 
+def _output_col(meta, default):
+    """A single-column stage's output column: outputCol, or outputCols[0]."""
+    pm = meta.get("paramMap", {})
+    return pm.get("outputCol") or (pm.get("outputCols") or [None])[0] or default
+
+
+def _input_col(meta, default=None):
+    pm = meta.get("paramMap", {})
+    return pm.get("inputCol") or (pm.get("inputCols") or [None])[0] or default
+
+
+# The single-column loaders below also serve inputCols of length one. A stage
+# with several inputCols converts in the pipeline loader instead (see
+# _MULTI_COLUMN_STAGES), standalone too: from_spark loads it as a one-stage
+# pipeline.
+
 def _load_binarizer(path, input_name, prefix, builder, meta):
-    pm          = meta.get("paramMap", {})
-    input_cols  = pm.get("inputCols", [])
-    output_cols = pm.get("outputCols", [])
-    # Multi-col Spark uses "thresholds" (list); single-col uses "threshold" (scalar).
-    raw = pm.get("thresholds") or [pm.get("threshold", 0.5)]
-    thresholds  = np.array([float(v) for v in raw], dtype=np.float64)
-
-    if input_cols and output_cols:
-        col_inputs = [input_name] + list(input_cols[1:])
-        out_names  = [builder.unique_name(oc) for oc in output_cols]
-        builder.require_namespace("omle.feature")
-        builder.add_node(omle.Node(
-            name=builder.unique_name("binarizer"),
-            domain="omle.feature", op="Binarizer",
-            inputs=[omle.NodeInput(name=c) for c in col_inputs],
-            outputs=[omle.NodeOutput(name=n, role=omle.OutputRole.TRANSFORMED_VALUE)
-                     for n in out_names],
-            attributes=[builder.tensor_attr("thresholds", f"{prefix}_thresholds", thresholds)],
-        ))
-        return out_names[-1]
-
-    out = pm.get("outputCol") or builder.unique_name(f"{prefix}_out")
+    out = _output_col(meta, builder.unique_name(f"{prefix}_out"))
+    threshold = _spark_param(meta, "thresholds") or [_spark_param(meta, "threshold", 0.0)]
     return feature_node("Binarizer", input_name, out, [
-        builder.tensor_attr("thresholds", f"{prefix}_thresholds", thresholds),
+        builder.tensor_attr("thresholds", f"{prefix}_thresholds",
+                            np.array([float(threshold[0])], dtype=np.float64)),
     ], builder, node_name=builder.unique_name("binarizer"))
 
 
@@ -482,200 +479,120 @@ def _spark_param(meta: dict, name: str, default=None):
     return meta.get("defaultParamMap", {}).get(name, default)
 
 
-def _load_string_indexer(path, input_name, prefix, builder, meta):
-    data = _read_parquet_dict(path)
+def _indexer_labels(data, path) -> List[List[str]]:
+    """A StringIndexerModel's labels, one list per column."""
     if "labelsArray" in data and data["labelsArray"]:
-        labels_array = list(data["labelsArray"][0])
-    elif "labels" in data and data["labels"]:
-        labels_array = [list(data["labels"][0])]
-    else:
-        raise ValueError(f"StringIndexerModel at {path}: cannot find labels data")
-
-    explicit_pm = meta.get("paramMap", {})
-
-    # Concatenate all per-column label lists and build offsets for the variadic spec.
-    all_labels: List[str] = []
-    offsets: List[int] = [0]
-    for labels in labels_array:
-        all_labels.extend(list(labels))
-        offsets.append(len(all_labels))
-    offsets_arr = np.array(offsets, dtype=np.int64)
-
-    # handleInvalid decides what an unseen label becomes:
-    #   keep  → index numLabels (one past the last label), per column
-    #   error → Spark raises; skip → Spark drops the row
-    # A converted model can neither raise nor drop rows, so error and skip give
-    # NaN for an unseen label (the LabelEncoder's "no match"), and keep is an
-    # OrdinalEncoder table whose unseen value is numLabels.
-    if _spark_param(meta, "handleInvalid", "error") == "keep":
-        col_inputs = (list(explicit_pm.get("inputCols") or []) or [input_name]
-                      if len(labels_array) > 1 else [input_name])
-        return _string_indexer_keep(labels_array, all_labels, offsets_arr, col_inputs,
-                                    prefix, builder, explicit_pm)[-1]
-
-    if len(labels_array) == 1:
-        out = (explicit_pm.get("outputCol") or
-               (explicit_pm.get("outputCols") or [None])[0] or
-               builder.unique_name(f"{prefix}_out"))
-        _le_type = omle.TensorType(dtype=omle.DataType.FLOAT64, shape=[-1])
-        return feature_node("LabelEncoder", input_name, out, [
-            builder.string_tensor_attr("labels", f"{prefix}_labels", all_labels),
-            builder.int_tensor_attr("label_offsets", f"{prefix}_offsets", offsets_arr),
-        ], builder, node_name=builder.unique_name("string_indexer_model"),
-           output_type=_le_type)
-    else:
-        # Multi-col: single LabelEncoder with variadic xs/ys — one node, no Concat.
-        input_cols  = explicit_pm.get("inputCols", [])
-        output_cols = explicit_pm.get("outputCols", [])
-        col_inputs  = list(input_cols) if input_cols else [input_name]
-        out_names   = ([builder.unique_name(oc) for oc in output_cols]
-                       if output_cols else
-                       [builder.unique_name(f"{prefix}_col{i}_out") for i in range(len(labels_array))])
-        builder.require_namespace("omle.feature")
-        builder.add_node(omle.Node(
-            name=builder.unique_name("string_indexer_model"),
-            domain="omle.feature", op="LabelEncoder",
-            inputs=[omle.NodeInput(name=n) for n in col_inputs],
-            outputs=[omle.NodeOutput(
-                         name=n, role=omle.OutputRole.TRANSFORMED_VALUE,
-                         type=omle.TensorType(dtype=omle.DataType.FLOAT64, shape=[-1]),
-                     ) for n in out_names],
-            attributes=[
-                builder.string_tensor_attr("labels", f"{prefix}_labels", all_labels),
-                builder.int_tensor_attr("label_offsets", f"{prefix}_offsets", offsets_arr),
-            ],
-        ))
-        return out_names[-1]
+        return [list(labels) for labels in data["labelsArray"][0]]
+    if "labels" in data and data["labels"]:
+        return [list(data["labels"][0])]
+    raise ValueError(f"StringIndexerModel at {path}: cannot find labels data")
 
 
-def _string_indexer_keep(labels_array, all_labels, offsets_arr, col_inputs,
-                         prefix, builder, pm):
-    """StringIndexer with handleInvalid='keep': unseen labels → numLabels.
+def _indexed_labels(labels, keep):
+    """What each index of a StringIndexer column stands for: its labels, then
+    under handleInvalid='keep' the index of an unseen one, named as Spark names it."""
+    return list(labels) + (["__unknown"] if keep else [])
 
-    col_inputs: the input tensor per column, already resolved. Returns the
-    output tensor names, one per column.
+
+def _string_indexer_attrs(labels_array, keep, prefix, builder):
+    """The node a StringIndexer becomes, for one column or several: op, attributes.
+
+    handleInvalid decides what an unseen label becomes:
+      keep  → index numLabels (one past the last label), per column
+      error → Spark raises; skip → Spark drops the row
+    A converted model can neither raise nor drop rows, so error and skip give
+    NaN for an unseen label (the LabelEncoder's "no match"), and keep is an
+    OrdinalEncoder table whose unseen value is numLabels.
     """
-    values = np.array([float(i) for labels in labels_array for i in range(len(labels))],
-                      dtype=np.float64)
-    defaults = np.array([float(len(labels)) for labels in labels_array], dtype=np.float64)
-    attrs = [
-        builder.string_tensor_attr("categories", f"{prefix}_labels", all_labels),
-        builder.int_tensor_attr("category_offsets", f"{prefix}_offsets", offsets_arr),
-        builder.tensor_attr("encoded_values", f"{prefix}_indices", values),
-        builder.tensor_attr("default_values", f"{prefix}_unseen", defaults),
+    all_labels = [label for labels in labels_array for label in labels]
+    offsets = np.array([0] + list(np.cumsum([len(labels) for labels in labels_array])),
+                       dtype=np.int64)
+    if keep:
+        values = np.array([float(i) for labels in labels_array for i in range(len(labels))],
+                          dtype=np.float64)
+        unseen = np.array([float(len(labels)) for labels in labels_array], dtype=np.float64)
+        return "OrdinalEncoder", [
+            builder.string_tensor_attr("categories", f"{prefix}_labels", all_labels),
+            builder.int_tensor_attr("category_offsets", f"{prefix}_offsets", offsets),
+            builder.tensor_attr("encoded_values", f"{prefix}_indices", values),
+            builder.tensor_attr("default_values", f"{prefix}_unseen", unseen),
+        ]
+    return "LabelEncoder", [
+        builder.string_tensor_attr("labels", f"{prefix}_labels", all_labels),
+        builder.int_tensor_attr("label_offsets", f"{prefix}_offsets", offsets),
     ]
-    if len(labels_array) == 1:
-        out = (pm.get("outputCol") or (pm.get("outputCols") or [None])[0]
-               or builder.unique_name(f"{prefix}_out"))
-        return [feature_node("OrdinalEncoder", col_inputs[0], out, attrs, builder,
-                             node_name=builder.unique_name("string_indexer_model"),
-                             output_type=omle.TensorType(dtype=omle.DataType.FLOAT64,
-                                                         shape=[-1]))]
-    # Multi-column: the OrdinalEncoder writes one [n, k] tensor (the runtime
-    # op has a single output); TakeSlots splits it into the per-column outputs.
-    output_cols = pm.get("outputCols", [])
-    k = len(labels_array)
-    encoded = builder.unique_name(f"{prefix}_encoded")
-    builder.require_namespace("omle.feature")
-    builder.add_node(omle.Node(
-        name=builder.unique_name("string_indexer_model"),
-        domain="omle.feature", op="OrdinalEncoder",
-        inputs=[omle.NodeInput(name=n) for n in col_inputs],
-        outputs=[omle.NodeOutput(name=encoded, type=omle.TensorType(
-            dtype=omle.DataType.FLOAT64, shape=[-1, k]))],
-        attributes=attrs,
-    ))
-    out_names = ([builder.unique_name(oc) for oc in output_cols] if output_cols else
-                 [builder.unique_name(f"{prefix}_col{i}_out") for i in range(k)])
-    for i, name in enumerate(out_names):
-        core_node("TakeSlots", [encoded], name, [builder.attr_is("indices", [i])], builder,
-                  output_type=omle.TensorType(dtype=omle.DataType.FLOAT64, shape=[-1]))
-    return out_names
+
+
+def _load_string_indexer(path, input_name, prefix, builder, meta):
+    labels_array = _indexer_labels(_read_parquet_dict(path), path)
+    keep = _spark_param(meta, "handleInvalid", "error") == "keep"
+    op, attrs = _string_indexer_attrs(labels_array, keep, prefix, builder)
+    out = _output_col(meta, builder.unique_name(f"{prefix}_out"))
+    builder.column_labels[out] = _indexed_labels(labels_array[0], keep)
+    return feature_node(op, input_name, out, attrs, builder,
+                        node_name=builder.unique_name("string_indexer_model"),
+                        output_type=omle.TensorType(dtype=omle.DataType.FLOAT64, shape=[-1]))
+
+
+def _one_hot_widths(sizes, keep, drop):
+    """Columns per input: handleInvalid='keep' adds the category Spark adds for
+    an invalid index, and dropLast then drops that one rather than the last
+    real category."""
+    return [sz + (1 if keep else 0) - (1 if drop else 0) for sz in sizes]
+
+
+def _one_hot_attrs(widths, prefix, builder):
+    cats = [str(j) for w in widths for j in range(w)]
+    offsets = np.array([0] + list(np.cumsum(widths)), dtype=np.int64)
+    return [
+        builder.string_tensor_attr("categories", f"{prefix}_categories", cats),
+        builder.int_tensor_attr("category_offsets", f"{prefix}_offsets", offsets),
+    ]
+
+
+def _one_hot_field_names(in_cols, out_cols, widths, builder):
+    """<outputCol>_<label> for each column, as Spark names a one-hot vector's
+    columns: the label its index stands for when a StringIndexer made it, else
+    the index."""
+    names = []
+    for in_col, out_col, w in zip(in_cols, out_cols, widths, strict=True):
+        labels = builder.column_labels.get(in_col) or []
+        names += [f"{out_col}_{labels[j] if j < len(labels) else j}" for j in range(w)]
+    return names
 
 
 def _load_one_hot_encoder(path, input_name, prefix, builder, meta):
-    pm   = meta.get("paramMap", {})
-    data = _read_parquet_dict(path)
-    sizes = list(data["categorySizes"][0])
-    drop  = bool(_spark_param(meta, "dropLast", True))
-    # handleInvalid='keep' adds one category, index `size`, that every invalid
-    # index (out of range, negative, fractional) falls into; dropLast then drops
-    # that extra category rather than the last real one. Invalid inputs are
-    # first mapped onto it by an OrdinalEncoder below.
+    sizes = list(_read_parquet_dict(path)["categorySizes"][0])
     keep = _spark_param(meta, "handleInvalid", "error") == "keep"
-
-    # Build concatenated categories and offsets for all columns.
-    all_cats: list[str] = []
-    offsets = [0]
-    for sz in sizes:
-        n_out = sz + (1 if keep else 0) - (1 if drop else 0)
-        all_cats.extend(str(j) for j in range(n_out))
-        offsets.append(len(all_cats))
-    offsets_arr = np.array(offsets, dtype=np.int64)
-    n_total = offsets[-1]
-
+    widths = _one_hot_widths(sizes, keep, bool(_spark_param(meta, "dropLast", True)))
     if keep:
-        input_name = _ohe_map_invalid(sizes, input_name, prefix, builder,
-                                      pm.get("inputCols", []))
-
-    if len(sizes) == 1:
-        out = (pm.get("outputCol") or
-               (pm.get("outputCols") or [None])[0] or
-               builder.unique_name(f"{prefix}_out"))
-        out_type = omle.TensorType(dtype=omle.DataType.FLOAT64, shape=[-1, n_total])
-        return feature_node("OneHotEncoder", input_name, out, [
-            builder.string_tensor_attr("categories", f"{prefix}_categories", all_cats),
-            builder.int_tensor_attr("category_offsets", f"{prefix}_offsets", offsets_arr),
-        ], builder, output_type=out_type, node_name=builder.unique_name("one_hot_encoder_model"))
-    else:
-        # Single variadic OHE node: xs=[col0, col1, …], ys=[out0, out1, …].
-        input_cols  = pm.get("inputCols", [])
-        output_cols = pm.get("outputCols", [])
-        # Under keep, input_name is already the per-column mapped tensors.
-        col_inputs  = (input_name if isinstance(input_name, list) else
-                       list(input_cols) if input_cols else [input_name])
-        out_names   = []
-        for i, _sz in enumerate(sizes):
-            n_out = offsets[i + 1] - offsets[i]
-            name  = (builder.unique_name(output_cols[i]) if i < len(output_cols)
-                     else builder.unique_name(f"{prefix}_col{i}_ohe"))
-            out_names.append((name, n_out))
-        builder.require_namespace("omle.feature")
-        builder.add_node(omle.Node(
-            name=builder.unique_name("one_hot_encoder_model"),
-            domain="omle.feature", op="OneHotEncoder",
-            inputs=[omle.NodeInput(name=c) for c in col_inputs],
-            outputs=[omle.NodeOutput(
-                name=name,
-                role=omle.OutputRole.TRANSFORMED_VALUE,
-                type=omle.TensorType(dtype=omle.DataType.FLOAT64, shape=[-1, n_out]),
-            ) for name, n_out in out_names],
-            attributes=[
-                builder.string_tensor_attr("categories", f"{prefix}_categories", all_cats),
-                builder.int_tensor_attr("category_offsets", f"{prefix}_offsets", offsets_arr),
-            ],
-        ))
-        return out_names[-1][0]
+        input_name = _ohe_map_invalid(sizes, [input_name], prefix, builder)
+    out = _output_col(meta, builder.unique_name(f"{prefix}_out"))
+    return feature_node(
+        "OneHotEncoder", input_name, out, _one_hot_attrs(widths, prefix, builder), builder,
+        field_names=_one_hot_field_names([_input_col(meta, input_name)], [out], widths,
+                                         builder),
+        output_type=omle.TensorType(dtype=omle.DataType.FLOAT64, shape=[-1, widths[0]]),
+        node_name=builder.unique_name("one_hot_encoder_model"))
 
 
-def _ohe_map_invalid(sizes, input_name, prefix, builder, input_cols):
+def _ohe_map_invalid(sizes, inputs, prefix, builder):
     """Map each column's invalid indices onto its extra 'keep' category.
 
-    Returns the tensor name(s) the OneHotEncoder should read: a valid index
-    0..size-1 passes through, anything else becomes `size`.
+    Returns the tensor the OneHotEncoder reads: a valid index 0..size-1 passes
+    through, anything else becomes `size`; [n] for one column, [n, k] for k.
     """
     cats = [str(j) for sz in sizes for j in range(sz)]
     offsets = np.array([0] + list(np.cumsum(sizes)), dtype=np.int64)
     values = np.array([float(j) for sz in sizes for j in range(sz)], dtype=np.float64)
     defaults = np.array([float(sz) for sz in sizes], dtype=np.float64)
-    cols = (list(input_cols) if len(sizes) > 1 and input_cols else [input_name])
     k = len(sizes)
     mapped = builder.unique_name(f"{prefix}_valid")
     builder.require_namespace("omle.feature")
     builder.add_node(omle.Node(
         name=builder.unique_name("one_hot_keep_invalid"),
         domain="omle.feature", op="OrdinalEncoder",
-        inputs=[omle.NodeInput(name=c) for c in cols],
+        inputs=[omle.NodeInput(name=c) for c in inputs],
         outputs=[omle.NodeOutput(name=mapped, type=omle.TensorType(
             dtype=omle.DataType.FLOAT64, shape=[-1, k] if k > 1 else [-1]))],
         attributes=[
@@ -685,101 +602,43 @@ def _ohe_map_invalid(sizes, input_name, prefix, builder, input_cols):
             builder.tensor_attr("default_values", f"{prefix}_invalid_value", defaults),
         ],
     ))
-    if k == 1:
-        return mapped
-    names = []
-    for i in range(k):
-        name = builder.unique_name(f"{prefix}_valid{i}")
-        core_node("TakeSlots", [mapped], name, [builder.attr_is("indices", [i])], builder,
-                  output_type=omle.TensorType(dtype=omle.DataType.FLOAT64, shape=[-1]))
-        names.append(name)
-    return names
+    return mapped
+
+
+def _bucketizer_attrs(splits_array, prefix, builder):
+    """Each column's finite split points, concatenated, and where each starts."""
+    bounds, offsets = [], [0]
+    for splits in splits_array:
+        bounds += [float(v) for v in splits if not math.isinf(float(v))]
+        offsets.append(len(bounds))
+    return [
+        builder.tensor_attr("boundaries", f"{prefix}_boundaries",
+                            np.array(bounds, dtype=np.float64)),
+        builder.int_tensor_attr("boundary_offsets", f"{prefix}_boundary_offsets",
+                                np.array(offsets, dtype=np.int64)),
+    ]
 
 
 def _load_bucketizer(path, input_name, prefix, builder, meta):
-    pm          = meta.get("paramMap", {})
-    input_cols  = pm.get("inputCols", [])
-    output_cols = pm.get("outputCols", [])
-    splits_arr  = pm.get("splitsArray", [])
-
-    if input_cols and output_cols and splits_arr:
-        all_bounds: list[float] = []
-        offsets_list = [0]
-        for splits in splits_arr:
-            bounds = [float(v) for v in splits if not math.isinf(float(v))]
-            all_bounds.extend(bounds)
-            offsets_list.append(len(all_bounds))
-        col_inputs = [input_name] + list(input_cols[1:])
-        out_names  = [builder.unique_name(oc) for oc in output_cols]
-        builder.require_namespace("omle.feature")
-        builder.add_node(omle.Node(
-            name=builder.unique_name("bucketizer"),
-            domain="omle.feature", op="Bucketizer",
-            inputs=[omle.NodeInput(name=c) for c in col_inputs],
-            outputs=[omle.NodeOutput(name=n, role=omle.OutputRole.TRANSFORMED_VALUE)
-                     for n in out_names],
-            attributes=[
-                builder.tensor_attr("boundaries", f"{prefix}_boundaries",
-                                    np.array(all_bounds, dtype=np.float64)),
-                builder.int_tensor_attr("boundary_offsets", f"{prefix}_boundary_offsets",
-                                        np.array(offsets_list, dtype=np.int64)),
-            ],
-        ))
-        return out_names[-1]
-
-    splits  = [float(v) for v in pm.get("splits", []) if not math.isinf(float(v))]
-    offsets = np.array([0, len(splits)], dtype=np.int64)
-    out     = pm.get("outputCol") or builder.unique_name(f"{prefix}_out")
-    return feature_node("Bucketizer", input_name, out, [
-        builder.tensor_attr("boundaries",           f"{prefix}_boundaries",
-                            np.array(splits, dtype=np.float64)),
-        builder.int_tensor_attr("boundary_offsets", f"{prefix}_boundary_offsets", offsets),
-    ], builder, node_name=builder.unique_name("bucketizer"))
+    splits = _spark_param(meta, "splits") or (_spark_param(meta, "splitsArray") or [[]])[0]
+    out = _output_col(meta, builder.unique_name(f"{prefix}_out"))
+    return feature_node("Bucketizer", input_name, out,
+                        _bucketizer_attrs([splits], prefix, builder), builder,
+                        node_name=builder.unique_name("bucketizer"))
 
 
 def _load_imputer(path, input_name, prefix, builder, meta):
-    pm          = meta.get("paramMap", {})
-    data        = _read_parquet_dict(path)
-    input_cols  = pm.get("inputCols", [])
-    output_cols = pm.get("outputCols", [])
-
+    data = _read_parquet_dict(path)
+    surrogate_cols = [k for k in data if not k.startswith("__")]
+    out = _output_col(meta, builder.unique_name(f"{prefix}_out"))
     # missingValue other than NaN: Spark imputes the cells equal to it and
-    # leaves NaN alone. The Imputer op imputes NaN, so express it per column as
+    # leaves NaN alone. The Imputer op imputes NaN, so express it as
     # if(x == missingValue, surrogate, x) instead; NaN never compares equal.
     missing = float(_spark_param(meta, "missingValue", float("nan")))
     if not math.isnan(missing):
-        if input_cols and output_cols:
-            cols  = [input_name] + list(input_cols[1:])
-            fills = [float(data.get(c, [0.0])[0]) for c in input_cols]
-            outs  = list(output_cols)
-        else:
-            surrogate_cols = [k for k in data if not k.startswith("__")]
-            cols, fills = [input_name], [float(data[surrogate_cols[0]][0])]
-            outs = [pm.get("outputCol") or f"{prefix}_out"]
-        return _impute_value(missing, cols, fills, outs, builder)[-1]
-
-    if input_cols and output_cols:
-        # Multi-column mode: single Imputer node with variadic xs/ys.
-        # input_name is the resolved tensor name for inputCols[0]; remaining columns
-        # use their Spark column name directly (standalone, where inputCols == graph inputs).
-        # Pipeline callers use the _load_pipeline special case to pre-resolve all names.
-        col_inputs = [input_name] + list(input_cols[1:])
-        fills      = np.array([float(data.get(c, [0.0])[0]) for c in input_cols], dtype=np.float64)
-        out_names  = [builder.unique_name(oc) for oc in output_cols]
-        builder.require_namespace("omle.feature")
-        builder.add_node(omle.Node(
-            name=builder.unique_name("imputer_model"), domain="omle.feature", op="Imputer",
-            inputs=[omle.NodeInput(name=n) for n in col_inputs],
-            outputs=[omle.NodeOutput(name=n, role=omle.OutputRole.TRANSFORMED_VALUE)
-                     for n in out_names],
-            attributes=[builder.tensor_attr("fill_tensor", f"{prefix}_fill", fills)],
-        ))
-        return out_names[-1]
-
-    # Single-column (inputCol) or vector fallback.
-    surrogate_cols = [k for k in data if not k.startswith("__")]
+        return _impute_value(missing, [input_name], [float(data[surrogate_cols[0]][0])],
+                             [out], builder)[-1]
     surrogates = np.array([float(data[k][0]) for k in surrogate_cols], dtype=np.float64)
-    out = pm.get("outputCol") or builder.unique_name(f"{prefix}_out")
     return feature_node("Imputer", input_name, out, [
         builder.tensor_attr("fill_tensor", f"{prefix}_fill", surrogates),
     ], builder, node_name=builder.unique_name("imputer_model"))
@@ -915,52 +774,28 @@ def _target_encoder_tables(data, meta):
     return tables
 
 
-def _target_encoder_node(tables, col_inputs, out_names, prefix, builder):
+def _target_encoder_attrs(tables, prefix, builder):
     cats    = np.array([c for t in tables for c in t[0]], dtype=np.float64)
     vals    = np.array([v for t in tables for v in t[1]], dtype=np.float64)
     offsets = np.array([0] + list(np.cumsum([len(t[0]) for t in tables])), dtype=np.int64)
     unseen  = np.array([t[2] for t in tables], dtype=np.float64)
-    attrs = [
+    return [
         builder.tensor_attr("categories", f"{prefix}_categories", cats),
         builder.int_tensor_attr("category_offsets", f"{prefix}_offsets", offsets),
         builder.tensor_attr("encoded_values", f"{prefix}_encodings", vals),
         builder.tensor_attr("default_values", f"{prefix}_unseen", unseen),
     ]
-    if len(tables) == 1:
-        return [feature_node("OrdinalEncoder", col_inputs[0], out_names[0], attrs, builder,
-                             node_name=builder.unique_name("target_encoder_model"),
-                             output_type=omle.TensorType(dtype=omle.DataType.FLOAT64,
-                                                         shape=[-1]))]
-    encoded = builder.unique_name(f"{prefix}_encoded")
-    builder.require_namespace("omle.feature")
-    builder.add_node(omle.Node(
-        name=builder.unique_name("target_encoder_model"), domain="omle.feature",
-        op="OrdinalEncoder", inputs=[omle.NodeInput(name=c) for c in col_inputs],
-        outputs=[omle.NodeOutput(name=encoded, type=omle.TensorType(
-            dtype=omle.DataType.FLOAT64, shape=[-1, len(tables)]))],
-        attributes=attrs,
-    ))
-    names = []
-    for i, out in enumerate(out_names):
-        name = builder.unique_name(out)
-        core_node("TakeSlots", [encoded], name, [builder.attr_is("indices", [i])], builder,
-                  output_type=omle.TensorType(dtype=omle.DataType.FLOAT64, shape=[-1]))
-        names.append(name)
-    return names
 
 
 def _load_target_encoder(path, input_name, prefix, builder, meta):
     """TargetEncoderModel (Spark 4.0+): category → smoothed target mean."""
     tables = _target_encoder_tables(_read_parquet_dict(path), meta)
-    input_cols  = _spark_param(meta, "inputCols") or []
-    output_cols = _spark_param(meta, "outputCols") or []
-    if len(tables) > 1:
-        col_inputs = [input_name] + list(input_cols[1:])
-        outs = list(output_cols)
-    else:
-        col_inputs = [input_name]
-        outs = [_spark_param(meta, "outputCol") or (output_cols or [f"{prefix}_out"])[0]]
-    return _target_encoder_node(tables, col_inputs, outs, prefix, builder)[-1]
+    out = (_spark_param(meta, "outputCol") or (_spark_param(meta, "outputCols") or [None])[0]
+           or f"{prefix}_out")
+    return feature_node("OrdinalEncoder", input_name, out,
+                        _target_encoder_attrs(tables, prefix, builder), builder,
+                        node_name=builder.unique_name("target_encoder_model"),
+                        output_type=omle.TensorType(dtype=omle.DataType.FLOAT64, shape=[-1]))
 
 
 def _index_to_string(input_name, out, labels, builder):
@@ -2628,6 +2463,151 @@ def _load_model(path: str, input_name: str, builder: Builder) -> List[str]:
     )
 
 
+# ── Multi-column stages ──────────────────────────────────────────────────────
+# A stage with several inputCols converts to one node with one output: an
+# [n, width] tensor whose field_names name each of its columns, after Spark's
+# outputCols (each column of a one-hot vector as <outputCol>_<label>). Later
+# stages reach its Spark columns through ColumnMap.
+
+def _wide_output(op, inputs, prefix, suffix, field_names, attrs, node_name, builder):
+    out = builder.unique_name(f"{prefix}_{suffix}")
+    builder.require_namespace("omle.feature")
+    builder.add_node(omle.Node(
+        name=builder.unique_name(node_name), domain="omle.feature", op=op,
+        inputs=[omle.NodeInput(name=t) for t in inputs],
+        outputs=[omle.NodeOutput(
+            name=out, role=omle.OutputRole.TRANSFORMED_VALUE, field_names=list(field_names),
+            type=omle.TensorType(dtype=omle.DataType.FLOAT64, shape=[-1, len(field_names)]),
+        )],
+        attributes=attrs,
+    ))
+    return out
+
+
+def _multi_imputer(stage_path, meta, cols, prefix, builder):
+    pm = meta["paramMap"]
+    in_cols, out_cols = list(pm["inputCols"]), list(pm["outputCols"])
+    data = _read_parquet_dict(stage_path)
+    fills = [float(data.get(c, [0.0])[0]) for c in in_cols]
+    missing = float(_spark_param(meta, "missingValue", float("nan")))
+    if not math.isnan(missing):   # see _load_imputer
+        outs = _impute_value(missing, [cols.get(c, c) for c in in_cols], fills, out_cols,
+                             builder)
+        for out_col, out in zip(out_cols, outs, strict=True):
+            cols[out_col] = out
+        return outs[-1]
+    out = _wide_output("Imputer", cols.tensors(in_cols), prefix, "imputed", out_cols,
+                       [builder.tensor_attr("fill_tensor", f"{prefix}_fill",
+                                            np.array(fills, dtype=np.float64))],
+                       "imputer_model", builder)
+    cols.add_columns(out_cols, out)
+    return out
+
+
+def _multi_string_indexer(stage_path, meta, cols, prefix, builder):
+    pm = meta["paramMap"]
+    in_cols, out_cols = list(pm["inputCols"]), list(pm["outputCols"])
+    labels_array = _indexer_labels(_read_parquet_dict(stage_path), stage_path)
+    keep = _spark_param(meta, "handleInvalid", "error") == "keep"
+    op, attrs = _string_indexer_attrs(labels_array, keep, prefix, builder)
+    out = _wide_output(op, cols.tensors(in_cols), prefix, "indexed", out_cols, attrs,
+                       "string_indexer_model", builder)
+    cols.add_columns(out_cols, out, nominal=_string_indexer_sizes(stage_path, meta))
+    for out_col, labels in zip(out_cols, labels_array, strict=True):
+        builder.column_labels[out_col] = _indexed_labels(labels, keep)
+    return out
+
+
+def _multi_one_hot_encoder(stage_path, meta, cols, prefix, builder):
+    pm = meta["paramMap"]
+    in_cols, out_cols = list(pm["inputCols"]), list(pm["outputCols"])
+    sizes = list(_read_parquet_dict(stage_path)["categorySizes"][0])
+    keep = _spark_param(meta, "handleInvalid", "error") == "keep"
+    widths = _one_hot_widths(sizes, keep, bool(_spark_param(meta, "dropLast", True)))
+    inputs = cols.tensors(in_cols)
+    if keep:   # invalid indices onto the extra category first
+        inputs = [_ohe_map_invalid(sizes, inputs, prefix, builder)]
+    out = _wide_output("OneHotEncoder", inputs, prefix, "encoded",
+                       _one_hot_field_names(in_cols, out_cols, widths, builder),
+                       _one_hot_attrs(widths, prefix, builder),
+                       "one_hot_encoder_model", builder)
+    cols.add_columns(out_cols, out, widths=widths)
+    return out
+
+
+def _multi_binarizer(stage_path, meta, cols, prefix, builder):
+    pm = meta["paramMap"]
+    in_cols, out_cols = list(pm["inputCols"]), list(pm["outputCols"])
+    thresholds = np.array([float(v) for v in _spark_param(meta, "thresholds")],
+                          dtype=np.float64)
+    out = _wide_output("Binarizer", cols.tensors(in_cols), prefix, "binarized", out_cols,
+                       [builder.tensor_attr("thresholds", f"{prefix}_thresholds", thresholds)],
+                       "binarizer", builder)
+    cols.add_columns(out_cols, out)
+    return out
+
+
+def _multi_bucketizer(stage_path, meta, cols, prefix, builder):
+    pm = meta["paramMap"]
+    in_cols, out_cols = list(pm["inputCols"]), list(pm["outputCols"])
+    out = _wide_output("Bucketizer", cols.tensors(in_cols), prefix, "bucketized", out_cols,
+                       _bucketizer_attrs(_spark_param(meta, "splitsArray"), prefix, builder),
+                       "bucketizer", builder)
+    cols.add_columns(out_cols, out)
+    return out
+
+
+def _multi_target_encoder(stage_path, meta, cols, prefix, builder):
+    in_cols = list(_spark_param(meta, "inputCols"))
+    out_cols = list(_spark_param(meta, "outputCols"))
+    tables = _target_encoder_tables(_read_parquet_dict(stage_path), meta)
+    out = _wide_output("OrdinalEncoder", cols.tensors(in_cols), prefix, "encoded", out_cols,
+                       _target_encoder_attrs(tables, prefix, builder),
+                       "target_encoder_model", builder)
+    cols.add_columns(out_cols, out)
+    return out
+
+
+_MULTI_COLUMN_STAGES = {
+    "ImputerModel":       _multi_imputer,
+    "StringIndexerModel": _multi_string_indexer,
+    "OneHotEncoderModel": _multi_one_hot_encoder,
+    "Binarizer":          _multi_binarizer,
+    "Bucketizer":         _multi_bucketizer,
+    "TargetEncoderModel": _multi_target_encoder,
+}
+
+
+def _assembled_fields(runs, raw_cols, builder):
+    """A VectorAssembler's width and a name for each of its columns.
+
+    runs: (Spark columns, tensor) in order, as ColumnMap.runs gives them. A
+    vector keeps its own field_names, or is named <column>_<i> as Spark does;
+    a scalar is named after its column. The names are dropped (empty) when a
+    width is unknown or a vector of several columns carries none.
+    """
+    outs = {o.name: o for nd in builder.nodes for o in nd.outputs}
+    width, names, named = 0, [], True
+    for run_cols, tensor in runs:
+        o = outs.get(tensor)
+        shape = o.type.shape if o is not None and o.type is not None else None
+        if shape and len(shape) >= 2:
+            w = shape[-1]
+            if w <= 0:
+                return -1, []
+            width += w
+            if o.field_names and len(o.field_names) == w:
+                names += list(o.field_names)
+            elif len(run_cols) == 1:
+                names += [f"{run_cols[0]}_{j}" for j in range(w)]
+            else:
+                named = False
+        else:
+            width += 1
+            names += run_cols[:1]
+    return width, (names if named and len(names) == width else [])
+
+
 def _load_pipeline(
     path: str,
     feature_cols: List[str],
@@ -2642,7 +2622,7 @@ def _load_pipeline(
         )
 
     # All feature_cols are raw pipeline inputs; each maps to itself as a tensor name.
-    col_to_tensor: dict = {col: col for col in feature_cols}
+    col_to_tensor = ColumnMap(builder, {col: col for col in feature_cols})
     current = feature_cols[0] if feature_cols else "features"
 
     for idx, stage_path in enumerate(stage_dirs):
@@ -2652,180 +2632,52 @@ def _load_pipeline(
         prefix     = builder.unique_name(f"s{idx}_{cls[:8].lower()}")
 
         if cls == "VectorAssembler":
-            input_cols    = pm.get("inputCols", [])
-            output_col    = pm.get("outputCol", "features")
-            input_tensors = [col_to_tensor.get(c, c) for c in input_cols]
-            # Compute the assembled feature width: vector inputs (e.g. OHE output)
-            # contribute their actual column count; scalar inputs contribute 1.
-            _prior = {o.name: o.type for nd in builder.nodes for o in nd.outputs}
-            n_cols = 0
-            for _tn in input_tensors:
-                _t = _prior.get(_tn)
-                if _t and _t.shape and len(_t.shape) >= 2:
-                    _w = _t.shape[-1]
-                    n_cols = (n_cols + _w) if n_cols >= 0 and _w > 0 else -1
-                else:
-                    n_cols = (n_cols + 1) if n_cols >= 0 else -1
-            # If all inputs resolve to the same tensor (e.g. after a multi-col Imputer),
-            # skip the Concat and pass through directly.
+            input_cols = pm.get("inputCols", [])
+            output_col = pm.get("outputCol", "features")
+            # A multi-column stage's columns, in its order, are read as its one
+            # tensor; anything else column by column.
+            runs = col_to_tensor.runs(input_cols)
+            input_tensors = [t for _, t in runs]
+            width, names = _assembled_fields(runs, feature_cols, builder)
             unique = list(dict.fromkeys(input_tensors))
             if len(unique) == 1:
+                # Every input is one tensor (a multi-column Imputer's, say):
+                # nothing to concatenate.
                 out = unique[0]
-                if builder.nodes:
-                    for o in builder.nodes[-1].outputs:
-                        if o.name == out and not o.field_names:
-                            o.field_names = list(input_cols)
             else:
                 out = _load_vector_assembler(input_tensors, prefix, builder)
-                # Apply consistent naming: snake_case node name, outputCol tensor name,
-                # field_names = inputCols, type = FLOAT64 vector of total assembled width.
-                if builder.nodes:
-                    last = builder.nodes[-1]
-                    last.name = builder.unique_name(_cls_to_snake(cls))
-                    for o in last.outputs:
-                        if o.name == out:
-                            o.field_names = list(input_cols)
-                            o.type = omle.TensorType(
-                                dtype=omle.DataType.FLOAT64,
-                                shape=[-1, n_cols] if n_cols > 0 else [-1, -1],
-                            )
-                            if output_col != out:
-                                o.name = output_col
-                                builder._used_names.add(output_col)
-                                out = output_col
+                # snake_case node name, outputCol tensor name, the assembled
+                # width, and a name for each of its columns.
+                last = builder.nodes[-1]
+                last.name = builder.unique_name(_cls_to_snake(cls))
+                for o in last.outputs:
+                    if o.name == out:
+                        o.field_names = names
+                        o.type = omle.TensorType(
+                            dtype=omle.DataType.FLOAT64,
+                            shape=[-1, width] if width > 0 else [-1, -1],
+                        )
+                        if output_col != out:
+                            o.name = output_col
+                            builder._used_names.add(output_col)
+                            out = output_col
             col_to_tensor[output_col] = out
             current = out
         elif cls == "SQLTransformer":
             stmt = pm.get("statement", "")
             if not stmt:
                 raise ValueError(f"SQLTransformer at stage {idx} has no 'statement' in paramMap")
-            col_to_tensor = apply_sql_transformer(stmt, col_to_tensor, prefix, builder)
+            # Reading col_to_tensor makes a TakeSlots for each slot column the
+            # statement uses; the rest stay slots of their tensors.
+            mapped = ColumnMap(builder, apply_sql_transformer(stmt, col_to_tensor, prefix,
+                                                             builder))
+            mapped.carry_slots(col_to_tensor)
+            col_to_tensor = mapped
             # After SQL transform, 'current' is the last known column (unchanged for SELECT *)
-        elif cls == "StringIndexerModel" and len(pm.get("inputCols") or []) > 1:
-            # Multi-column StringIndexer: resolve each inputCol through col_to_tensor,
-            # then emit a single variadic LabelEncoder node (one node, no Concat).
-            in_cols  = pm["inputCols"]
-            out_cols = pm.get("outputCols", [])
-            data     = _read_parquet_dict(stage_path)
-            if "labelsArray" in data and data["labelsArray"]:
-                labels_arr = list(data["labelsArray"][0])
-            else:
-                labels_arr = [[] for _ in in_cols]
-            all_labels: List[str] = []
-            offsets: List[int] = [0]
-            for labels in labels_arr:
-                all_labels.extend(list(labels))
-                offsets.append(len(all_labels))
-            resolved_ins = [col_to_tensor.get(c, c) for c in in_cols]
-            if _spark_param(stage_meta, "handleInvalid", "error") == "keep":
-                out_names = _string_indexer_keep(
-                    labels_arr, all_labels, np.array(offsets, dtype=np.int64), resolved_ins,
-                    prefix, builder, pm)
-                for out_col, out_name in zip(out_cols, out_names, strict=True):
-                    col_to_tensor[out_col] = out_name
-                    if cls == "StringIndexerModel":
-                        builder.nominal_sizes[out_name] = dict(zip(
-                            out_cols, _string_indexer_sizes(stage_path, stage_meta),
-                            strict=True))[out_col]
-                current = out_names[-1]
-                continue
-            out_names    = ([builder.unique_name(oc) for oc in out_cols]
-                            if out_cols else
-                            [builder.unique_name(f"{prefix}_col{i}_out") for i in range(len(in_cols))])
-            builder.require_namespace("omle.feature")
-            builder.add_node(omle.Node(
-                name=builder.unique_name("string_indexer_model"),
-                domain="omle.feature", op="LabelEncoder",
-                inputs=[omle.NodeInput(name=n) for n in resolved_ins],
-                outputs=[omle.NodeOutput(
-                             name=n, role=omle.OutputRole.TRANSFORMED_VALUE,
-                             type=omle.TensorType(dtype=omle.DataType.FLOAT64, shape=[-1]),
-                         ) for n in out_names],
-                attributes=[
-                    builder.string_tensor_attr("labels", f"{prefix}_labels", all_labels),
-                    builder.int_tensor_attr("label_offsets", f"{prefix}_offsets",
-                                           np.array(offsets, dtype=np.int64)),
-                ],
-            ))
-            sizes = _string_indexer_sizes(stage_path, stage_meta)
-            for out_col, out_name, size in zip(out_cols, out_names, sizes, strict=True):
-                col_to_tensor[out_col] = out_name
-                builder.nominal_sizes[out_name] = size
-            current = out_names[-1]
-        elif cls == "OneHotEncoderModel" and len(pm.get("inputCols") or []) > 1:
-            # Single variadic OHE node: xs=resolved inputs, ys=named outputs per column.
-            in_cols  = pm["inputCols"]
-            out_cols = pm.get("outputCols", [])
-            data     = _read_parquet_dict(stage_path)
-            sizes    = list(data["categorySizes"][0])
-            drop     = bool(_spark_param(stage_meta, "dropLast", True))
-            keep     = _spark_param(stage_meta, "handleInvalid", "error") == "keep"
-            all_cats: list[str] = []
-            offsets = [0]
-            for sz in sizes:
-                n = sz + (1 if keep else 0) - (1 if drop else 0)
-                all_cats.extend(str(j) for j in range(n))
-                offsets.append(len(all_cats))
-            offsets_arr = np.array(offsets, dtype=np.int64)
-            resolved_ins = [col_to_tensor.get(c, c) for c in in_cols]
-            if keep:   # invalid indices onto the extra category first
-                resolved_ins = _ohe_map_invalid(sizes, resolved_ins[0], prefix, builder,
-                                                resolved_ins)
-            out_names = []
-            for i, _sz in enumerate(sizes):
-                n_out = offsets[i + 1] - offsets[i]
-                name  = (builder.unique_name(out_cols[i]) if i < len(out_cols)
-                         else builder.unique_name(f"{prefix}_col{i}_ohe"))
-                out_names.append((name, n_out))
-            builder.require_namespace("omle.feature")
-            builder.add_node(omle.Node(
-                name=builder.unique_name("one_hot_encoder_model"),
-                domain="omle.feature", op="OneHotEncoder",
-                inputs=[omle.NodeInput(name=c) for c in resolved_ins],
-                outputs=[omle.NodeOutput(
-                    name=name,
-                    role=omle.OutputRole.TRANSFORMED_VALUE,
-                    type=omle.TensorType(dtype=omle.DataType.FLOAT64, shape=[-1, n_out]),
-                ) for name, n_out in out_names],
-                attributes=[
-                    builder.string_tensor_attr("categories", f"{prefix}_categories", all_cats),
-                    builder.int_tensor_attr("category_offsets", f"{prefix}_offsets", offsets_arr),
-                ],
-            ))
-            for (name, _), out_col in zip(out_names, out_cols, strict=True):
-                col_to_tensor[out_col] = name
-            current = out_names[-1][0]
-        elif cls == "ImputerModel" and pm.get("inputCols") and pm.get("outputCols"):
-            # Single Imputer node with variadic xs/ys; resolve each inputCol through
-            # col_to_tensor so nodes reference the correct graph tensors.
-            in_cols      = pm["inputCols"]
-            out_cols     = pm["outputCols"]
-            data         = _read_parquet_dict(stage_path)
-            resolved_ins = [col_to_tensor.get(c, c) for c in in_cols]
-            fills        = np.array([float(data.get(c, [0.0])[0]) for c in in_cols], dtype=np.float64)
-            missing      = float(_spark_param(stage_meta, "missingValue", float("nan")))
-            if not math.isnan(missing):   # see _load_imputer
-                out_names = _impute_value(missing, resolved_ins, list(fills), out_cols, builder)
-                for out_col, out_name in zip(out_cols, out_names, strict=True):
-                    col_to_tensor[out_col] = out_name
-                    if cls == "StringIndexerModel":
-                        builder.nominal_sizes[out_name] = dict(zip(
-                            out_cols, _string_indexer_sizes(stage_path, stage_meta),
-                            strict=True))[out_col]
-                current = out_names[-1]
-                continue
-            out_names    = [builder.unique_name(oc) for oc in out_cols]
-            builder.require_namespace("omle.feature")
-            builder.add_node(omle.Node(
-                name=builder.unique_name("imputer_model"), domain="omle.feature", op="Imputer",
-                inputs=[omle.NodeInput(name=n) for n in resolved_ins],
-                outputs=[omle.NodeOutput(name=n, role=omle.OutputRole.TRANSFORMED_VALUE)
-                         for n in out_names],
-                attributes=[builder.tensor_attr("fill_tensor", f"{prefix}_fill", fills)],
-            ))
-            for out_col, out_name in zip(out_cols, out_names, strict=True):
-                col_to_tensor[out_col] = out_name
-            current = out_names[-1]
+        elif cls in _MULTI_COLUMN_STAGES and len(pm.get("inputCols") or []) > 1:
+            # Several columns, one node, one [n, width] output (see ColumnMap).
+            current = _MULTI_COLUMN_STAGES[cls](stage_path, stage_meta, col_to_tensor,
+                                                prefix, builder)
         elif cls == "FeatureHasher":
             in_cols = pm.get("inputCols", [])
             out_col = pm.get("outputCol") or builder.unique_name(f"{prefix}_out")
@@ -2844,15 +2696,6 @@ def _load_pipeline(
             # Declares a vector column's size for downstream stages; it adds no
             # column and changes no values.
             continue
-        elif cls == "TargetEncoderModel" and len(pm.get("inputCols") or []) > 1:
-            in_cols  = pm["inputCols"]
-            out_cols = pm["outputCols"]
-            tables   = _target_encoder_tables(_read_parquet_dict(stage_path), stage_meta)
-            out_names = _target_encoder_node(
-                tables, [col_to_tensor.get(c, c) for c in in_cols], out_cols, prefix, builder)
-            for out_col, out_name in zip(out_cols, out_names, strict=True):
-                col_to_tensor[out_col] = out_name
-            current = out_names[-1]
         elif cls in _TRANSFORMER_LOADERS:
             if cls in ("LocalLDAModel", "DistributedLDAModel"):
                 in_col     = _spark_param(stage_meta, "featuresCol", "features")
@@ -2936,10 +2779,19 @@ def _expand_stage_dirs(stage_dirs) -> list:
     return out
 
 
+def converts_as_pipeline(meta: dict) -> bool:
+    """Whether a model saved alone converts as a one-stage pipeline: those of
+    _AS_OWN_PIPELINE, and a stage with several inputCols, which the pipeline
+    loader turns into one node with one output (_MULTI_COLUMN_STAGES)."""
+    cls = _short_class(meta.get("class", ""))
+    return cls in _AS_OWN_PIPELINE or (
+        cls in _MULTI_COLUMN_STAGES and len(_spark_param(meta, "inputCols") or []) > 1)
+
+
 def _pipeline_stage_dirs(path: str) -> list:
-    """The stages to convert for a PipelineModel save — or an RFormulaModel
-    save, which converts as the pipeline of its own stages."""
-    if _short_class(_read_metadata(path).get("class", "")) in _AS_OWN_PIPELINE:
+    """The stages to convert for a PipelineModel save — or a model saved alone
+    that converts as a pipeline of its own (converts_as_pipeline)."""
+    if converts_as_pipeline(_read_metadata(path)):
         return _expand_stage_dirs([path])
     return _expand_stage_dirs(_sorted_stage_dirs(os.path.join(path, "stages")))
 
@@ -3063,13 +2915,6 @@ def _make_outputs(builder: Builder) -> List[omle.OutputSpec]:
     if builder.estimator_node is not None:
         consumed -= {o.name for o in builder.estimator_node.outputs}
 
-    # Pre-build a map of tensor name → annotated type for Concat field-name lookup.
-    tensor_type_map = {
-        nd_out.name: nd_out.type
-        for nd in builder.nodes
-        for nd_out in nd.outputs
-    }
-
     specs = []
     n_classes = builder.n_classes
     for nd in builder.nodes:
@@ -3092,14 +2937,11 @@ def _make_outputs(builder: Builder) -> List[omle.OutputSpec]:
                 ))
             elif o.role == omle.OutputRole.TRANSFORMED_VALUE:
                 is_text_seq = (nd.domain == "omle.text" and nd.op in _TEXT_STRING_OUTPUT_OPS)
-                if o.field_names and nd.op == "Concat":
-                    # Multi-col transformer with a Concat (e.g. StringIndexer outputCols):
-                    # emit one OutputSpec per field, resolved to each input's annotated type.
-                    for fn, inp in zip(o.field_names, nd.inputs, strict=True):
-                        t = tensor_type_map.get(inp.name)
-                        specs.append(omle.OutputSpec(name=fn, role=o.role, type=t))
-                elif o.type is not None and not is_text_seq:
-                    specs.append(omle.OutputSpec(name=o.name, role=o.role, type=o.type))
+                if o.type is not None and not is_text_seq:
+                    # field_names too: a multi-column stage's one output names
+                    # each of its columns (see _MULTI_COLUMN_STAGES).
+                    specs.append(omle.OutputSpec(name=o.name, role=o.role, type=o.type,
+                                                 field_names=list(o.field_names)))
                 else:
                     out_dtype = omle.DataType.STRING if is_text_seq else omle.DataType.FLOAT64
                     out_shape = [-1, -1] if is_text_seq else [-1]
@@ -3491,23 +3333,11 @@ def from_saved_model(
     # still reflected correctly even when not written into paramMap.
     pm = {**meta.get("defaultParamMap", {}), **meta.get("paramMap", {})}
 
-    explicit_pm      = meta.get("paramMap", {})
-    output_cols_list = explicit_pm.get("outputCols") or []
-    multi_col        = bool(output_cols_list) and len(output_cols_list) > 1
-
-    # Multi-column transformers (e.g. ImputerModel with inputCols): auto-infer
-    # feature_cols from inputCols so the model gets one InputSpec per column.
-    if not feature_cols and multi_col and explicit_pm.get("inputCols"):
-        feature_cols = list(explicit_pm["inputCols"])
-
     # Use the actual Spark column names from the model metadata so the OMLE
     # model reflects the real data flow (e.g. "features" → "scaled_features").
-    # Per-feature mode (feature_cols provided) always uses a single "X" graph input.
-    # For multi-col models, graph_input is set to feature_cols[0] so _load_imputer
-    # can use it as the resolved name for the first column.
-    if feature_cols and multi_col:
-        graph_input = feature_cols[0]
-    elif feature_cols:
+    # Per-feature mode (feature_cols provided) uses a single "X" graph input.
+    # A stage with several inputCols converts as a pipeline (converts_as_pipeline).
+    if feature_cols:
         graph_input = "X"
     else:
         graph_input = (pm.get("inputCol") or
@@ -3519,7 +3349,7 @@ def from_saved_model(
     input_dtype     = (omle.DataType.STRING
                        if cls in _STRING_INPUT_CLASSES or cls in _SEQUENCE_INPUT_CLASSES
                        else omle.DataType.FLOAT64)
-    scalar_input    = cls in _SCALAR_INPUT_CLASSES or (cls == "ImputerModel" and not multi_col)
+    scalar_input    = cls in _SCALAR_INPUT_CLASSES or cls == "ImputerModel"
     sequence_input  = cls in _SEQUENCE_INPUT_CLASSES
 
     builder = Builder()
