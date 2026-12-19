@@ -40,7 +40,7 @@ def from_spark(
     *,
     feature_names: Optional[list[str]] = None,
     n_features: int = -1,
-    target_name: str = "label",
+    target_name: Optional[str] = None,
     class_labels: Optional[list] = None,
     model_name: str = "",
     model_version: str = "",
@@ -65,11 +65,12 @@ def from_spark(
         transformer models/pipelines with no estimator stage (e.g. Normalizer,
         VectorSlicer).
     target_name:
-        Name for the prediction output column in ``ModelSchema`` (default ``"label"``,
-        matching Spark ML convention).
+        The target's name in ``OMLEModel.targets``. By default the column a
+        StringIndexer in the pipeline indexed into the estimator's ``labelCol``,
+        else ``labelCol`` itself (``"label"`` when unset).
     class_labels:
         Class label values for classifiers (e.g. ``[0, 1]`` or ``["cat", "dog"]``).
-        Stored in ``ModelSchema.targets[0].class_labels``.
+        Stored in ``OMLEModel.targets[0].class_labels``.
     model_name:
         Human-readable name stored in ``ModelMetadata.name``.
     model_version:
@@ -111,7 +112,7 @@ def from_spark_live(
     dataset=None,
     feature_names: Optional[list[str]] = None,
     n_features: int = -1,
-    target_name: str = "label",
+    target_name: Optional[str] = None,
     class_labels: Optional[list] = None,
     model_name: str = "",
     model_version: str = "",
@@ -148,8 +149,9 @@ def from_spark_live(
         transformer models/pipelines with no estimator stage (e.g. Normalizer,
         VectorSlicer).
     target_name:
-        Name for the prediction output column in ``ModelSchema`` (default ``"label"``,
-        matching Spark ML convention).
+        The target's name in ``OMLEModel.targets``. By default the column a
+        StringIndexer in the pipeline indexed into the estimator's ``labelCol``,
+        else ``labelCol`` itself (``"label"`` when unset).
     class_labels:
         Class label values for classifiers (e.g. ``[0, 1]`` or ``["cat", "dog"]``).
     model_name:

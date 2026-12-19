@@ -30,6 +30,8 @@ import re
 import tempfile
 from pathlib import Path
 
+from conftest import schema_features
+
 import omle
 from omle_convert.spark import from_spark, from_spark_live
 
@@ -218,7 +220,7 @@ class TestTransformers:
         assert m.inputs[0].type.shape == [-1, 3]
         assert m.outputs[0].type.dtype == omle.DataType.FLOAT64
         assert m.outputs[0].type.shape == [-1, 3]
-        assert m.model_schema is None
+        assert not m.targets and not any(i.features for i in m.inputs)
 
     def test_standard_scaler_std_only(self, binary_df):
         """Default StandardScaler (withMean=False, withStd=True): only 'scale' attr emitted."""
@@ -251,7 +253,7 @@ class TestTransformers:
         assert m.outputs[0].type.dtype == omle.DataType.FLOAT64
         assert m.outputs[0].type.shape == [-1, 3]
         # pure transformer — no ML estimator, so no targets
-        assert m.model_schema is None
+        assert not m.targets and not any(i.features for i in m.inputs)
         # verification rows populated from df
         assert m.verification is not None
 
@@ -271,7 +273,7 @@ class TestTransformers:
         assert m.inputs[0].type.shape == [-1, 3]
         assert m.outputs[0].type.dtype == omle.DataType.FLOAT64
         assert m.outputs[0].type.shape == [-1, 3]
-        assert m.model_schema is None
+        assert not m.targets and not any(i.features for i in m.inputs)
         assert m.verification is not None
 
     def test_minmax_scaler_custom_range(self, binary_df):
@@ -350,7 +352,7 @@ class TestTransformers:
         assert offsets == [0, 3, 6]
         _one_output(m, node, ["animal_idx", "color_idx"])
         # pure transformer — no ML estimator, so no model schema
-        assert m.model_schema is None
+        assert not m.targets and not any(i.features for i in m.inputs)
 
     def test_one_hot_encoder(self, spark):
         data = spark.createDataFrame([(0.0,), (1.0,), (2.0,), (0.0,)], ["idx"])
@@ -396,7 +398,7 @@ class TestTransformers:
         for inp in m.inputs:
             assert inp.type.dtype == omle.DataType.FLOAT64
             assert inp.type.shape == [-1]
-        assert m.model_schema is None
+        assert not m.targets and not any(i.features for i in m.inputs)
 
     def test_imputer_single_col(self, spark):
         """Imputer with singular inputCol/outputCol."""
@@ -427,7 +429,7 @@ class TestTransformers:
         for inp in m.inputs:
             assert inp.type.dtype == omle.DataType.FLOAT64
             assert inp.type.shape == [-1]
-        assert m.model_schema is None
+        assert not m.targets and not any(i.features for i in m.inputs)
 
     def test_binarizer(self, binary_df):
         t = F.Binarizer(inputCol="features", outputCol="bin", threshold=3.0)
@@ -466,7 +468,7 @@ class TestTransformers:
         for inp in m.inputs:
             assert inp.type.dtype == omle.DataType.FLOAT64
             assert inp.type.shape == [-1]
-        assert m.model_schema is None
+        assert not m.targets and not any(i.features for i in m.inputs)
 
     def test_pca(self, binary_df):
         model = F.PCA(k=2, inputCol="features", outputCol="pca").fit(binary_df)
@@ -497,7 +499,7 @@ class TestTransformers:
         assert m.inputs[0].type.shape == [-1, 3]
         assert m.outputs[0].type.dtype == omle.DataType.FLOAT64
         assert m.outputs[0].type.shape == [-1, 3]
-        assert m.model_schema is None
+        assert not m.targets and not any(i.features for i in m.inputs)
 
     def test_normalizer(self, binary_df):
         t = F.Normalizer(inputCol="features", outputCol="norm_out", p=2.0)
@@ -512,7 +514,7 @@ class TestTransformers:
         assert m.outputs[0].name == "norm_out"
         assert m.outputs[0].type.shape == [-1]  # stateless transformer; n_features not available at load time
         assert m.outputs[0].type.dtype == omle.DataType.FLOAT64
-        assert m.model_schema is None
+        assert not m.targets and not any(i.features for i in m.inputs)
 
     def test_bucketizer(self, spark):
         data = spark.createDataFrame([(float(x),) for x in range(-4, 5)], ["val"])
@@ -527,7 +529,7 @@ class TestTransformers:
         assert m.outputs[0].name == "bucket"
         assert m.outputs[0].type.dtype == omle.DataType.FLOAT64
         assert m.outputs[0].type.shape == [-1]
-        assert m.model_schema is None
+        assert not m.targets and not any(i.features for i in m.inputs)
 
     def test_bucketizer_multi(self, spark):
         """Bucketizer with inputCols/outputCols/splitsArray: one node, one output."""
@@ -552,7 +554,7 @@ class TestTransformers:
         for inp in m.inputs:
             assert inp.type.dtype == omle.DataType.FLOAT64
             assert inp.type.shape == [-1]
-        assert m.model_schema is None
+        assert not m.targets and not any(i.features for i in m.inputs)
 
     def test_elementwise_product(self, binary_df):
         t = F.ElementwiseProduct(
@@ -574,7 +576,7 @@ class TestTransformers:
         assert m.outputs[0].name == "scaled"
         assert m.outputs[0].type.shape == [-1, 3]
         assert m.outputs[0].type.dtype == omle.DataType.FLOAT64
-        assert m.model_schema is None
+        assert not m.targets and not any(i.features for i in m.inputs)
 
     def test_vector_slicer(self, binary_df):
         t = F.VectorSlicer(inputCol="features", outputCol="sliced", indices=[0, 2])
@@ -591,7 +593,7 @@ class TestTransformers:
         assert m.outputs[0].name == "sliced"
         assert m.outputs[0].type.shape == [-1, 2]
         assert m.outputs[0].type.dtype == omle.DataType.FLOAT64
-        assert m.model_schema is None
+        assert not m.targets and not any(i.features for i in m.inputs)
 
     def test_chi_sq_selector(self, nonneg_df):
         model = F.ChiSqSelector(
@@ -607,7 +609,7 @@ class TestTransformers:
         assert m.outputs[0].name == "selected"
         assert m.outputs[0].type.shape == [-1, 2]
         assert m.outputs[0].type.dtype == omle.DataType.FLOAT64
-        assert m.model_schema is None
+        assert not m.targets and not any(i.features for i in m.inputs)
 
     def test_univariate_feature_selector(self, nonneg_df):
         if not hasattr(F, "UnivariateFeatureSelector"):
@@ -627,7 +629,7 @@ class TestTransformers:
         assert m.outputs[0].name == "selected"
         assert m.outputs[0].type.shape == [-1, 2]
         assert m.outputs[0].type.dtype == omle.DataType.FLOAT64
-        assert m.model_schema is None
+        assert not m.targets and not any(i.features for i in m.inputs)
 
     def test_variance_threshold_selector(self, binary_df):
         if not hasattr(F, "VarianceThresholdSelector"):
@@ -645,7 +647,7 @@ class TestTransformers:
         assert m.outputs[0].name == "selected"
         assert m.outputs[0].type.shape == [-1, 3]
         assert m.outputs[0].type.dtype == omle.DataType.FLOAT64
-        assert m.model_schema is None
+        assert not m.targets and not any(i.features for i in m.inputs)
 
 
 # ── Text Transformers ────────────────────────────────────────────────────────────
@@ -661,7 +663,7 @@ class TestTextTransformers:
         assert m.outputs[0].name == "tokens"
         assert m.outputs[0].type.dtype == omle.DataType.STRING
         assert m.outputs[0].type.shape == [-1, -1]
-        assert m.model_schema is None
+        assert not m.targets and not any(i.features for i in m.inputs)
 
     def test_regex_tokenizer(self, text_df):
         t = F.RegexTokenizer(inputCol="text", outputCol="tokens", pattern=r"\W+")
@@ -675,7 +677,7 @@ class TestTextTransformers:
         assert m.outputs[0].name == "tokens"
         assert m.outputs[0].type.dtype == omle.DataType.STRING
         assert m.outputs[0].type.shape == [-1, -1]
-        assert m.model_schema is None
+        assert not m.targets and not any(i.features for i in m.inputs)
 
     def test_stop_words_remover(self, text_df):
         tokens_df = F.Tokenizer(inputCol="text", outputCol="tokens").transform(text_df)
@@ -693,7 +695,7 @@ class TestTextTransformers:
         assert m.outputs[0].name == "filtered"
         assert m.outputs[0].type.dtype == omle.DataType.STRING
         assert m.outputs[0].type.shape == [-1, -1]
-        assert m.model_schema is None
+        assert not m.targets and not any(i.features for i in m.inputs)
 
     def test_ngram(self, text_df):
         tokens_df = F.Tokenizer(inputCol="text", outputCol="tokens").transform(text_df)
@@ -708,7 +710,7 @@ class TestTextTransformers:
         assert m.outputs[0].name == "ngrams"
         assert m.outputs[0].type.dtype == omle.DataType.STRING
         assert m.outputs[0].type.shape == [-1, -1]
-        assert m.model_schema is None
+        assert not m.targets and not any(i.features for i in m.inputs)
 
     def test_count_vectorizer(self, text_df):
         tokens_df = F.Tokenizer(inputCol="text", outputCol="tokens").transform(text_df)
@@ -723,7 +725,7 @@ class TestTextTransformers:
         assert m.outputs[0].name == "tf"
         assert m.outputs[0].type.dtype == omle.DataType.FLOAT64
         assert m.outputs[0].type.shape == [-1]
-        assert m.model_schema is None
+        assert not m.targets and not any(i.features for i in m.inputs)
 
     def test_hashing_tf(self, text_df):
         tokens_df = F.Tokenizer(inputCol="text", outputCol="tokens").transform(text_df)
@@ -738,7 +740,7 @@ class TestTextTransformers:
         assert m.outputs[0].name == "tf"
         assert m.outputs[0].type.dtype == omle.DataType.FLOAT64
         assert m.outputs[0].type.shape == [-1]
-        assert m.model_schema is None
+        assert not m.targets and not any(i.features for i in m.inputs)
 
     def test_idf(self, text_df):
         tokens_df = F.Tokenizer(inputCol="text", outputCol="tokens").transform(text_df)
@@ -754,7 +756,7 @@ class TestTextTransformers:
         assert m.outputs[0].name == "tfidf"
         assert m.outputs[0].type.dtype == omle.DataType.FLOAT64
         assert m.outputs[0].type.shape == [-1]
-        assert m.model_schema is None
+        assert not m.targets and not any(i.features for i in m.inputs)
 
     def test_word2vec(self, text_df):
         tokens_df = F.Tokenizer(inputCol="text", outputCol="tokens").transform(text_df)
@@ -772,7 +774,7 @@ class TestTextTransformers:
         assert m.outputs[0].name == "w2v"
         assert m.outputs[0].type.dtype == omle.DataType.FLOAT64
         assert m.outputs[0].type.shape == [-1]
-        assert m.model_schema is None
+        assert not m.targets and not any(i.features for i in m.inputs)
 
     # ── Pipeline tests ────────────────────────────────────────────────────────────
 
@@ -795,7 +797,7 @@ class TestTextTransformers:
         assert m.outputs[0].name == "tf"
         assert m.outputs[0].type.dtype == omle.DataType.FLOAT64
         assert m.outputs[0].type.shape == [-1]
-        assert m.model_schema is None
+        assert not m.targets and not any(i.features for i in m.inputs)
 
     def test_tfidf_pipeline(self, text_df):
         pipeline = Pipeline(stages=[
@@ -820,7 +822,7 @@ class TestTextTransformers:
         assert m.outputs[0].name == "tfidf"
         assert m.outputs[0].type.dtype == omle.DataType.FLOAT64
         assert m.outputs[0].type.shape == [-1]
-        assert m.model_schema is None
+        assert not m.targets and not any(i.features for i in m.inputs)
 
     def test_stop_words_ngram_pipeline(self, text_df):
         pipeline = Pipeline(stages=[
@@ -848,7 +850,7 @@ class TestTextTransformers:
         assert m.outputs[0].name == "ngrams"
         assert m.outputs[0].type.dtype == omle.DataType.STRING
         assert m.outputs[0].type.shape == [-1, -1]
-        assert m.model_schema is None
+        assert not m.targets and not any(i.features for i in m.inputs)
 
 
 # ── Estimators ─────────────────────────────────────────────────────────────────
@@ -895,7 +897,7 @@ class TestEstimators:
         reg_pred_out = next(o for o in m.outputs if o.name == "reg_pred")
         assert reg_pred_out.type.dtype == omle.DataType.FLOAT64
         assert reg_pred_out.type.shape == [-1]
-        assert m.model_schema.targets[0].name == "label"
+        assert m.targets[0].name == "label"
 
     def test_decision_tree_classifier(self, binary_df):
         model = C.DecisionTreeClassifier(maxDepth=3).fit(binary_df)
@@ -1030,7 +1032,7 @@ class TestEstimators:
         km_pred_out = next(o for o in m.outputs if o.name == "prediction")
         assert km_pred_out.type.dtype == omle.DataType.INT32
         assert km_pred_out.type.shape == [-1]
-        assert m.model_schema.targets == []  # clustering is unsupervised
+        assert m.targets == []  # clustering is unsupervised
 
     def test_gaussian_mixture(self, binary_df):
         model = K.GaussianMixture(k=2, seed=42, featuresCol="features").fit(binary_df)
@@ -1045,7 +1047,7 @@ class TestEstimators:
         gm_pred_out = next(o for o in m.outputs if o.role == omle.OutputRole.ENTITY_ID)
         assert gm_pred_out.type.dtype == omle.DataType.INT32
         assert gm_pred_out.type.shape == [-1]
-        assert m.model_schema.targets == []  # clustering is unsupervised
+        assert m.targets == []  # clustering is unsupervised
 
     def test_linear_svc(self, binary_df):
         model = C.LinearSVC(maxIter=10).fit(binary_df)
@@ -1135,7 +1137,7 @@ class TestEstimators:
             f"expected no PROBABILITY output, got {[o.name for o in prob_outputs]}"
 
         # Model schema: 3 class labels [0, 1, 2] inferred from numClasses.
-        target = m.model_schema.targets[0]
+        target = m.targets[0]
         assert len(target.class_labels) == 3, \
             f"expected 3 class labels, got {target.class_labels}"
 
@@ -1226,7 +1228,7 @@ class TestPipeline:
         prob_out = next(o for o in m.outputs if o.name == "probability")
         assert prob_out.type.dtype == omle.DataType.FLOAT64
         assert prob_out.type.shape == [-1, 2]
-        assert m.model_schema.targets[0].name == "label"
+        assert m.targets[0].name == "label"
         # node name: snake_case of Spark class (uniform across standalone + pipeline)
         scaler_node = next(n for n in m.nodes if n.op == "StandardScaler")
         assert scaler_node.name == "standard_scaler_model"
@@ -1281,7 +1283,7 @@ class TestPipeline:
             assert i.type.dtype == omle.DataType.FLOAT64
             assert i.type.shape == [-1]
         # Schema features also use FLOAT64
-        assert all(f.type.dtype == omle.DataType.FLOAT64 for f in m.model_schema.features)
+        assert all(f.type.dtype == omle.DataType.FLOAT64 for f in schema_features(m))
         # Concat (VectorAssembler): node name, output name, dtype, shape, field_names
         concat_node = next(n for n in m.nodes if n.op == "Concat")
         assert concat_node.name == "vector_assembler"
@@ -1366,7 +1368,7 @@ class TestPipeline:
         assert concat_out.type.dtype == omle.DataType.FLOAT64
         assert concat_out.type.shape == [-1, 3]
         # Schema features: color is STRING/NOMINAL with categories; others are FLOAT64/CONTINUOUS
-        feat_map = {f.name: f for f in m.model_schema.features}
+        feat_map = {f.name: f for f in schema_features(m)}
         assert feat_map["color"].type.dtype == omle.DataType.STRING
         assert feat_map["color"].measure_level == omle.MeasureLevel.NOMINAL
         color_cats = {v.value.string_value for v in feat_map["color"].domain.discrete.values}
@@ -1475,9 +1477,15 @@ class TestPipeline:
         assert "color" in in_map
         assert "size_cat" in in_map
         assert "weight" in in_map
-        for name in ("color", "size_cat"):
+        for name, labels in zip(("color", "size_cat"), model.stages[0].labelsArray, strict=True):
             assert in_map[name].type.dtype == omle.DataType.STRING
             assert in_map[name].type.shape == [-1]
+            # inputCols: each column's labels document it (unseen ones are the
+            # indexer's to decide, so they are not rejected here)
+            (feat,) = in_map[name].features
+            assert feat.measure_level == omle.MeasureLevel.NOMINAL
+            assert [v.value.string_value for v in feat.domain.discrete.values] == list(labels)
+            assert feat.invalid_value_policy == omle.InvalidValuePolicy.INVALID_AS_IS
         assert in_map["weight"].type.dtype == omle.DataType.FLOAT64
         assert in_map["weight"].type.shape == [-1]
         out_map = {o.name: o for o in m.outputs}
@@ -2469,12 +2477,13 @@ def _runtime_columns(m, frame):
     return _ext.model_predict_columns(model._ptr, names, arrays, [o.name for o in m.outputs])
 
 
-def _runtime_version():
+def _runtime_format():
+    """The format version the installed omle-runtime reads, as (MAJOR, MINOR)."""
     try:
-        from importlib.metadata import version
-        return tuple(int(v) for v in version("omle-runtime").split(".")[:3])
+        import omle_runtime
+        return tuple(int(v) for v in omle_runtime.FORMAT_VERSION.split(".")[:2])
     except Exception:
-        return (0, 0, 0)
+        return (0, 0)
 
 
 class TestMultiColumnStages:
@@ -2523,9 +2532,9 @@ class TestMultiColumnStages:
 
         pytest.importorskip("omle_runtime")
         thresholds = isinstance(model, (F.Binarizer, F.Bucketizer))
-        if thresholds and _runtime_version() < (0, 5, 6):
+        if thresholds and _runtime_format() < (0, 6):
             pytest.skip("a Binarizer or Bucketizer with several inputs and one output "
-                        "needs omle-runtime 0.5.6")
+                        "needs omle-runtime 0.6.0")
         if thresholds:
             # Spark gives null for a null input; a converted model sees NaN
             # and compares it, so missing values are left out here.
@@ -2582,7 +2591,11 @@ class TestMultiColumnStages:
         result = omle.validate(m)
         assert result.is_valid, result
         ops = [n.op for n in m.nodes]
-        assert ops.count("Imputer") == 1
+        # The Imputer on raw input columns is their missing policy instead.
+        assert "Imputer" not in ops
+        policies = {i.name: i.features[0].missing_value_policy for i in m.inputs
+                    if i.features and i.name in flt}
+        assert policies == {c: omle.MissingValuePolicy.MISSING_AS_VALUE for c in flt}
         # StringIndexer (handleInvalid='keep'), plus, under the encoder's own
         # 'keep', the mapping of invalid indices onto its extra category.
         assert ops.count("OrdinalEncoder") == (2 if ohe_invalid == "keep" else 1)
@@ -2597,8 +2610,7 @@ class TestMultiColumnStages:
         assert ohe.outputs[0].field_names == (
             [f"sex_vec_{v}" for v in [*indexer.labelsArray[0], *unknown]]
             + [f"embarked_vec_{v}" for v in [*indexer.labelsArray[1], *unknown]])
-        imputer = next(n for n in m.nodes if n.op == "Imputer")
-        assert imputer.outputs[0].field_names == ["age_imp", "fare_imp"]
+        # The assembled vector keeps Spark's names for the imputed columns.
         assembled = next(o for n in m.nodes if n.op == "Concat" for o in n.outputs)
         assert assembled.field_names == (["pclass", "age_imp", "fare_imp"]
                                          + ohe.outputs[0].field_names)
@@ -2645,3 +2657,34 @@ class TestMultiColumnStages:
         got = np.asarray(omr.load_bytes(omle.to_proto_bytes(m)).predict_proba(
             test.drop("label").toPandas()))
         np.testing.assert_allclose(got, want, rtol=0, atol=1e-12)
+
+
+def test_a_label_indexed_by_a_string_indexer_names_the_target_and_classes(spark):
+    """The pipeline indexes a string column into the label: that column is the
+    target, and the indexer's labels name the classes in index order, as
+    Spark's IndexToString reads a prediction back."""
+    from pyspark.ml import Pipeline
+    from pyspark.ml.classification import LogisticRegression
+    rng = np.random.default_rng(0)
+    names = ["setosa", "versicolor", "virginica"]
+    df = spark.createDataFrame(
+        [(float(a), float(b), names[c]) for a, b, c in
+         zip(rng.normal(size=60), rng.normal(size=60), np.repeat([0, 1, 2], 20), strict=True)],
+        ["x1", "x2", "species"])
+    model = Pipeline(stages=[
+        F.StringIndexer(inputCol="species", outputCol="label"),
+        F.VectorAssembler(inputCols=["x1", "x2"], outputCol="features"),
+        LogisticRegression()]).fit(df)
+    indexer = model.stages[0]
+    m = from_spark_live(model, dataset=df)
+    assert [(t.name, t.kind) for t in m.targets] == [("species", omle.TargetKind.MULTICLASS)]
+    assert [c.string_value for c in m.targets[0].class_labels] == list(indexer.labels)
+    assert omle.validate(m).is_valid
+
+
+def test_target_name_given_wins_over_the_label_column(spark, binary_df):
+    from pyspark.ml.classification import LogisticRegression
+    model = LogisticRegression(labelCol="label").fit(binary_df)
+    assert from_spark_live(model, dataset=binary_df).targets[0].name == "label"
+    assert from_spark_live(model, dataset=binary_df,
+                           target_name="survived").targets[0].name == "survived"

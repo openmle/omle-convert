@@ -24,13 +24,14 @@ def _feature_node(op, input_name, output_name, attributes, builder, output_type=
     return output_name
 
 
-def _take(name: str, keep: list, prefix: str, builder: Builder) -> tuple:
+def _take(name: str, keep: list, prefix: str, builder: Builder,
+          dtype: omle.DataType = omle.DataType.FLOAT64) -> tuple:
     """The columns *keep* of *name*: (output name, width)."""
     kept = builder.unique_name(f"{prefix}_kept")
     builder.add_node(omle.Node(
         name=kept, domain="omle.core", op="TakeSlots",
         inputs=[omle.NodeInput(name=name)],
-        outputs=[omle.NodeOutput(name=kept, type=out_type(len(keep)))],
+        outputs=[omle.NodeOutput(name=kept, type=out_type(len(keep), dtype))],
         attributes=[omle.Attribute(name="indices", ints=keep)],
     ))
     return kept, len(keep)
@@ -93,16 +94,29 @@ def _imputer(t, input_name: str, prefix: str, builder: Builder, *,
         input_name = mark_missing(t, input_name, prefix, builder)
     out = builder.unique_name(f"{prefix}_imputer")
     stats = np.asarray(t.statistics_)
-    _feature_node("Imputer", input_name, out, [
-        builder.tensor_attr("fill_tensor", f"{prefix}_fill", stats),
-    ], builder, output_type=out_type(t.n_features_in_))
+    if stats.dtype.kind in "OUS":
+        # String columns (most_frequent or constant): the fills as strings, a
+        # missing input being a null string; a missing statistic stays null.
+        from .._common import str_or_null
+        fills = [str_or_null(v) for v in stats]
+        empty = np.array([f is None for f in fills])
+        _feature_node("Imputer", input_name, out, [
+            builder.string_tensor_attr("fill_tensor", f"{prefix}_fill", fills),
+        ], builder, output_type=out_type(t.n_features_in_, omle.DataType.STRING))
+    else:
+        empty = np.isnan(stats) if stats.dtype.kind == "f" else np.zeros(len(stats), bool)
+        _feature_node("Imputer", input_name, out, [
+            builder.tensor_attr("fill_tensor", f"{prefix}_fill", stats),
+        ], builder, output_type=out_type(t.n_features_in_))
     width = t.n_features_in_
-    # A column with no value at fit time has a NaN statistic, and scikit-learn
-    # drops it from the output unless keep_empty_features (or the constant
-    # strategy, which fills it).
+    # A column with no value at fit time has a missing statistic, and
+    # scikit-learn drops it from the output unless keep_empty_features (or the
+    # constant strategy, which fills it).
     if (t.strategy != "constant" and not getattr(t, "keep_empty_features", False)
-            and stats.dtype.kind == "f" and np.isnan(stats).any()):
-        out, width = _take(out, np.flatnonzero(~np.isnan(stats)).tolist(), prefix, builder)
+            and empty.any()):
+        out, width = _take(out, np.flatnonzero(~empty).tolist(), prefix, builder,
+                           omle.DataType.STRING if stats.dtype.kind in "OUS"
+                           else omle.DataType.FLOAT64)
     return _with_indicator(t, raw, out, width, prefix, builder)
 
 

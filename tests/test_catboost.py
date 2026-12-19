@@ -8,6 +8,8 @@ import pytest
 
 cb = pytest.importorskip("catboost", reason="catboost not installed")
 
+from conftest import schema_features
+
 import omle
 from omle.ir.enums import (
     OutputRole,
@@ -25,11 +27,29 @@ def _ensemble_node(m):
     return next(nd for nd in m.nodes if nd.op == "TreeEnsemble")
 
 
+def _expected_input_dtype(m, framework):
+    """The training data's dtype when sample data was given (it adds
+    verification cases), else the framework's precision. Float32 data into a
+    model computing in float64 is read widened by a Cast."""
+    sampled = m.verification is not None or m.sample_inputs is not None
+    if not sampled:
+        return framework
+    actual = m.inputs[0].type.dtype
+    assert actual in (omle.DataType.FLOAT32, omle.DataType.FLOAT64)
+    if actual == omle.DataType.FLOAT32 and framework == omle.DataType.FLOAT64:
+        assert any(n.op == "Cast" and n.inputs[0].name.value == m.inputs[0].name
+                   for n in m.nodes), "float32 data must be widened for a float64 model"
+    return actual
+
+
 def _assert_std_io(m, *, task, n_features=6, n_classes=2,
                    input_dtype=None, target_name="y"):
     """Assert standard IO invariants for models with a single 'X' matrix input."""
+    # Outputs are named after the target, except the default "y".
+    pred_name, prob_name = (("y_pred", "y_prob") if target_name == "y"
+                            else (f"{target_name}_pred", f"{target_name}_prob"))
     if input_dtype is None:
-        input_dtype = omle.DataType.FLOAT32
+        input_dtype = _expected_input_dtype(m, omle.DataType.FLOAT32)
     assert len(m.inputs) == 1
     assert m.inputs[0].name == "X"
     assert m.inputs[0].type.dtype == input_dtype
@@ -37,25 +57,25 @@ def _assert_std_io(m, *, task, n_features=6, n_classes=2,
     if task == "regression":
         assert len(m.outputs) == 1
         out = m.outputs[0]
-        assert out.name == "y_pred"
+        assert out.name == pred_name
         assert out.role == OutputRole.PREDICTION
         assert out.type.dtype == omle.DataType.FLOAT64
         assert out.type.shape == [-1]
-        assert m.model_schema.targets[0].kind == TargetKind.REGRESSION
-        assert m.model_schema.targets[0].name == target_name
+        assert m.targets[0].kind == TargetKind.REGRESSION
+        assert m.targets[0].name == target_name
     elif task in ("binary", "multiclass"):
-        pred = next(o for o in m.outputs if o.name == "y_pred")
-        prob = next(o for o in m.outputs if o.name == "y_prob")
+        pred = next(o for o in m.outputs if o.name == pred_name)
+        prob = next(o for o in m.outputs if o.name == prob_name)
         assert pred.role == OutputRole.PREDICTION
         assert pred.type.dtype == omle.DataType.INT64
         assert pred.type.shape == [-1]
         assert prob.role == OutputRole.PROBABILITY
         assert prob.type.dtype == omle.DataType.FLOAT64
         assert prob.type.shape == [-1, n_classes]
-        assert m.model_schema.targets[0].kind == (
+        assert m.targets[0].kind == (
             TargetKind.BINARY if task == "binary" else TargetKind.MULTICLASS
         )
-        assert m.model_schema.targets[0].name == target_name
+        assert m.targets[0].name == target_name
 
 
 # ── Fixtures ──────────────────────────────────────────────────────────────────
@@ -185,7 +205,7 @@ class TestCatBoostRegressor:
     def test_schema_regression_target(self, cb_regressor):
         m = from_catboost(cb_regressor)
         _assert_std_io(m, task="regression")
-        assert m.model_schema.targets[0].kind == TargetKind.REGRESSION
+        assert m.targets[0].kind == TargetKind.REGRESSION
 
     def test_json_roundtrip(self, cb_regressor, tmp_path):
         m = from_catboost(cb_regressor)
@@ -241,7 +261,7 @@ class TestCatBoostBinaryClassifier:
     def test_schema_binary(self, cb_binary):
         m = from_catboost(cb_binary)
         _assert_std_io(m, task="binary", n_classes=2)
-        assert m.model_schema.targets[0].kind == TargetKind.BINARY
+        assert m.targets[0].kind == TargetKind.BINARY
 
 
 class TestCatBoostMulticlassClassifier:
@@ -272,7 +292,7 @@ class TestCatBoostMulticlassClassifier:
     def test_schema_multiclass(self, cb_multiclass):
         m = from_catboost(cb_multiclass)
         _assert_std_io(m, task="multiclass", n_classes=3)
-        assert m.model_schema.targets[0].kind == TargetKind.MULTICLASS
+        assert m.targets[0].kind == TargetKind.MULTICLASS
 
 
 # ── WithX tests ───────────────────────────────────────────────────────────────
@@ -368,12 +388,12 @@ class TestCatBoostFeatureNames:
         model, cols = cb_named
         m = from_catboost(model)
         _assert_std_io(m, task="binary", n_classes=2)
-        schema = m.model_schema
-        if schema.features[0].range is not None:
-            nr = schema.features[0].range
+        features = schema_features(m)
+        if features[0].range is not None:
+            nr = features[0].range
             assert nr.end - nr.start == len(cols)
         else:
-            assert [f.name for f in schema.features] == cols
+            assert [f.name for f in features] == cols
 
     def test_feature_count(self, cb_named):
         model, cols = cb_named
@@ -385,18 +405,18 @@ class TestCatBoostFeatureNames:
         names = [f"col_{i}" for i in range(6)]
         m = from_catboost(cb_binary, feature_names=names)
         _assert_std_io(m, task="binary", n_classes=2)
-        expanded = [n for f in m.model_schema.features for n in f.expand_names()]
+        expanded = [n for f in schema_features(m) for n in f.expand_names()]
         assert expanded == names
 
     def test_custom_target_name(self, cb_regressor):
         m = from_catboost(cb_regressor, target_name="price")
         _assert_std_io(m, task="regression", target_name="price")
-        assert m.model_schema.targets[0].name == "price"
+        assert m.targets[0].name == "price"
 
     def test_custom_class_labels(self, cb_binary):
         m = from_catboost(cb_binary, class_labels=["no", "yes"])
         _assert_std_io(m, task="binary", n_classes=2)
-        labels = [s.value for s in m.model_schema.targets[0].class_labels]
+        labels = [s.value for s in m.targets[0].class_labels]
         assert labels == ["no", "yes"]
 
 
@@ -589,8 +609,8 @@ class TestCatBoostNumpyInputDtype:
     def test_float64_input_spec_dtype(self, cb_regressor_f64, regression_data_f64):
         X, _ = regression_data_f64  # float64
         m = from_catboost(cb_regressor_f64, X=X)
-        _assert_std_io(m, task="regression", input_dtype=omle.DataType.FLOAT32)
-        assert m.inputs[0].type.dtype == omle.DataType.FLOAT32
+        _assert_std_io(m, task="regression", input_dtype=omle.DataType.FLOAT64)
+        assert m.inputs[0].type.dtype == omle.DataType.FLOAT64
 
     def test_no_X_uses_float32(self, cb_regressor):
         m = from_catboost(cb_regressor)
@@ -600,8 +620,8 @@ class TestCatBoostNumpyInputDtype:
     def test_binary_float64_input_spec(self, cb_binary_f64, binary_data_f64):
         X, _ = binary_data_f64
         m = from_catboost(cb_binary_f64, X=X)
-        _assert_std_io(m, task="binary", n_classes=2, input_dtype=omle.DataType.FLOAT32)
-        assert m.inputs[0].type.dtype == omle.DataType.FLOAT32
+        _assert_std_io(m, task="binary", n_classes=2, input_dtype=omle.DataType.FLOAT64)
+        assert m.inputs[0].type.dtype == omle.DataType.FLOAT64
 
     def test_multiclass_float32_input_spec(self, cb_multiclass, multiclass_data):
         X, _ = multiclass_data  # float32
@@ -642,7 +662,7 @@ class TestCatBoostFileSerialization:
         cb_regressor.save_model(fname)
         m = from_catboost_file(fname, target_name="price", model_name="my_model")
         _assert_std_io(m, task="regression", target_name="price")
-        assert m.model_schema.targets[0].name == "price"
+        assert m.targets[0].name == "price"
         assert m.metadata.name == "my_model"
 
 
@@ -1127,7 +1147,7 @@ class TestCatBoostMultiLabel:
         m = from_catboost(model, X=X)
         assert [(o.name, o.type.shape) for o in m.outputs] == [
             ("y_pred", [-1, n_labels]), ("y_prob", [-1, n_labels])]
-        assert [t.name for t in m.model_schema.targets] == [f"y_{i}" for i in range(n_labels)]
+        assert [t.name for t in m.targets] == [f"y_{i}" for i in range(n_labels)]
         rt = _load_runtime(m)
         np.testing.assert_allclose(rt.predict_proba(X), model.predict_proba(X),
                                    rtol=1e-6, atol=1e-6)
@@ -1326,14 +1346,14 @@ class TestCatBoostHomogeneousDataFrame:
         m = from_catboost(model, X=df)
         assert len(m.inputs) == 1
         assert m.inputs[0].name == "X"
-        assert m.inputs[0].type.dtype == omle.DataType.FLOAT32
+        assert m.inputs[0].type.dtype == omle.DataType.FLOAT64
         assert m.inputs[0].type.shape == [-1, len(df.columns)]
 
     def test_features_name_range_f32(self, cb_homogeneous_f32):
         model, df = cb_homogeneous_f32
         m = from_catboost(model, X=df)
-        assert len(m.model_schema.features) == 1
-        feat = m.model_schema.features[0]
+        assert len(schema_features(m)) == 1
+        feat = schema_features(m)[0]
         assert feat.range is not None
         assert feat.range.start == 0
         assert feat.range.end == len(df.columns)
@@ -1343,8 +1363,8 @@ class TestCatBoostHomogeneousDataFrame:
     def test_features_name_range_f64(self, cb_homogeneous_f64):
         model, df = cb_homogeneous_f64
         m = from_catboost(model, X=df)
-        assert len(m.model_schema.features) == 1
-        feat = m.model_schema.features[0]
+        assert len(schema_features(m)) == 1
+        feat = schema_features(m)[0]
         assert feat.range is not None
         assert feat.range.start == 0
         assert feat.range.end == len(df.columns)
@@ -1355,13 +1375,13 @@ class TestCatBoostHomogeneousDataFrame:
         model, df = cb_homogeneous_f32
         m = from_catboost(model, X=df)
         # CatBoost uses float32 internally
-        assert m.model_schema.features[0].type.dtype == omle.DataType.FLOAT32
+        assert schema_features(m)[0].type.dtype == omle.DataType.FLOAT32
 
     def test_feature_dtype_is_cb_internal_f64(self, cb_homogeneous_f64):
         model, df = cb_homogeneous_f64
         m = from_catboost(model, X=df)
         # Even with float64 input, CatBoost Feature.type is float32 (internal precision)
-        assert m.model_schema.features[0].type.dtype == omle.DataType.FLOAT32
+        assert schema_features(m)[0].type.dtype == omle.DataType.FLOAT64
 
     def test_estimator_node_input_is_X(self, cb_homogeneous_f32):
         model, df = cb_homogeneous_f32

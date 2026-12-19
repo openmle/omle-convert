@@ -243,7 +243,7 @@ multiclass alike. Cases worth knowing:
 | Case | Behaviour |
 |---|---|
 | `y_prob` on binary classifiers | Always `(n, 2)` — column 0 is P(class=0), column 1 is P(class=1) — matching sklearn's native `predict_proba` exactly. Holds for trees, forests, linear models, SVMs, MLP, KNN and meta-estimators (OVR, `VotingClassifier`, `StackingClassifier`). |
-| Input precision | An `InputSpec`'s dtype is the precision the model computes in, so floating-point inputs are declared at the framework's own precision whatever the dtype of `X`: `FLOAT64` for scikit-learn, LightGBM and Spark, `FLOAT32` for a bare XGBoost or CatBoost model. Behind scikit-learn preprocessing the input is `FLOAT64`, and a booster at the end still compares in float32 through its float32 thresholds. |
+| Input dtype and precision | An `InputSpec`'s dtype is the data the model takes, the dtype of the training data `X` (without `X`, the framework's own precision). The precision the model computes in is its graph's: float32 data into a model computing in float64 (scikit-learn's linear models and preprocessing, LightGBM) is widened by a `Cast`; a tree ensemble that compares in float32 (scikit-learn's trees, XGBoost, CatBoost) has float32 thresholds, which round its inputs. |
 | Clustering | Emits `cluster_id` instead of `y_pred`, in both the sklearn and Spark converters. The C++ runtime returns an `int32` numpy array directly. A Gaussian mixture also emits `probability` (`predict_proba`, Spark's `probability` column), the Clustering scores output. |
 | `LinearSVC` | No probability calibration: `y_prob` carries raw decision-function values, and `y_pred` is the sign of the decision function (threshold 0). |
 

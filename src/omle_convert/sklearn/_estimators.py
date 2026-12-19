@@ -56,7 +56,20 @@ _ISOTONIC_CLASSES: frozenset[str] = frozenset({"IsotonicRegression"})
 # XGBoost and CatBoost convert inputs to float32 internally (from_catboost
 # declares FLOAT32 features for the same reason). sklearn trees (DT, RF, GB,
 # HGB) store thresholds and leaf values as float64.
-_SKLEARN_FLOAT32_CLASSES: frozenset[str] = _XGB_CLASSES | _CB_CLASSES
+# scikit-learn's own trees validate X as float32 (sklearn.tree's DTYPE) before
+# comparing it with their thresholds, in the trees and in the forests and
+# gradient boosting built on them. HistGradientBoosting computes in float64.
+_SKLEARN_TREE_FLOAT32_CLASSES: frozenset[str] = frozenset({
+    "DecisionTreeClassifier", "DecisionTreeRegressor",
+    "ExtraTreeClassifier", "ExtraTreeRegressor",
+    "RandomForestClassifier", "RandomForestRegressor",
+    "ExtraTreesClassifier", "ExtraTreesRegressor",
+    "GradientBoostingClassifier", "GradientBoostingRegressor",
+    "IsolationForest", "RandomTreesEmbedding",
+})
+# Estimators that compute in float32: their input is declared FLOAT32.
+_SKLEARN_FLOAT32_CLASSES: frozenset[str] = (_XGB_CLASSES | _CB_CLASSES
+                                            | _SKLEARN_TREE_FLOAT32_CLASSES)
 
 def cls_snake(estimator) -> str:
     """Return the estimator class name in snake_case, e.g. RandomForestClassifier → random_forest_classifier."""

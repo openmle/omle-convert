@@ -42,6 +42,9 @@ from ._common import (
     TaskType,
     _ct_stub_df,
     _extract_pipeline_steps,
+    attach_schema,
+    label_predictions,
+    labels_are_indices,
     make_auxiliary_data,
     make_body_tensor_value,
     make_feature_index,
@@ -54,8 +57,11 @@ from ._common import (
     make_node_outputs,
     make_operator_imports,
     make_output_specs,
+    name_outputs_after_target,
     numpy_input_dtype,
     propagate_field_names,
+    str_or_null,
+    widen_inputs,
 )
 
 # ── Public API ────────────────────────────────────────────────────────────────
@@ -117,7 +123,7 @@ def from_lightgbm(
         Column names for the input tensor.  Inferred from the model when
         possible (``feature_names_in_`` / ``booster.feature_name()``).
     target_name:
-        Name for the target variable in ``ModelSchema``.
+        Name for the target variable in ``OMLEModel.targets``.
     class_labels:
         Class label strings for classification models.  Inferred from
         ``model.classes_`` when available.
@@ -248,15 +254,24 @@ def from_lightgbm(
         inputs=make_input_specs(feat_names, _df, feature_dtype=omle.DataType.FLOAT64,
                                input_dtype=numpy_input_dtype(X)),
         outputs=make_output_specs(task, n_classes),
-        model_schema=make_model_schema(feat_names, task, target_name, class_labels, _df,
-                                       feature_dtype=omle.DataType.FLOAT64),
         nodes=nodes,
         tensor_entries=tensor_entries,
     )
+    attach_schema(omle_model, make_model_schema(feat_names, task, target_name, class_labels, _df,
+                                       feature_dtype=omle.DataType.FLOAT64))
     propagate_field_names(omle_model)
+    # LightGBM computes in float64: float32 training data is read widened.
+    widen_inputs(omle_model, omle.DataType.FLOAT64)
+    # The prediction is what predict gives: the model's own class label (not
+    # its position) when its classes are not 0..K-1.
+    if task in (TaskType.BINARY, TaskType.MULTICLASS):
+        label_predictions(omle_model, _class_labels(tree_model, n_classes), "y_pred")
 
+    renamed = name_outputs_after_target(omle_model, target_name)
     if X is not None:
         output_map = _get_lgb_outputs(model, booster, X, task, n_classes) if n_verify > 0 else None
+        if output_map:
+            output_map = {renamed.get(k, k): v for k, v in output_map.items()}
         make_auxiliary_data(
             omle_model, X, output_map,
             n_verify=n_verify, n_warmup=n_warmup, n_warmup_repeat=n_warmup_repeat,
@@ -597,15 +612,16 @@ def _get_lgb_outputs(
 
     if hasattr(model, "predict_proba"):
         raw = np.asarray(model.predict_proba(X), dtype=np.float32)
-        if task == TaskType.BINARY:
-            return {
-                "y_pred": (raw[:, 1] >= 0.5).astype(np.float32),
-                "y_prob": raw,
-            }
-        return {
-            "y_pred": np.argmax(raw, axis=1).astype(np.float32),
-            "y_prob": raw,
-        }
+        index = ((raw[:, 1] >= 0.5).astype(np.int64) if task == TaskType.BINARY
+                 else np.argmax(raw, axis=1).astype(np.int64))
+        # The class label at that position, as the model's prediction gives it.
+        labels = _class_labels(model, n_classes)
+        if not labels_are_indices(labels):
+            if any(isinstance(c, str) for c in labels):
+                return {"y_pred": np.array([str_or_null(labels[i]) for i in index], dtype=object),
+                        "y_prob": raw}
+            return {"y_pred": np.asarray(labels, dtype=np.float64)[index], "y_prob": raw}
+        return {"y_pred": index.astype(np.float32), "y_prob": raw}
 
     # Native Booster
     proba = np.asarray(booster.predict(X), dtype=np.float32)

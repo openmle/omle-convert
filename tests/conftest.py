@@ -709,3 +709,25 @@ def runtime_has_0_2_fixes() -> bool:
         except Exception:
             _RUNTIME_0_2 = False
     return _RUNTIME_0_2
+
+
+def schema_features(m):
+    """The features of a model's inputs, one list, as tests read them.
+
+    Each named (an [N] input's feature by the input), typed by its input, and
+    with .source set to the input it belongs to.
+    """
+    import dataclasses
+
+    import omle
+    out = []
+    for spec in m.inputs:
+        column = spec.type is None or len(spec.type.shape) <= 1
+        for f in spec.features:
+            g = dataclasses.replace(f, name=spec.name if column else f.name)
+            # A feature has its input's type (Feature has no type of its own).
+            g.type = (omle.TensorType(dtype=spec.type.dtype, shape=[-1])
+                      if spec.type is not None else None)
+            g.source = spec.name
+            out.append(g)
+    return out

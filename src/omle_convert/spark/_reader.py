@@ -488,6 +488,35 @@ def _indexer_labels(data, path) -> List[List[str]]:
     raise ValueError(f"StringIndexerModel at {path}: cannot find labels data")
 
 
+def _label_indexer_classes(stage_dirs, label_col, n_classes) -> Optional[tuple]:
+    """(column, class names) for a classifier whose label column a
+    StringIndexer in the pipeline produced from column: index i is that
+    indexer's label i, as Spark's IndexToString reads it back. None when no
+    stage indexes label_col, or its labels do not number the classes."""
+    if not label_col or n_classes <= 0:
+        return None
+    for sd in stage_dirs:
+        sm = _read_metadata(sd)
+        if _short_class(sm.get("class", "")) != "StringIndexerModel":
+            continue
+        pm = sm.get("paramMap", {})
+        out_cols = list(pm.get("outputCols") or []) or (
+            [pm["outputCol"]] if pm.get("outputCol") else [])
+        if label_col not in out_cols:
+            continue
+        in_cols = list(pm.get("inputCols") or []) or (
+            [pm["inputCol"]] if pm.get("inputCol") else [])
+        k = out_cols.index(label_col)
+        try:
+            labels = _indexer_labels(_read_parquet_dict(sd), sd)[k]
+        except Exception:
+            return None
+        if len(labels) != n_classes or k >= len(in_cols):
+            return None
+        return in_cols[k], [str(x) for x in labels]
+    return None
+
+
 def _indexed_labels(labels, keep):
     """What each index of a StringIndexer column stands for: its labels, then
     under handleInvalid='keep' the index of an unseen one, named as Spark names it."""
@@ -801,8 +830,9 @@ def _load_target_encoder(path, input_name, prefix, builder, meta):
 def _index_to_string(input_name, out, labels, builder):
     """IndexToString: index → labels[index], as a string output.
 
-    An index with no label, or a missing one, gives the empty string; Spark
-    raises there. A fractional index (which Spark truncates) has no label.
+    An index with no label, or a missing one, gives null, a missing string
+    (omle-runtime before 0.6.0 gave ""); Spark raises there. A fractional
+    index (which Spark truncates) has no label.
     """
     builder.require_namespace("omle.feature")
     keys = np.arange(len(labels), dtype=np.float64)
@@ -3012,7 +3042,7 @@ def from_saved_pipeline(
     spark_save_path: str,
     feature_names: Optional[List[str]] = None,
     n_features: int = -1,
-    target_name: str = "label",
+    target_name: Optional[str] = None,
     class_labels: Optional[List] = None,
     model_name: str = "",
     model_version: str = "",
@@ -3032,10 +3062,12 @@ def from_saved_pipeline(
         omitted; only needed when auto-inference is not possible (e.g. pure
         transformer pipelines with no estimator stage).
     target_name:
-        Name for the prediction output column in ``ModelSchema`` (default ``"label"``).
+        The target's name in ``OMLEModel.targets``. By default the column a
+        StringIndexer in the pipeline indexed into the estimator's ``labelCol``,
+        else ``labelCol`` itself (``"label"`` when unset).
     class_labels:
         Class label values for classifiers (e.g. ``[0, 1]`` or ``["cat", "dog"]``).
-        Stored in ``ModelSchema.targets[0].class_labels``.
+        Stored in ``OMLEModel.targets[0].class_labels``.
     model_name:
         Human-readable name stored in ``ModelMetadata.name``.
     model_version:
@@ -3176,26 +3208,21 @@ def from_saved_pipeline(
         sc = _short_class(sm.get("class", ""))
         if sc != "StringIndexerModel":
             continue
+        # Each input column's labels: a StringIndexer with inputCol, or with
+        # inputCols, whose labelsArray holds one label list per column.
         sp_exp = sm.get("paramMap", {})
-        in_col = sp_exp.get("inputCol")
-        if not in_col:
+        in_cols = list(sp_exp.get("inputCols") or []) or (
+            [sp_exp["inputCol"]] if sp_exp.get("inputCol") else [])
+        if not in_cols:
             continue
         try:
-            data = _read_parquet_dict(sd)
-            # Follow the same unpacking as _load_string_indexer:
-            # labelsArray row 0 is a list of per-column label arrays.
-            if "labelsArray" in data and data["labelsArray"]:
-                labels_arr = list(data["labelsArray"][0])  # [["cat","dog",...], ...]
-                labels = list(labels_arr[0]) if labels_arr else []
-            elif "labels" in data and data["labels"]:
-                labels = list(data["labels"][0])
-            else:
-                labels = []
-            if labels:
-                from omle_convert._common import _make_discrete_domain
-                col_domains[in_col] = _make_discrete_domain(labels)
+            labels_array = _indexer_labels(_read_parquet_dict(sd), sd)
         except Exception:
-            pass
+            continue
+        from omle_convert._common import _make_discrete_domain
+        for in_col, labels in zip(in_cols, labels_array, strict=True):
+            if labels:
+                col_domains[in_col] = _make_discrete_domain(labels)
 
     # Find the last estimator stage's paramMap for output column renaming.
     last_est_pm: dict = {}
@@ -3247,9 +3274,15 @@ def from_saved_pipeline(
                     )
 
     task             = _task_from_builder(builder)
-    effective_target = last_est_pm.get("labelCol") or target_name
+    label_col        = last_est_pm.get("labelCol") or "label"
+    indexed = _label_indexer_classes(stage_dirs, label_col, builder.n_classes)
+    # A name the caller gives wins; else the label is a StringIndexer's index
+    # of another column, which is then the target (its labels the classes),
+    # or the label column itself.
+    effective_target = target_name or (indexed[0] if indexed is not None else label_col)
     effective_labels = class_labels if class_labels is not None else (
-        list(range(builder.n_classes)) if builder.n_classes > 0 else None
+        indexed[1] if indexed is not None
+        else (list(range(builder.n_classes)) if builder.n_classes > 0 else None)
     )
     # per_feature_inputs=True only for multi-scalar-column pipelines (assembled by VectorAssembler)
     if _is_transformer_only(builder):
@@ -3259,15 +3292,11 @@ def from_saved_pipeline(
                                    per_feature_inputs=bool(feature_cols),
                                    feature_dtype=omle.DataType.FLOAT64)
 
-    # Correct schema features: apply each column's actual dtype (STRING vs FLOAT64)
-    # and attach discrete domain (categories) extracted from StringIndexer stages.
+    # Attach the discrete domain (categories) extracted from StringIndexer stages.
     for f in (schema.features if schema else []):
         col = f.name
         if not col:
             continue
-        col_dtype, _ = raw_inputs.get(col, (omle.DataType.FLOAT64, _SCALAR))
-        if f.type is not None:
-            f.type = omle.TensorType(dtype=col_dtype, shape=f.type.shape)
         if col in col_domains:
             f.domain  = col_domains[col]
             f.measure_level = omle.MeasureLevel.NOMINAL   # string categorical
@@ -3283,7 +3312,7 @@ def from_saved_pipeline(
         model_name=model_name,
         version=model_version,
         copyright=copyright,
-        model_schema=schema,
+        schema=schema,
         framework_version=spark_version,
     )
 
@@ -3292,7 +3321,7 @@ def from_saved_model(
     spark_save_path: str,
     feature_names: Optional[List[str]] = None,
     n_features: int = -1,
-    target_name: str = "label",
+    target_name: Optional[str] = None,
     class_labels: Optional[List] = None,
     model_name: str = "",
     model_version: str = "",
@@ -3312,10 +3341,12 @@ def from_saved_model(
         omitted; only needed when auto-inference is not possible (e.g. pure
         transformer pipelines with no estimator stage).
     target_name:
-        Name for the prediction output column in ``ModelSchema`` (default ``"label"``).
+        The target's name in ``OMLEModel.targets``. By default the column a
+        StringIndexer in the pipeline indexed into the estimator's ``labelCol``,
+        else ``labelCol`` itself (``"label"`` when unset).
     class_labels:
         Class label values for classifiers (e.g. ``[0, 1]`` or ``["cat", "dog"]``).
-        Stored in ``ModelSchema.targets[0].class_labels``.
+        Stored in ``OMLEModel.targets[0].class_labels``.
     model_name:
         Human-readable name stored in ``ModelMetadata.name``.
     model_version:
@@ -3359,7 +3390,7 @@ def from_saved_model(
     _rename_ml_outputs(builder, pm)
 
     task          = _task_from_builder(builder)
-    effective_target = pm.get("labelCol") or target_name
+    effective_target = target_name or pm.get("labelCol") or "label"
     effective_labels = class_labels if class_labels is not None else (
         list(range(builder.n_classes)) if builder.n_classes > 0 else None
     )
@@ -3381,6 +3412,6 @@ def from_saved_model(
         model_name=model_name,
         version=model_version,
         copyright=copyright,
-        model_schema=schema,
+        schema=schema,
         framework_version=spark_version,
     )

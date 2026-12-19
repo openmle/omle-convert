@@ -30,7 +30,8 @@ classifiers = [
 # and pinning it here would only invite version conflicts. A missing framework
 # raises a clear ImportError naming the package to install.
 dependencies = [
-    "omle",
+    # >=0.6.0: InputSpec.features and OMLEModel.targets, format 0.6.
+    "omle>=0.6.0",
     "numpy>=1.23",
     "pandas>=1.5",
     "pyarrow>=12.0",
@@ -80,9 +81,10 @@ dev = [
     # assertions never execute — which is how XGBoost models missing their
     # base_score shipped. omle-runtime only reached PyPI recently; before that
     # the gate could not be satisfied in CI at all.
-    "omle-runtime",
+    # >=0.6.0: format 0.6, the one this package writes.
+    "omle-runtime>=0.6.0",
     # The JVM Spark tests drive the transformer from omle-spark.
-    "omle-spark",
+    "omle-spark>=0.6.0",
 ]
 
 [tool.ruff]

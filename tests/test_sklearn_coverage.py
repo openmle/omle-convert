@@ -63,7 +63,10 @@ def _check(est, x=XT, *, kind="predict", tol=1e-9):
     classes = getattr(est, "classes_", None)
     if isinstance(classes, list):          # one array per target (a chain)
         classes = None
-    if first == "y_pred" and classes is not None and np.ndim(classes) == 1:
+    # y_pred is predict's label; a model whose classes are 0..K-1 gives no
+    # label lookup, and there the label is the class's position.
+    labelled = any(o.name == "y_pred_index" for n in ir.nodes for o in n.outputs)
+    if first == "y_pred" and classes is not None and np.ndim(classes) == 1 and not labelled:
         want = np.searchsorted(classes, want)
     np.testing.assert_allclose(out[first].reshape(np.shape(want)), want, rtol=tol, atol=tol)
     prob = next((k for k in ("y_prob", "probability") if k in out), None)

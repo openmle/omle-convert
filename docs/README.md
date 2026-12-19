@@ -18,7 +18,7 @@ discovered.
   inside `Pipeline` and `ColumnTransformer`, per-column DataFrame inputs, graph
   shape, and output type annotations.
 - [`xgboost.md`](xgboost.md) — sklearn wrappers, `xgb.Booster` and `.json`,
-  feature dtypes, use inside a `ColumnTransformer`, and the auxiliary data
+  input dtypes, use inside a `ColumnTransformer`, and the auxiliary data
   (verification, warmup, sample inputs) written into converted models.
 - [`lightgbm.md`](lightgbm.md) — the same ground for sklearn wrappers,
   `lgb.Booster` and `.txt`.

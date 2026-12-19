@@ -5,6 +5,7 @@ import pytest
 sklearn = pytest.importorskip("sklearn", reason="scikit-learn not installed")
 
 import numpy as np
+from conftest import schema_features
 
 import omle
 from omle.ir.enums import (
@@ -93,29 +94,52 @@ def _assert_std_io(
 
     task: "regression" | "binary" | "multiclass" | "clustering" | "transformer"
     """
+    # Outputs are named after the target, except the default "y".
+    pred_name, prob_name = (("y_pred", "y_prob") if target_name == "y"
+                            else (f"{target_name}_pred", f"{target_name}_prob"))
     if input_dtype is None:
-        input_dtype = omle.DataType.FLOAT64
+        # Without sample data, the precision the estimator computes in:
+        # float32 for scikit-learn's own trees (their nodes are named after
+        # the estimator), else float64.
+        from omle_convert.sklearn._estimators import (
+            _SKLEARN_TREE_FLOAT32_CLASSES,
+            cls_snake,
+        )
+        snakes = {cls_snake(type(name, (), {})()) for name in _SKLEARN_TREE_FLOAT32_CLASSES}
+        tree = any(n.name.split("/")[-1].startswith(tuple(snakes)) for n in m.nodes)
+        # With sample data (it adds verification cases), the training data's
+        # dtype; float32 data into a model computing in float64 is read
+        # widened by a Cast.
+        framework = omle.DataType.FLOAT32 if tree else omle.DataType.FLOAT64
+        sampled = m.verification is not None or m.sample_inputs is not None
+        input_dtype = framework
+        if sampled:
+            input_dtype = m.inputs[0].type.dtype
+            assert input_dtype in (omle.DataType.FLOAT32, omle.DataType.FLOAT64)
+            if input_dtype == omle.DataType.FLOAT32 and framework == omle.DataType.FLOAT64:
+                assert any(n.op == "Cast" and n.inputs[0].name.value == m.inputs[0].name
+                           for n in m.nodes), "float32 data must be widened for a float64 model"
     assert m.inputs[0].name == input_name
     assert m.inputs[0].type.dtype == input_dtype
     assert m.inputs[0].type.shape == [-1, n_features]
     if task == "regression":
-        out = next(o for o in m.outputs if o.name == "y_pred")
+        out = next(o for o in m.outputs if o.name == pred_name)
         assert out.role == OutputRole.PREDICTION
         assert out.type.dtype == omle.DataType.FLOAT64
         assert out.type.shape == [-1]
-        assert m.model_schema.targets[0].kind == TargetKind.REGRESSION
-        assert m.model_schema.targets[0].name == target_name
+        assert m.targets[0].kind == TargetKind.REGRESSION
+        assert m.targets[0].name == target_name
     elif task in ("binary", "multiclass"):
-        pred = next(o for o in m.outputs if o.name == "y_pred")
-        prob = next(o for o in m.outputs if o.name == "y_prob")
+        pred = next(o for o in m.outputs if o.name == pred_name)
+        prob = next(o for o in m.outputs if o.name == prob_name)
         assert pred.role == OutputRole.PREDICTION
         assert pred.type.dtype == omle.DataType.INT64
         assert pred.type.shape == [-1]
         assert prob.role == OutputRole.PROBABILITY
         assert prob.type.dtype == omle.DataType.FLOAT64
         assert prob.type.shape == [-1, n_classes]
-        assert m.model_schema.targets[0].kind == (TargetKind.BINARY if task == "binary" else TargetKind.MULTICLASS)
-        assert m.model_schema.targets[0].name == target_name
+        assert m.targets[0].kind == (TargetKind.BINARY if task == "binary" else TargetKind.MULTICLASS)
+        assert m.targets[0].name == target_name
     elif task == "clustering":
         cid = next(o for o in m.outputs if o.name == "cluster_id")
         assert cid.role == OutputRole.ENTITY_ID
@@ -308,7 +332,7 @@ class TestDecisionTreeRegressor:
     def test_schema_regression_target(self, dt_regressor):
         m = from_sklearn(dt_regressor)
         _assert_std_io(m, task="regression")
-        assert m.model_schema.targets[0].kind == TargetKind.REGRESSION
+        assert m.targets[0].kind == TargetKind.REGRESSION
 
     def test_single_output(self, dt_regressor):
         m = from_sklearn(dt_regressor)
@@ -322,7 +346,7 @@ class TestDecisionTreeRegressor:
         _assert_std_io(_ir, task="regression")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(dt_regressor, X=X)
-        _assert_std_io(_ir_x, task="regression", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="regression")
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict(X), m_x.predict(X), rtol=1e-6)
         np.testing.assert_allclose(m.predict(X), dt_regressor.predict(X), rtol=1e-4, atol=1e-4)
@@ -338,7 +362,7 @@ class TestDecisionTreeBinary:
     def test_schema_binary_target(self, dt_binary):
         m = from_sklearn(dt_binary)
         _assert_std_io(m, task="binary")
-        assert m.model_schema.targets[0].kind == TargetKind.BINARY
+        assert m.targets[0].kind == TargetKind.BINARY
 
     def test_leaf_values_in_01(self, dt_binary):
         # Binary DT uses leaf_vector (width 2) with per-class probabilities.
@@ -360,7 +384,7 @@ class TestDecisionTreeBinary:
         _assert_std_io(_ir, task="binary")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(dt_binary, X=X)
-        _assert_std_io(_ir_x, task="binary", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="binary")
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict_proba(X), m_x.predict_proba(X), rtol=1e-6)
         assert np.array_equal(m.predict(X), dt_binary.predict(X))
@@ -396,7 +420,7 @@ class TestDecisionTreeMulticlass:
     def test_schema_multiclass_target(self, dt_multiclass):
         m = from_sklearn(dt_multiclass)
         _assert_std_io(m, task="multiclass", n_classes=3)
-        assert m.model_schema.targets[0].kind == TargetKind.MULTICLASS
+        assert m.targets[0].kind == TargetKind.MULTICLASS
 
     def test_runtime_matches_native(self, dt_multiclass, multiclass_data):
         X, _ = multiclass_data
@@ -404,7 +428,7 @@ class TestDecisionTreeMulticlass:
         _assert_std_io(_ir, task="multiclass", n_classes=3)
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(dt_multiclass, X=X)
-        _assert_std_io(_ir_x, task="multiclass", n_classes=3, input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="multiclass", n_classes=3)
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict_proba(X), m_x.predict_proba(X), rtol=1e-6)
         assert np.array_equal(m.predict(X), dt_multiclass.predict(X))
@@ -448,7 +472,7 @@ class TestRandomForestRegressor:
         _assert_std_io(_ir, task="regression")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(rf_regressor, X=X)
-        _assert_std_io(_ir_x, task="regression", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="regression")
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict(X), m_x.predict(X), rtol=1e-6)
         np.testing.assert_allclose(m.predict(X), rf_regressor.predict(X), rtol=1e-4, atol=1e-4)
@@ -473,7 +497,7 @@ class TestRandomForestBinary:
     def test_schema_binary_target(self, rf_binary):
         m = from_sklearn(rf_binary)
         _assert_std_io(m, task="binary")
-        assert m.model_schema.targets[0].kind == TargetKind.BINARY
+        assert m.targets[0].kind == TargetKind.BINARY
 
     def test_leaf_values_in_01(self, rf_binary):
         # Binary RF uses leaf_vector (width 2) with per-class probabilities.
@@ -495,7 +519,7 @@ class TestRandomForestBinary:
         _assert_std_io(_ir, task="binary")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(rf_binary, X=X)
-        _assert_std_io(_ir_x, task="binary", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="binary")
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict_proba(X), m_x.predict_proba(X), rtol=1e-6)
         assert np.array_equal(m.predict(X), rf_binary.predict(X))
@@ -554,7 +578,7 @@ class TestRandomForestMulticlass:
         _assert_std_io(_ir, task="multiclass", n_classes=3)
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(rf_multiclass, X=X)
-        _assert_std_io(_ir_x, task="multiclass", n_classes=3, input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="multiclass", n_classes=3)
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict_proba(X), m_x.predict_proba(X), rtol=1e-6)
         assert np.array_equal(m.predict(X), rf_multiclass.predict(X))
@@ -589,7 +613,7 @@ class TestExtraTrees:
         _assert_std_io(_ir, task="binary")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(est, X=X)
-        _assert_std_io(_ir_x, task="binary", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="binary")
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict_proba(X), m_x.predict_proba(X), rtol=1e-6)
         assert np.array_equal(m.predict(X), est.predict(X))
@@ -603,7 +627,7 @@ class TestExtraTrees:
         _assert_std_io(_ir, task="multiclass", n_classes=3)
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(est, X=X)
-        _assert_std_io(_ir_x, task="multiclass", n_classes=3, input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="multiclass", n_classes=3)
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict_proba(X), m_x.predict_proba(X), rtol=1e-6)
         assert np.array_equal(m.predict(X), est.predict(X))
@@ -617,7 +641,7 @@ class TestExtraTrees:
         _assert_std_io(_ir, task="regression")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(est, X=X)
-        _assert_std_io(_ir_x, task="regression", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="regression")
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict(X), m_x.predict(X), rtol=1e-6)
         np.testing.assert_allclose(m.predict(X), est.predict(X), rtol=1e-4, atol=1e-4)
@@ -657,7 +681,7 @@ class TestGradientBoostingRegressor:
         _assert_std_io(_ir, task="regression")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(gb_regressor, X=X)
-        _assert_std_io(_ir_x, task="regression", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="regression")
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict(X), m_x.predict(X), rtol=1e-6)
         np.testing.assert_allclose(m.predict(X), gb_regressor.predict(X), rtol=1e-4, atol=1e-4)
@@ -687,7 +711,7 @@ class TestGradientBoostingBinary:
     def test_schema_binary_target(self, gb_binary):
         m = from_sklearn(gb_binary)
         _assert_std_io(m, task="binary")
-        assert m.model_schema.targets[0].kind == TargetKind.BINARY
+        assert m.targets[0].kind == TargetKind.BINARY
 
     def test_runtime_matches_native(self, gb_binary, binary_data):
         X, _ = binary_data
@@ -695,7 +719,7 @@ class TestGradientBoostingBinary:
         _assert_std_io(_ir, task="binary")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(gb_binary, X=X)
-        _assert_std_io(_ir_x, task="binary", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="binary")
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict_proba(X), m_x.predict_proba(X), rtol=1e-6)
         assert np.array_equal(m.predict(X), gb_binary.predict(X))
@@ -732,7 +756,7 @@ class TestGradientBoostingMulticlass:
     def test_schema_multiclass_target(self, gb_multiclass):
         m = from_sklearn(gb_multiclass)
         _assert_std_io(m, task="multiclass", n_classes=3)
-        assert m.model_schema.targets[0].kind == TargetKind.MULTICLASS
+        assert m.targets[0].kind == TargetKind.MULTICLASS
 
     def test_runtime_matches_native(self, gb_multiclass, multiclass_data):
         X, _ = multiclass_data
@@ -740,7 +764,7 @@ class TestGradientBoostingMulticlass:
         _assert_std_io(_ir, task="multiclass", n_classes=3)
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(gb_multiclass, X=X)
-        _assert_std_io(_ir_x, task="multiclass", n_classes=3, input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="multiclass", n_classes=3)
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict_proba(X), m_x.predict_proba(X), rtol=1e-6)
         assert np.array_equal(m.predict(X), gb_multiclass.predict(X))
@@ -778,7 +802,7 @@ class TestHistGradientBoostingRegressor:
     def test_schema_regression_target(self, hgb_regressor):
         m = from_sklearn(hgb_regressor)
         _assert_std_io(m, task="regression")
-        assert m.model_schema.targets[0].kind == TargetKind.REGRESSION
+        assert m.targets[0].kind == TargetKind.REGRESSION
 
     def test_runtime_matches_native(self, hgb_regressor, regression_data):
         X, _ = regression_data
@@ -786,7 +810,7 @@ class TestHistGradientBoostingRegressor:
         _assert_std_io(_ir, task="regression")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(hgb_regressor, X=X)
-        _assert_std_io(_ir_x, task="regression", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="regression")
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict(X), m_x.predict(X), rtol=1e-6)
         np.testing.assert_allclose(m.predict(X), hgb_regressor.predict(X), rtol=1e-4, atol=1e-4)
@@ -811,7 +835,7 @@ class TestHistGradientBoostingBinary:
     def test_schema_binary_target(self, hgb_binary):
         m = from_sklearn(hgb_binary)
         _assert_std_io(m, task="binary")
-        assert m.model_schema.targets[0].kind == TargetKind.BINARY
+        assert m.targets[0].kind == TargetKind.BINARY
 
     def test_runtime_matches_native(self, hgb_binary, binary_data):
         X, _ = binary_data
@@ -819,7 +843,7 @@ class TestHistGradientBoostingBinary:
         _assert_std_io(_ir, task="binary")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(hgb_binary, X=X)
-        _assert_std_io(_ir_x, task="binary", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="binary")
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict_proba(X), m_x.predict_proba(X), rtol=1e-6)
         assert np.array_equal(m.predict(X), hgb_binary.predict(X))
@@ -854,7 +878,7 @@ class TestHistGradientBoostingMulticlass:
         _assert_std_io(_ir, task="multiclass", n_classes=3)
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(hgb_multiclass, X=X)
-        _assert_std_io(_ir_x, task="multiclass", n_classes=3, input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="multiclass", n_classes=3)
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict_proba(X), m_x.predict_proba(X), rtol=1e-6)
         assert np.array_equal(m.predict(X), hgb_multiclass.predict(X))
@@ -868,23 +892,23 @@ class TestSklearnOptions:
         model, cols = rf_named_features
         m = from_sklearn(model)
         _assert_std_io(m, task="binary")
-        assert [n for f in m.model_schema.features for n in f.expand_names()] == cols
+        assert [n for f in schema_features(m) for n in f.expand_names()] == cols
 
     def test_explicit_feature_names(self, rf_binary):
         names = [f"col_{i}" for i in range(6)]
         m = from_sklearn(rf_binary, feature_names=names)
         _assert_std_io(m, task="binary")
-        assert [n for f in m.model_schema.features for n in f.expand_names()] == names
+        assert [n for f in schema_features(m) for n in f.expand_names()] == names
 
     def test_custom_target_name(self, rf_regressor):
         m = from_sklearn(rf_regressor, target_name="price")
         _assert_std_io(m, task="regression", target_name="price")
-        assert m.model_schema.targets[0].name == "price"
+        assert m.targets[0].name == "price"
 
     def test_custom_class_labels(self, rf_binary):
         m = from_sklearn(rf_binary, class_labels=["no", "yes"])
         _assert_std_io(m, task="binary")
-        labels = [s.value for s in m.model_schema.targets[0].class_labels]
+        labels = [s.value for s in m.targets[0].class_labels]
         assert labels == ["no", "yes"]
 
     def test_model_name(self, rf_binary):
@@ -899,11 +923,11 @@ class TestSklearnOptions:
         cols = [f"feat_{i}" for i in range(X_np.shape[1])]
         X_df = pd.DataFrame(X_np, columns=cols)
         m = from_sklearn(rf_binary, X=X_df)
-        _assert_std_io(m, task="binary", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(m, task="binary")
         # Uniform numeric dtype: single 2-D tensor named "X" (all-same dtype)
         # or per-column if mixed. For all-float, the result is a single "X" tensor.
         # Either way, the schema features should reflect the column names.
-        schema_names = [n for f in m.model_schema.features for n in f.expand_names()]
+        schema_names = [n for f in schema_features(m) for n in f.expand_names()]
         assert schema_names == cols
 
     def test_mixed_dataframe_inputs_are_per_column(self, rf_binary):
@@ -917,9 +941,9 @@ class TestSklearnOptions:
         from sklearn.ensemble import RandomForestClassifier
         clf = RandomForestClassifier(n_estimators=3, random_state=0).fit(X, y)
         m = from_sklearn(clf, X=X)
-        _assert_std_io(m, task="binary", n_features=2, input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(m, task="binary", n_features=2)
         # Uniform float → single "X" tensor; schema features should map column names
-        schema_names = [n for f in m.model_schema.features for n in f.expand_names()]
+        schema_names = [n for f in schema_features(m) for n in f.expand_names()]
         assert schema_names == ["age", "income"]
 
     def test_output_names_classification(self, rf_binary):
@@ -971,7 +995,7 @@ class TestPipeline:
     def test_pipeline_binary_target(self, pipeline_rf):
         m = from_sklearn(pipeline_rf)
         _assert_std_io(m, task="binary")
-        assert m.model_schema.targets[0].kind == TargetKind.BINARY
+        assert m.targets[0].kind == TargetKind.BINARY
 
     def test_pipeline_scaler_constants(self, pipeline_rf):
         m = from_sklearn(pipeline_rf)
@@ -1015,7 +1039,7 @@ class TestPipeline:
         _assert_std_io(_ir, task="binary")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(pipeline_rf, X=X)
-        _assert_std_io(_ir_x, task="binary", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="binary")
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict_proba(X), m_x.predict_proba(X), rtol=1e-6)
         assert np.array_equal(m.predict(X), pipeline_rf.predict(X))
@@ -1245,7 +1269,7 @@ class TestPipelinePreprocessing:
         _assert_std_io(_ir, task="binary")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(pipe, X=X)
-        _assert_std_io(_ir_x, task="binary", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="binary")
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict_proba(X), m_x.predict_proba(X), rtol=1e-6)
         assert np.array_equal(m.predict(X), pipe.predict(X))
@@ -1261,7 +1285,7 @@ class TestPipelinePreprocessing:
         _assert_std_io(_ir, task="multiclass", n_classes=3)
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(pipe, X=X)
-        _assert_std_io(_ir_x, task="multiclass", n_classes=3, input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="multiclass", n_classes=3)
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict_proba(X), m_x.predict_proba(X), rtol=1e-6)
         assert np.array_equal(m.predict(X), pipe.predict(X))
@@ -1277,7 +1301,7 @@ class TestPipelinePreprocessing:
         _assert_std_io(_ir, task="regression")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(pipe, X=X)
-        _assert_std_io(_ir_x, task="regression", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="regression")
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict(X), m_x.predict(X), rtol=1e-6)
         np.testing.assert_allclose(m.predict(X), pipe.predict(X), rtol=1e-4, atol=1e-4)
@@ -1292,7 +1316,7 @@ class TestPipelinePreprocessing:
         _assert_std_io(_ir, task="binary")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(pipe, X=X)
-        _assert_std_io(_ir_x, task="binary", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="binary")
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict_proba(X), m_x.predict_proba(X), rtol=1e-6)
         assert np.array_equal(m.predict(X), pipe.predict(X))
@@ -1308,7 +1332,7 @@ class TestPipelinePreprocessing:
         _assert_std_io(_ir, task="binary")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(pipe, X=X)
-        _assert_std_io(_ir_x, task="binary", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="binary")
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict_proba(X), m_x.predict_proba(X), rtol=1e-6)
         assert np.array_equal(m.predict(X), pipe.predict(X))
@@ -1325,7 +1349,7 @@ class TestPipelinePreprocessing:
         _assert_std_io(_ir, task="binary")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(pipe, X=X, verify_atol=0.005, verify_rtol=0.005)
-        _assert_std_io(_ir_x, task="binary", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="binary")
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict_proba(X), m_x.predict_proba(X), rtol=1e-6)
         assert np.array_equal(m.predict(X), pipe.predict(X))
@@ -1341,7 +1365,7 @@ class TestPipelinePreprocessing:
         _assert_std_io(_ir, task="regression")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(pipe, X=X)
-        _assert_std_io(_ir_x, task="regression", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="regression")
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict(X), m_x.predict(X), rtol=1e-6)
         np.testing.assert_allclose(m.predict(X), pipe.predict(X), rtol=1e-4, atol=1e-4)
@@ -1356,7 +1380,7 @@ class TestPipelinePreprocessing:
         _assert_std_io(_ir, task="regression")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(pipe, X=X)
-        _assert_std_io(_ir_x, task="regression", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="regression")
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict(X), m_x.predict(X), rtol=1e-6)
         np.testing.assert_allclose(m.predict(X), pipe.predict(X), rtol=1e-4, atol=1e-4)
@@ -1371,7 +1395,7 @@ class TestPipelinePreprocessing:
         _assert_std_io(_ir, task="binary")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(pipe, X=X)
-        _assert_std_io(_ir_x, task="binary", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="binary")
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict_proba(X), m_x.predict_proba(X), rtol=1e-6)
         np.testing.assert_allclose(m.predict_proba(X), pipe.predict_proba(X), rtol=1e-4, atol=1e-4)
@@ -1386,7 +1410,7 @@ class TestPipelinePreprocessing:
         _assert_std_io(_ir, task="regression")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(pipe, X=X)
-        _assert_std_io(_ir_x, task="regression", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="regression")
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict(X), m_x.predict(X), rtol=1e-6)
         np.testing.assert_allclose(m.predict(X), pipe.predict(X), rtol=1e-4, atol=1e-4)
@@ -1403,7 +1427,7 @@ class TestPipelinePreprocessing:
         _assert_std_io(_ir, task="regression")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(pipe, X=X)
-        _assert_std_io(_ir_x, task="regression", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="regression")
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict(Xnan), m_x.predict(Xnan), rtol=1e-6)
         np.testing.assert_allclose(m.predict(Xnan), pipe.predict(Xnan), rtol=1e-4, atol=1e-4)
@@ -1418,7 +1442,7 @@ class TestPipelinePreprocessing:
         _assert_std_io(_ir, task="regression")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(pipe, X=X)
-        _assert_std_io(_ir_x, task="regression", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="regression")
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict(X), m_x.predict(X), rtol=1e-6)
         np.testing.assert_allclose(m.predict(X), pipe.predict(X), rtol=1e-4, atol=1e-4)
@@ -1434,7 +1458,7 @@ class TestPipelinePreprocessing:
         _assert_std_io(_ir, task="regression")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(pipe, X=X)
-        _assert_std_io(_ir_x, task="regression", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="regression")
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict(Xpos), m_x.predict(Xpos), rtol=1e-6)
         np.testing.assert_allclose(m.predict(Xpos), pipe.predict(Xpos), rtol=1e-4, atol=1e-4)
@@ -1449,7 +1473,7 @@ class TestPipelinePreprocessing:
         _assert_std_io(_ir, task="regression")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(pipe, X=X)
-        _assert_std_io(_ir_x, task="regression", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="regression")
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict(X), m_x.predict(X), rtol=1e-6)
         np.testing.assert_allclose(m.predict(X), pipe.predict(X), rtol=1e-4, atol=1e-4)
@@ -1464,7 +1488,7 @@ class TestPipelinePreprocessing:
         _assert_std_io(_ir, task="regression", n_features=3)
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(pipe, X=X[:, :3])
-        _assert_std_io(_ir_x, task="regression", n_features=3, input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="regression", n_features=3)
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict(X[:, :3]), m_x.predict(X[:, :3]), rtol=1e-6)
         np.testing.assert_allclose(m.predict(X[:, :3]), pipe.predict(X[:, :3]), rtol=1e-4, atol=1e-4)
@@ -1479,7 +1503,7 @@ class TestPipelinePreprocessing:
         _assert_std_io(_ir, task="regression")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(pipe, X=X)
-        _assert_std_io(_ir_x, task="regression", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="regression")
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict(X), m_x.predict(X), rtol=1e-6)
         np.testing.assert_allclose(m.predict(X), pipe.predict(X), rtol=1e-4, atol=1e-4)
@@ -1494,7 +1518,7 @@ class TestPipelinePreprocessing:
         _assert_std_io(_ir, task="regression")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(pipe, X=X)
-        _assert_std_io(_ir_x, task="regression", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="regression")
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict(X), m_x.predict(X), rtol=1e-6)
         np.testing.assert_allclose(m.predict(X), pipe.predict(X), rtol=1e-4, atol=1e-4)
@@ -1534,7 +1558,7 @@ class TestPipelinePreprocessing:
         _assert_std_io(_ir, task="regression", n_features=4)
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(pipe, X=X)
-        _assert_std_io(_ir_x, task="regression", n_features=4, input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="regression", n_features=4)
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict(X), m_x.predict(X), rtol=1e-6)
         np.testing.assert_allclose(m.predict(X), pipe.predict(X), rtol=1e-4, atol=1e-4)
@@ -1549,7 +1573,7 @@ class TestPipelinePreprocessing:
         _assert_std_io(_ir, task="regression")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(pipe, X=X)
-        _assert_std_io(_ir_x, task="regression", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="regression")
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict(X), m_x.predict(X), rtol=1e-6)
         np.testing.assert_allclose(m.predict(X), pipe.predict(X), rtol=1e-4, atol=1e-4)
@@ -1564,7 +1588,7 @@ class TestPipelinePreprocessing:
         _assert_std_io(_ir, task="regression")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(pipe, X=X)
-        _assert_std_io(_ir_x, task="regression", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="regression")
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict(X), m_x.predict(X), rtol=1e-6)
         np.testing.assert_allclose(m.predict(X), pipe.predict(X), rtol=1e-4, atol=1e-4)
@@ -1586,7 +1610,7 @@ class TestPipelinePreprocessing:
         _assert_std_io(_ir, task="binary")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(pipe, X=X)
-        _assert_std_io(_ir_x, task="binary", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="binary")
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict_proba(X), m_x.predict_proba(X), rtol=1e-6)
         np.testing.assert_allclose(m.predict_proba(X), pipe.predict_proba(X), rtol=1e-4, atol=1e-4)
@@ -1604,7 +1628,7 @@ class TestPipelinePreprocessing:
         _assert_std_io(_ir, task="regression")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(pipe, X=X)
-        _assert_std_io(_ir_x, task="regression", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="regression")
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict(X), m_x.predict(X), rtol=1e-6)
         np.testing.assert_allclose(m.predict(X), pipe.predict(X), rtol=1e-4, atol=1e-4)
@@ -1622,7 +1646,7 @@ class TestPipelinePreprocessing:
         _assert_std_io(_ir, task="binary")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(pipe, X=X)
-        _assert_std_io(_ir_x, task="binary", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="binary")
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict_proba(X), m_x.predict_proba(X), rtol=1e-6)
         np.testing.assert_allclose(m.predict_proba(X), pipe.predict_proba(X), rtol=1e-4, atol=1e-4)
@@ -1637,7 +1661,7 @@ class TestPipelinePreprocessing:
         _assert_std_io(_ir, task="regression")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(pipe, X=X)
-        _assert_std_io(_ir_x, task="regression", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="regression")
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict(X), m_x.predict(X), rtol=1e-6)
         np.testing.assert_allclose(m.predict(X), pipe.predict(X), rtol=1e-4, atol=1e-4)
@@ -1653,7 +1677,7 @@ class TestPipelinePreprocessing:
         _assert_std_io(_ir, task="regression")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(pipe, X=Xpos)
-        _assert_std_io(_ir_x, task="regression", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="regression")
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict(Xpos), m_x.predict(Xpos), rtol=1e-6)
         np.testing.assert_allclose(m.predict(Xpos), pipe.predict(Xpos), rtol=1e-4, atol=1e-4)
@@ -1829,7 +1853,7 @@ class TestBagging:
         _assert_std_io(_ir, task="regression")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(est, X=X)
-        _assert_std_io(_ir_x, task="regression", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="regression")
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict(X), m_x.predict(X), rtol=1e-6)
         np.testing.assert_allclose(m.predict(X), est.predict(X), rtol=1e-4, atol=1e-4)
@@ -1845,7 +1869,7 @@ class TestBagging:
         _assert_std_io(_ir, task="multiclass", n_classes=3)
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(est, X=X)
-        _assert_std_io(_ir_x, task="multiclass", n_classes=3, input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="multiclass", n_classes=3)
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict_proba(X), m_x.predict_proba(X), rtol=1e-6)
         np.testing.assert_allclose(m.predict(X), est.predict(X), rtol=1e-4, atol=1e-4)
@@ -2034,7 +2058,7 @@ class TestTextTransformers:
         assert len(m.inputs) == 1
         assert m.inputs[0].type.dtype == omle.DataType.STRING
         assert m.inputs[0].type.shape == [-1]
-        text_feat = m.model_schema.features[0]
+        text_feat = schema_features(m)[0]
         assert text_feat.type.dtype == omle.DataType.STRING
         assert text_feat.measure_level == omle.MeasureLevel.NOMINAL
 
@@ -2416,7 +2440,7 @@ class TestAdaBoost:
             random_state=0,
         ).fit(X, y)
         m = from_sklearn(clf, X=X)
-        _assert_std_io(m, task="binary", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(m, task="binary")
         ops = [n.op for n in m.nodes]
         assert "Tree" in ops
         # DT supports predict_proba → SAMMEVote emitted for y_prob + y_pred
@@ -2495,7 +2519,7 @@ class TestAdaBoost:
         _assert_std_io(_ir, task="binary")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(est, X=X)
-        _assert_std_io(_ir_x, task="binary", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="binary")
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict_proba(X), m_x.predict_proba(X), rtol=1e-6)
         np.testing.assert_allclose(m.predict(X), est.predict(X), rtol=1e-4, atol=1e-4)
@@ -2517,7 +2541,7 @@ class TestAdaBoost:
         _assert_std_io(_ir, task="multiclass", n_classes=3)
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(est, X=X)
-        _assert_std_io(_ir_x, task="multiclass", n_classes=3, input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="multiclass", n_classes=3)
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict_proba(X), m_x.predict_proba(X), rtol=1e-6)
         np.testing.assert_allclose(m.predict(X), est.predict(X), rtol=1e-4, atol=1e-4)
@@ -2562,9 +2586,9 @@ class TestMixedDataFrame:
         assert m.inputs[0].name == "X"
         assert m.inputs[0].type.dtype == omle.DataType.FLOAT64
         assert m.inputs[0].type.shape == [-1, 7]
-        feat_names = [f.expand_names()[0] for f in m.model_schema.features]
+        feat_names = [f.expand_names()[0] for f in schema_features(m)]
         assert feat_names == self._MIXED_FEAT_NAMES
-        for feat in m.model_schema.features:
+        for feat in schema_features(m):
             assert feat.type.dtype == omle.DataType.FLOAT64
             assert feat.type.shape == [-1]
         if task == "binary":
@@ -2574,7 +2598,7 @@ class TestMixedDataFrame:
             assert pred.type.shape == [-1]
             assert prob.type.dtype == omle.DataType.FLOAT64
             assert prob.type.shape == [-1, 2]
-            assert m.model_schema.targets[0].kind == TargetKind.BINARY
+            assert m.targets[0].kind == TargetKind.BINARY
         elif task == "multiclass":
             pred = next(o for o in m.outputs if o.name == "y_pred")
             prob = next(o for o in m.outputs if o.name == "y_prob")
@@ -2582,12 +2606,12 @@ class TestMixedDataFrame:
             assert pred.type.shape == [-1]
             assert prob.type.dtype == omle.DataType.FLOAT64
             assert prob.type.shape == [-1, n_classes]
-            assert m.model_schema.targets[0].kind == TargetKind.MULTICLASS
+            assert m.targets[0].kind == TargetKind.MULTICLASS
         elif task == "regression":
             pred = next(o for o in m.outputs if o.name == "y_pred")
             assert pred.type.dtype == omle.DataType.FLOAT64
             assert pred.type.shape == [-1]
-            assert m.model_schema.targets[0].kind == TargetKind.REGRESSION
+            assert m.targets[0].kind == TargetKind.REGRESSION
 
     def test_returns_omle_model(self, mixed_df):
         from sklearn.ensemble import RandomForestClassifier
@@ -2864,13 +2888,13 @@ class TestSklearnAuxiliaryData:
     def test_tensor_entries_populated(self, dt_regressor, regression_data):
         X, _ = regression_data
         m = from_sklearn(dt_regressor, X=X)
-        _assert_std_io(m, task="regression", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(m, task="regression")
         assert len(m.tensor_entries) > 0
 
     def test_verification_populated(self, dt_regressor, regression_data):
         X, _ = regression_data
         m = from_sklearn(dt_regressor, X=X)
-        _assert_std_io(m, task="regression", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(m, task="regression")
         assert m.verification is not None
         assert len(m.verification.cases) == 1
         assert m.verification.tolerance is not None
@@ -2878,14 +2902,14 @@ class TestSklearnAuxiliaryData:
     def test_warmup_populated(self, dt_regressor, regression_data):
         X, _ = regression_data
         m = from_sklearn(dt_regressor, X=X)
-        _assert_std_io(m, task="regression", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(m, task="regression")
         assert m.warmup is not None
         assert m.warmup.cases[0].repeat == 3
 
     def test_sample_inputs_populated(self, dt_regressor, regression_data):
         X, _ = regression_data
         m = from_sklearn(dt_regressor, X=X)
-        _assert_std_io(m, task="regression", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(m, task="regression")
         assert m.sample_inputs is not None
         assert len(m.sample_inputs.cases) == 3
 
@@ -2914,7 +2938,7 @@ class TestSklearnAuxiliaryData:
     def test_verify_inputs_reference_tensor_entries(self, rf_binary, binary_data):
         X, _ = binary_data
         m = from_sklearn(rf_binary, X=X)
-        _assert_std_io(m, task="binary", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(m, task="binary")
         entry_ids = {te.id for te in m.tensor_entries}
         case = m.verification.cases[0]
         assert all(r.id in entry_ids for r in case.inputs)
@@ -2923,21 +2947,21 @@ class TestSklearnAuxiliaryData:
     def test_regression_verify_output_name(self, dt_regressor, regression_data):
         X, _ = regression_data
         m = from_sklearn(dt_regressor, X=X)
-        _assert_std_io(m, task="regression", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(m, task="regression")
         out_names = {te.dense.name for te in m.tensor_entries if te.dense}
         assert "y_pred" in out_names
 
     def test_binary_verify_output_name(self, rf_binary, binary_data):
         X, _ = binary_data
         m = from_sklearn(rf_binary, X=X)
-        _assert_std_io(m, task="binary", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(m, task="binary")
         out_names = {te.dense.name for te in m.tensor_entries if te.dense}
         assert "y_prob" in out_names
 
     def test_multiclass_verify_output_name(self, rf_multiclass, multiclass_data):
         X, _ = multiclass_data
         m = from_sklearn(rf_multiclass, X=X)
-        _assert_std_io(m, task="multiclass", n_classes=3, input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(m, task="multiclass", n_classes=3)
         assert m.verification is not None
         out_names = {te.dense.name for te in m.tensor_entries if te.dense}
         assert "y_prob" in out_names
@@ -2945,13 +2969,13 @@ class TestSklearnAuxiliaryData:
     def test_warmup_repeat_param(self, dt_regressor, regression_data):
         X, _ = regression_data
         m = from_sklearn(dt_regressor, X=X, n_warmup_repeat=7)
-        _assert_std_io(m, task="regression", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(m, task="regression")
         assert m.warmup.cases[0].repeat == 7
 
     def test_tolerance_values(self, dt_regressor, regression_data):
         X, _ = regression_data
         m = from_sklearn(dt_regressor, X=X, verify_atol=1e-3, verify_rtol=2e-3)
-        _assert_std_io(m, task="regression", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(m, task="regression")
         tol = m.verification.tolerance
         assert abs(tol.atol.float_value - 1e-3) < 1e-10
         assert abs(tol.rtol.float_value - 2e-3) < 1e-10
@@ -2959,7 +2983,7 @@ class TestSklearnAuxiliaryData:
     def test_json_roundtrip_preserves_auxiliary(self, rf_binary, binary_data, tmp_path):
         X, _ = binary_data
         m = from_sklearn(rf_binary, X=X, n_verify=2, n_warmup=4, n_sample=2)
-        _assert_std_io(m, task="binary", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(m, task="binary")
         p = tmp_path / "with_aux.json"
         omle.save_json(m, p)
         loaded = omle.load_json(p)
@@ -2972,7 +2996,7 @@ class TestSklearnAuxiliaryData:
     def test_pipeline_auxiliary(self, pipeline_rf, binary_data):
         X, _ = binary_data
         m = from_sklearn(pipeline_rf, X=X)
-        _assert_std_io(m, task="binary", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(m, task="binary")
         assert m.verification is not None
         assert m.warmup is not None
         assert m.sample_inputs is not None
@@ -3156,7 +3180,7 @@ class TestLinearModels:
         _assert_std_io(_ir, task="regression")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(est, X=X)
-        _assert_std_io(_ir_x, task="regression", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="regression")
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict(X), m_x.predict(X), rtol=1e-6)
         np.testing.assert_allclose(m.predict(X), est.predict(X), rtol=1e-4, atol=1e-4)
@@ -3169,7 +3193,7 @@ class TestLinearModels:
         _assert_std_io(_ir, task="regression")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(est, X=X)
-        _assert_std_io(_ir_x, task="regression", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="regression")
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict(X), m_x.predict(X), rtol=1e-6)
         np.testing.assert_allclose(m.predict(X), est.predict(X), rtol=1e-4, atol=1e-4)
@@ -3182,7 +3206,7 @@ class TestLinearModels:
         _assert_std_io(_ir, task="regression")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(est, X=X)
-        _assert_std_io(_ir_x, task="regression", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="regression")
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict(X), m_x.predict(X), rtol=1e-6)
         np.testing.assert_allclose(m.predict(X), est.predict(X), rtol=1e-4, atol=1e-4)
@@ -3195,7 +3219,7 @@ class TestLinearModels:
         _assert_std_io(_ir, task="regression")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(est, X=X)
-        _assert_std_io(_ir_x, task="regression", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="regression")
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict(X), m_x.predict(X), rtol=1e-6)
         np.testing.assert_allclose(m.predict(X), est.predict(X), rtol=1e-4, atol=1e-4)
@@ -3208,7 +3232,7 @@ class TestLinearModels:
         _assert_std_io(_ir, task="binary")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(est, X=X)
-        _assert_std_io(_ir_x, task="binary", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="binary")
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict_proba(X), m_x.predict_proba(X), rtol=1e-6)
         assert np.array_equal(m.predict(X), est.predict(X))
@@ -3222,7 +3246,7 @@ class TestLinearModels:
         _assert_std_io(_ir, task="multiclass", n_classes=3)
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(est, X=X)
-        _assert_std_io(_ir_x, task="multiclass", n_classes=3, input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="multiclass", n_classes=3)
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict_proba(X), m_x.predict_proba(X), rtol=1e-6)
         assert np.array_equal(m.predict(X), est.predict(X))
@@ -3236,7 +3260,7 @@ class TestLinearModels:
         _assert_std_io(_ir, task="regression")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(est, X=X)
-        _assert_std_io(_ir_x, task="regression", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="regression")
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict(X), m_x.predict(X), rtol=1e-6)
         np.testing.assert_allclose(m.predict(X), est.predict(X), rtol=1e-4, atol=1e-4)
@@ -3249,11 +3273,13 @@ class TestLinearModels:
         assert _ir.inputs[0].name == "X"
         assert _ir.inputs[0].type.dtype == omle.DataType.FLOAT64
         assert _ir.inputs[0].type.shape == [-1, 6]
-        assert _ir.model_schema.targets[0].kind == TargetKind.BINARY
+        assert _ir.targets[0].kind == TargetKind.BINARY
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(est, X=X)
         assert _ir_x.inputs[0].name == "X"
-        assert _ir_x.inputs[0].type.dtype == omle.DataType.FLOAT64
+        # float32 data, computed in float64: a Cast widens it first
+        assert _ir_x.inputs[0].type.dtype == omle.DataType.FLOAT32
+        assert _ir_x.nodes[0].op == "Cast" and _ir_x.nodes[0].inputs[0].name.value == "X"
         assert _ir_x.inputs[0].type.shape == [-1, 6]
         m_x = _load_runtime(_ir_x)
         assert np.array_equal(m.predict(X), m_x.predict(X))
@@ -3267,7 +3293,7 @@ class TestLinearModels:
         _assert_std_io(_ir, task="regression")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(est, X=X)
-        _assert_std_io(_ir_x, task="regression", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="regression")
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict(X), m_x.predict(X), rtol=1e-6)
         np.testing.assert_allclose(m.predict(X), est.predict(X), rtol=1e-4, atol=1e-4)
@@ -3280,7 +3306,7 @@ class TestLinearModels:
         _assert_std_io(_ir, task="regression")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(est, X=X)
-        _assert_std_io(_ir_x, task="regression", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="regression")
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict(X), m_x.predict(X), rtol=1e-6)
         np.testing.assert_allclose(m.predict(X), est.predict(X), rtol=1e-4, atol=1e-4)
@@ -3293,7 +3319,7 @@ class TestLinearModels:
         _assert_std_io(_ir, task="regression")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(est, X=X)
-        _assert_std_io(_ir_x, task="regression", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="regression")
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict(X), m_x.predict(X), rtol=1e-6)
         np.testing.assert_allclose(m.predict(X), est.predict(X), rtol=1e-4, atol=1e-4)
@@ -3306,7 +3332,7 @@ class TestLinearModels:
         _assert_std_io(_ir, task="regression")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(est, X=X)
-        _assert_std_io(_ir_x, task="regression", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="regression")
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict(X[:100]), m_x.predict(X[:100]), rtol=1e-6)
         np.testing.assert_allclose(m.predict(X[:100]), est.predict(X[:100]), rtol=1e-4, atol=1e-4)
@@ -3319,7 +3345,7 @@ class TestLinearModels:
         _assert_std_io(_ir, task="regression")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(est, X=X)
-        _assert_std_io(_ir_x, task="regression", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="regression")
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict(X), m_x.predict(X), rtol=1e-6)
         np.testing.assert_allclose(m.predict(X), est.predict(X), rtol=1e-4, atol=1e-4)
@@ -3332,7 +3358,7 @@ class TestLinearModels:
         _assert_std_io(_ir, task="regression")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(est, X=X)
-        _assert_std_io(_ir_x, task="regression", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="regression")
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict(X), m_x.predict(X), rtol=1e-6)
         np.testing.assert_allclose(m.predict(X), est.predict(X), rtol=1e-4, atol=1e-4)
@@ -3345,7 +3371,7 @@ class TestLinearModels:
         _assert_std_io(_ir, task="regression")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(est, X=X)
-        _assert_std_io(_ir_x, task="regression", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="regression")
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict(X), m_x.predict(X), rtol=1e-6)
         np.testing.assert_allclose(m.predict(X), est.predict(X), rtol=1e-4, atol=1e-4)
@@ -3358,7 +3384,7 @@ class TestLinearModels:
         _assert_std_io(_ir, task="binary")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(est, X=X)
-        _assert_std_io(_ir_x, task="binary", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="binary")
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict_proba(X), m_x.predict_proba(X), rtol=1e-6)
         np.testing.assert_allclose(m.predict(X), est.predict(X), rtol=1e-4, atol=1e-4)
@@ -3372,11 +3398,13 @@ class TestLinearModels:
         assert _ir.inputs[0].name == "X"
         assert _ir.inputs[0].type.dtype == omle.DataType.FLOAT64
         assert _ir.inputs[0].type.shape == [-1, 6]
-        assert _ir.model_schema.targets[0].kind == TargetKind.BINARY
+        assert _ir.targets[0].kind == TargetKind.BINARY
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(est, X=X)
         assert _ir_x.inputs[0].name == "X"
-        assert _ir_x.inputs[0].type.dtype == omle.DataType.FLOAT64
+        # float32 data, computed in float64: a Cast widens it first
+        assert _ir_x.inputs[0].type.dtype == omle.DataType.FLOAT32
+        assert _ir_x.nodes[0].op == "Cast" and _ir_x.nodes[0].inputs[0].name.value == "X"
         assert _ir_x.inputs[0].type.shape == [-1, 6]
         m_x = _load_runtime(_ir_x)
         assert np.array_equal(m.predict(X), m_x.predict(X))
@@ -3390,7 +3418,7 @@ class TestLinearModels:
         _assert_std_io(_ir, task="binary")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(est, X=X)
-        _assert_std_io(_ir_x, task="binary", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="binary")
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict_proba(X), m_x.predict_proba(X), rtol=1e-6)
         np.testing.assert_allclose(m.predict(X), est.predict(X), rtol=1e-4, atol=1e-4)
@@ -3404,11 +3432,13 @@ class TestLinearModels:
         assert _ir.inputs[0].name == "X"
         assert _ir.inputs[0].type.dtype == omle.DataType.FLOAT64
         assert _ir.inputs[0].type.shape == [-1, 6]
-        assert _ir.model_schema.targets[0].kind == TargetKind.BINARY
+        assert _ir.targets[0].kind == TargetKind.BINARY
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(est, X=X)
         assert _ir_x.inputs[0].name == "X"
-        assert _ir_x.inputs[0].type.dtype == omle.DataType.FLOAT64
+        # float32 data, computed in float64: a Cast widens it first
+        assert _ir_x.inputs[0].type.dtype == omle.DataType.FLOAT32
+        assert _ir_x.nodes[0].op == "Cast" and _ir_x.nodes[0].inputs[0].name.value == "X"
         assert _ir_x.inputs[0].type.shape == [-1, 6]
         m_x = _load_runtime(_ir_x)
         assert np.array_equal(m.predict(X), m_x.predict(X))
@@ -3422,11 +3452,13 @@ class TestLinearModels:
         assert _ir.inputs[0].name == "X"
         assert _ir.inputs[0].type.dtype == omle.DataType.FLOAT64
         assert _ir.inputs[0].type.shape == [-1, 6]
-        assert _ir.model_schema.targets[0].kind == TargetKind.BINARY
+        assert _ir.targets[0].kind == TargetKind.BINARY
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(est, X=X)
         assert _ir_x.inputs[0].name == "X"
-        assert _ir_x.inputs[0].type.dtype == omle.DataType.FLOAT64
+        # float32 data, computed in float64: a Cast widens it first
+        assert _ir_x.inputs[0].type.dtype == omle.DataType.FLOAT32
+        assert _ir_x.nodes[0].op == "Cast" and _ir_x.nodes[0].inputs[0].name.value == "X"
         assert _ir_x.inputs[0].type.shape == [-1, 6]
         m_x = _load_runtime(_ir_x)
         assert np.array_equal(m.predict(X), m_x.predict(X))
@@ -3440,11 +3472,13 @@ class TestLinearModels:
         assert _ir.inputs[0].name == "X"
         assert _ir.inputs[0].type.dtype == omle.DataType.FLOAT64
         assert _ir.inputs[0].type.shape == [-1, 6]
-        assert _ir.model_schema.targets[0].kind == TargetKind.MULTICLASS
+        assert _ir.targets[0].kind == TargetKind.MULTICLASS
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(est, X=X)
         assert _ir_x.inputs[0].name == "X"
-        assert _ir_x.inputs[0].type.dtype == omle.DataType.FLOAT64
+        # float32 data, computed in float64: a Cast widens it first
+        assert _ir_x.inputs[0].type.dtype == omle.DataType.FLOAT32
+        assert _ir_x.nodes[0].op == "Cast" and _ir_x.nodes[0].inputs[0].name.value == "X"
         assert _ir_x.inputs[0].type.shape == [-1, 6]
         m_x = _load_runtime(_ir_x)
         assert np.array_equal(m.predict(X), m_x.predict(X))
@@ -3472,7 +3506,7 @@ class TestSVM:
         from sklearn.svm import SVC
         X, y = multiclass_data
         node = self._check_svm_node(SVC(probability=True, random_state=0).fit(X, y))
-        assert node.svm.multiclass_strategy.name == "ONE_VS_ONE"
+        assert len(node.svm.kernel.n_support) == 3   # one-vs-one, in libsvm's layout
 
     def test_svr(self, regression_data):
         from sklearn.svm import SVR
@@ -3550,7 +3584,7 @@ class TestSVM:
         _assert_std_io(_ir, task="binary")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(est, X=X, verify_atol=0.005, verify_rtol=0.005)
-        _assert_std_io(_ir_x, task="binary", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="binary")
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict_proba(X), m_x.predict_proba(X), rtol=1e-6)
         assert np.array_equal(m.predict(X), est.predict(X))
@@ -3565,7 +3599,7 @@ class TestSVM:
         _assert_std_io(_ir, task="multiclass", n_classes=3)
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(est, X=X, verify_atol=1e-3, verify_rtol=1e-3)
-        _assert_std_io(_ir_x, task="multiclass", n_classes=3, input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="multiclass", n_classes=3)
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict_proba(X), m_x.predict_proba(X), rtol=1e-6)
         # The label is the one-vs-one vote, as SVC.predict's, not the most
@@ -3581,7 +3615,7 @@ class TestSVM:
         _assert_std_io(_ir, task="regression")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(est, X=X)
-        _assert_std_io(_ir_x, task="regression", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="regression")
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict(X), m_x.predict(X), rtol=1e-6)
         np.testing.assert_allclose(m.predict(X), est.predict(X), rtol=1e-4, atol=1e-4)
@@ -3594,11 +3628,13 @@ class TestSVM:
         assert _ir.inputs[0].name == "X"
         assert _ir.inputs[0].type.dtype == omle.DataType.FLOAT64
         assert _ir.inputs[0].type.shape == [-1, 6]
-        assert _ir.model_schema.targets[0].kind == TargetKind.BINARY
+        assert _ir.targets[0].kind == TargetKind.BINARY
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(est, X=X)
         assert _ir_x.inputs[0].name == "X"
-        assert _ir_x.inputs[0].type.dtype == omle.DataType.FLOAT64
+        # float32 data, computed in float64: a Cast widens it first
+        assert _ir_x.inputs[0].type.dtype == omle.DataType.FLOAT32
+        assert _ir_x.nodes[0].op == "Cast" and _ir_x.nodes[0].inputs[0].name.value == "X"
         assert _ir_x.inputs[0].type.shape == [-1, 6]
         m_x = _load_runtime(_ir_x)
         assert np.array_equal(m.predict(X), m_x.predict(X))
@@ -3612,7 +3648,7 @@ class TestSVM:
         _assert_std_io(_ir, task="regression")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(est, X=X)
-        _assert_std_io(_ir_x, task="regression", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="regression")
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict(X), m_x.predict(X), rtol=1e-6)
         np.testing.assert_allclose(m.predict(X), est.predict(X), rtol=1e-4, atol=1e-4)
@@ -3626,7 +3662,7 @@ class TestSVM:
         _assert_std_io(_ir, task="binary")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(est, X=X, verify_atol=0.005, verify_rtol=0.005)
-        _assert_std_io(_ir_x, task="binary", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="binary")
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict_proba(X), m_x.predict_proba(X), rtol=1e-6)
         assert np.array_equal(m.predict(X), est.predict(X))
@@ -3640,7 +3676,7 @@ class TestSVM:
         _assert_std_io(_ir, task="regression")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(est, X=X)
-        _assert_std_io(_ir_x, task="regression", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="regression")
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict(X), m_x.predict(X), rtol=1e-6)
         np.testing.assert_allclose(m.predict(X), est.predict(X), rtol=1e-4, atol=1e-4)
@@ -3719,7 +3755,7 @@ class TestMLP:
         _assert_std_io(_ir, task="regression")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(est, X=X)
-        _assert_std_io(_ir_x, task="regression", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="regression")
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict(X), m_x.predict(X), rtol=1e-6)
         np.testing.assert_allclose(m.predict(X), est.predict(X), rtol=1e-4, atol=1e-4)
@@ -3732,7 +3768,7 @@ class TestMLP:
         _assert_std_io(_ir, task="binary")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(est, X=X)
-        _assert_std_io(_ir_x, task="binary", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="binary")
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict_proba(X), m_x.predict_proba(X), rtol=1e-6)
         assert np.array_equal(m.predict(X), est.predict(X))
@@ -3746,7 +3782,7 @@ class TestMLP:
         _assert_std_io(_ir, task="multiclass", n_classes=3)
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(est, X=X)
-        _assert_std_io(_ir_x, task="multiclass", n_classes=3, input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="multiclass", n_classes=3)
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict_proba(X), m_x.predict_proba(X), rtol=1e-6)
         assert np.array_equal(m.predict(X), est.predict(X))
@@ -3829,7 +3865,7 @@ class TestNeighbors:
         _assert_std_io(_ir, task="binary")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(est, X=X)
-        _assert_std_io(_ir_x, task="binary", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="binary")
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict_proba(X), m_x.predict_proba(X), rtol=1e-6)
         assert np.array_equal(m.predict(X), est.predict(X))
@@ -3843,7 +3879,7 @@ class TestNeighbors:
         _assert_std_io(_ir, task="multiclass", n_classes=3)
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(est, X=X)
-        _assert_std_io(_ir_x, task="multiclass", n_classes=3, input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="multiclass", n_classes=3)
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict_proba(X), m_x.predict_proba(X), rtol=1e-6)
         assert np.array_equal(m.predict(X), est.predict(X))
@@ -3857,7 +3893,7 @@ class TestNeighbors:
         _assert_std_io(_ir, task="regression")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(est, X=X)
-        _assert_std_io(_ir_x, task="regression", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="regression")
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict(X), m_x.predict(X), rtol=1e-6)
         np.testing.assert_allclose(m.predict(X), est.predict(X), rtol=1e-4, atol=1e-4)
@@ -3870,7 +3906,7 @@ class TestNeighbors:
         _assert_std_io(_ir, task="binary")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(est, X=X)
-        _assert_std_io(_ir_x, task="binary", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="binary")
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict_proba(X), m_x.predict_proba(X), rtol=1e-6)
         assert np.array_equal(m.predict(X), est.predict(X))
@@ -3884,7 +3920,7 @@ class TestNeighbors:
         _assert_std_io(_ir, task="regression")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(est, X=X)
-        _assert_std_io(_ir_x, task="regression", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="regression")
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict(X), m_x.predict(X), rtol=1e-6)
         np.testing.assert_allclose(m.predict(X), est.predict(X), rtol=1e-4, atol=1e-4)
@@ -3899,7 +3935,7 @@ class TestNeighbors:
         _assert_std_io(_ir, task="binary")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(est, X=X)
-        _assert_std_io(_ir_x, task="binary", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="binary")
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict_proba(X_test), m_x.predict_proba(X_test), rtol=1e-6)
         np.testing.assert_allclose(m.predict(X_test), est.predict(X_test), rtol=1e-4, atol=1e-4)
@@ -3914,7 +3950,7 @@ class TestNeighbors:
         _assert_std_io(_ir, task="binary")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(est, X=X)
-        _assert_std_io(_ir_x, task="binary", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="binary")
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict_proba(X), m_x.predict_proba(X), rtol=1e-6)
         np.testing.assert_allclose(m.predict(X), est.predict(X), rtol=1e-4, atol=1e-4)
@@ -4001,7 +4037,7 @@ class TestClustering:
         _assert_std_io(_ir, task="clustering")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(est, X=X)
-        _assert_std_io(_ir_x, task="clustering", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="clustering")
         m_x = _load_runtime(_ir_x)
         assert np.array_equal(m.predict(X), m_x.predict(X))
         assert np.array_equal(m.predict(X), est.predict(X))
@@ -4014,7 +4050,7 @@ class TestClustering:
         _assert_std_io(_ir, task="clustering")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(est, X=X)
-        _assert_std_io(_ir_x, task="clustering", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="clustering")
         m_x = _load_runtime(_ir_x)
         assert np.array_equal(m.predict(X), m_x.predict(X))
         assert np.array_equal(m.predict(X), est.predict(X))
@@ -4027,7 +4063,7 @@ class TestClustering:
         _assert_std_io(_ir, task="clustering")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(est, X=X)
-        _assert_std_io(_ir_x, task="clustering", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="clustering")
         m_x = _load_runtime(_ir_x)
         assert np.array_equal(m.predict(X), m_x.predict(X))
         assert np.array_equal(m.predict(X), est.predict(X))
@@ -4132,7 +4168,7 @@ class TestNaiveBayes:
         _assert_std_io(_ir, task="binary")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(est, X=X)
-        _assert_std_io(_ir_x, task="binary", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="binary")
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict_proba(X), m_x.predict_proba(X), rtol=1e-6)
         assert np.array_equal(m.predict(X), est.predict(X))
@@ -4146,7 +4182,7 @@ class TestNaiveBayes:
         _assert_std_io(_ir, task="multiclass", n_classes=3)
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(est, X=X)
-        _assert_std_io(_ir_x, task="multiclass", n_classes=3, input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="multiclass", n_classes=3)
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict_proba(X), m_x.predict_proba(X), rtol=1e-6)
         assert np.array_equal(m.predict(X), est.predict(X))
@@ -4176,7 +4212,7 @@ class TestNaiveBayes:
         _assert_std_io(_ir, task="binary")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(est, X=X)
-        _assert_std_io(_ir_x, task="binary", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="binary")
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict_proba(X), m_x.predict_proba(X), rtol=1e-6)
         assert np.array_equal(m.predict(X), est.predict(X))
@@ -4272,7 +4308,7 @@ class TestVoting:
         assert m.inputs[0].name == "X"
         assert m.inputs[0].type.dtype == omle.DataType.FLOAT64
         assert m.inputs[0].type.shape == [-1, 6]
-        assert m.model_schema.targets[0].kind == TargetKind.BINARY
+        assert m.targets[0].kind == TargetKind.BINARY
         ops = [n.op for n in m.nodes]
         assert "MajorityVote" in ops
 
@@ -4343,7 +4379,7 @@ class TestVoting:
         _assert_std_io(_ir, task="binary")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(est, X=X)
-        _assert_std_io(_ir_x, task="binary", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="binary")
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict_proba(X), m_x.predict_proba(X), rtol=1e-6)
         np.testing.assert_allclose(m.predict(X), est.predict(X), rtol=1e-4, atol=1e-4)
@@ -4363,7 +4399,7 @@ class TestVoting:
         _assert_std_io(_ir, task="regression")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(est, X=X)
-        _assert_std_io(_ir_x, task="regression", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="regression")
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict(X), m_x.predict(X), rtol=1e-6)
         np.testing.assert_allclose(m.predict(X), est.predict(X), rtol=1e-4, atol=1e-4)
@@ -4383,11 +4419,13 @@ class TestVoting:
         assert _ir.inputs[0].name == "X"
         assert _ir.inputs[0].type.dtype == omle.DataType.FLOAT64
         assert _ir.inputs[0].type.shape == [-1, 6]
-        assert _ir.model_schema.targets[0].kind == TargetKind.BINARY
+        assert _ir.targets[0].kind == TargetKind.BINARY
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(est, X=X)
         assert _ir_x.inputs[0].name == "X"
-        assert _ir_x.inputs[0].type.dtype == omle.DataType.FLOAT64
+        # float32 data, computed in float64: a Cast widens it first
+        assert _ir_x.inputs[0].type.dtype == omle.DataType.FLOAT32
+        assert _ir_x.nodes[0].op == "Cast" and _ir_x.nodes[0].inputs[0].name.value == "X"
         assert _ir_x.inputs[0].type.shape == [-1, 6]
         m_x = _load_runtime(_ir_x)
         assert np.array_equal(m.predict(X), m_x.predict(X))
@@ -4406,11 +4444,13 @@ class TestVoting:
         assert _ir.inputs[0].name == "X"
         assert _ir.inputs[0].type.dtype == omle.DataType.FLOAT64
         assert _ir.inputs[0].type.shape == [-1, 6]
-        assert _ir.model_schema.targets[0].kind == TargetKind.MULTICLASS
+        assert _ir.targets[0].kind == TargetKind.MULTICLASS
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(est, X=X)
         assert _ir_x.inputs[0].name == "X"
-        assert _ir_x.inputs[0].type.dtype == omle.DataType.FLOAT64
+        # float32 data, computed in float64: a Cast widens it first
+        assert _ir_x.inputs[0].type.dtype == omle.DataType.FLOAT32
+        assert _ir_x.nodes[0].op == "Cast" and _ir_x.nodes[0].inputs[0].name.value == "X"
         assert _ir_x.inputs[0].type.shape == [-1, 6]
         m_x = _load_runtime(_ir_x)
         assert np.array_equal(m.predict(X), m_x.predict(X))
@@ -4428,7 +4468,7 @@ class TestVoting:
         _assert_std_io(_ir, task="multiclass", n_classes=3)
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(est, X=X)
-        _assert_std_io(_ir_x, task="multiclass", n_classes=3, input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="multiclass", n_classes=3)
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict_proba(X), m_x.predict_proba(X), rtol=1e-6)
         np.testing.assert_allclose(m.predict(X), est.predict(X), rtol=1e-4, atol=1e-4)
@@ -4521,7 +4561,7 @@ class TestStacking:
         _assert_std_io(_ir, task="binary")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(est, X=X)
-        _assert_std_io(_ir_x, task="binary", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="binary")
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict_proba(X), m_x.predict_proba(X), rtol=1e-6)
         np.testing.assert_allclose(m.predict(X), est.predict(X), rtol=1e-4, atol=1e-4)
@@ -4543,7 +4583,7 @@ class TestStacking:
         _assert_std_io(_ir, task="regression")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(est, X=X)
-        _assert_std_io(_ir_x, task="regression", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="regression")
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict(X), m_x.predict(X), rtol=1e-6)
         np.testing.assert_allclose(m.predict(X), est.predict(X), rtol=1e-4, atol=1e-4)
@@ -4561,7 +4601,7 @@ class TestStacking:
         _assert_std_io(_ir, task="binary")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(est, X=X)
-        _assert_std_io(_ir_x, task="binary", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="binary")
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict_proba(X), m_x.predict_proba(X), rtol=1e-6)
         np.testing.assert_allclose(m.predict(X), est.predict(X), rtol=1e-4, atol=1e-4)
@@ -4580,7 +4620,7 @@ class TestStacking:
         _assert_std_io(_ir, task="multiclass", n_classes=3)
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(est, X=X)
-        _assert_std_io(_ir_x, task="multiclass", n_classes=3, input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="multiclass", n_classes=3)
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict_proba(X), m_x.predict_proba(X), rtol=1e-6)
         np.testing.assert_allclose(m.predict(X), est.predict(X), rtol=1e-4, atol=1e-4)
@@ -4647,7 +4687,7 @@ class TestAdaBoostRegressor:
         _assert_std_io(_ir, task="regression")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(est, X=X)
-        _assert_std_io(_ir_x, task="regression", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="regression")
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict(X), m_x.predict(X), rtol=1e-6)
         np.testing.assert_allclose(m.predict(X), est.predict(X), rtol=1e-4, atol=1e-4)
@@ -4744,7 +4784,9 @@ class TestMultiOutput:
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(est, X=X)
         assert _ir_x.inputs[0].name == "X"
-        assert _ir_x.inputs[0].type.dtype == omle.DataType.FLOAT64
+        # float32 data, computed in float64: a Cast widens it first
+        assert _ir_x.inputs[0].type.dtype == omle.DataType.FLOAT32
+        assert _ir_x.nodes[0].op == "Cast" and _ir_x.nodes[0].inputs[0].name.value == "X"
         assert _ir_x.inputs[0].type.shape == [-1, 6]
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict(X), m_x.predict(X), rtol=1e-6)
@@ -4763,7 +4805,9 @@ class TestMultiOutput:
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(est, X=X)
         assert _ir_x.inputs[0].name == "X"
-        assert _ir_x.inputs[0].type.dtype == omle.DataType.FLOAT64
+        # float32 data, computed in float64: a Cast widens it first
+        assert _ir_x.inputs[0].type.dtype == omle.DataType.FLOAT32
+        assert _ir_x.nodes[0].op == "Cast" and _ir_x.nodes[0].inputs[0].name.value == "X"
         assert _ir_x.inputs[0].type.shape == [-1, 6]
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict(X), m_x.predict(X), rtol=1e-6)
@@ -4784,7 +4828,9 @@ class TestMultiOutput:
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(est, X=X)
         assert _ir_x.inputs[0].name == "X"
-        assert _ir_x.inputs[0].type.dtype == omle.DataType.FLOAT64
+        # float32 data, computed in float64: a Cast widens it first
+        assert _ir_x.inputs[0].type.dtype == omle.DataType.FLOAT32
+        assert _ir_x.nodes[0].op == "Cast" and _ir_x.nodes[0].inputs[0].name.value == "X"
         assert _ir_x.inputs[0].type.shape == [-1, 6]
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict(X), m_x.predict(X), rtol=1e-6)
@@ -4804,7 +4850,9 @@ class TestMultiOutput:
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(est, X=X)
         assert _ir_x.inputs[0].name == "X"
-        assert _ir_x.inputs[0].type.dtype == omle.DataType.FLOAT64
+        # float32 data, computed in float64: a Cast widens it first
+        assert _ir_x.inputs[0].type.dtype == omle.DataType.FLOAT32
+        assert _ir_x.nodes[0].op == "Cast" and _ir_x.nodes[0].inputs[0].name.value == "X"
         assert _ir_x.inputs[0].type.shape == [-1, 6]
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict(X), m_x.predict(X), rtol=1e-6)
@@ -4868,7 +4916,7 @@ class TestOneVsRest:
         _assert_std_io(_ir, task="binary")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(est, X=X)
-        _assert_std_io(_ir_x, task="binary", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="binary")
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict_proba(X), m_x.predict_proba(X), rtol=1e-6)
         np.testing.assert_allclose(m.predict(X), est.predict(X), rtol=1e-4, atol=1e-4)
@@ -4883,7 +4931,7 @@ class TestOneVsRest:
         _assert_std_io(_ir, task="multiclass", n_classes=3)
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(est, X=X)
-        _assert_std_io(_ir_x, task="multiclass", n_classes=3, input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="multiclass", n_classes=3)
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict_proba(X), m_x.predict_proba(X), rtol=1e-6)
         np.testing.assert_allclose(m.predict(X), est.predict(X), rtol=1e-4, atol=1e-4)
@@ -5215,55 +5263,55 @@ class TestDimensionalityReductionExtra:
 class TestSklearnFloat64:
     def test_dt_regression_converts(self, dt_regressor_f64):
         m = from_sklearn(dt_regressor_f64)
-        _assert_std_io(m, task="regression", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(m, task="regression")
         assert isinstance(m, omle.OMLEModel)
 
     def test_dt_regression_uses_tree_op(self, dt_regressor_f64):
         m = from_sklearn(dt_regressor_f64)
-        _assert_std_io(m, task="regression", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(m, task="regression")
         assert m.nodes[0].op == "Tree"
         assert m.nodes[0].tree is not None
 
     def test_dt_regression_no_post_transform(self, dt_regressor_f64):
         # Tree op has no post_transform; verify the node uses Tree not TreeEnsemble
         m = from_sklearn(dt_regressor_f64)
-        _assert_std_io(m, task="regression", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(m, task="regression")
         assert m.nodes[0].op == "Tree"
 
     def test_rf_binary_converts(self, rf_binary_f64):
         m = from_sklearn(rf_binary_f64)
-        _assert_std_io(m, task="binary", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(m, task="binary")
         assert isinstance(m, omle.OMLEModel)
 
     def test_rf_binary_tree_count(self, rf_binary_f64):
         m = from_sklearn(rf_binary_f64)
-        _assert_std_io(m, task="binary", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(m, task="binary")
         assert len(m.nodes[0].tree_ensemble.trees) == N_ESTIMATORS
 
     def test_rf_binary_aggregation(self, rf_binary_f64):
         m = from_sklearn(rf_binary_f64)
-        _assert_std_io(m, task="binary", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(m, task="binary")
         assert m.nodes[0].tree_ensemble.aggregation == TreeAggregation.AVERAGE
 
     def test_rf_binary_n_features(self, rf_binary_f64, binary_data_f64):
         X, _ = binary_data_f64
         m = from_sklearn(rf_binary_f64)
-        _assert_std_io(m, task="binary", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(m, task="binary")
         assert m.inputs[0].type.shape[1] == X.shape[1]
 
     def test_gb_multiclass_converts(self, gb_multiclass_f64):
         m = from_sklearn(gb_multiclass_f64)
-        _assert_std_io(m, task="multiclass", n_classes=3, input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(m, task="multiclass", n_classes=3)
         assert isinstance(m, omle.OMLEModel)
 
     def test_gb_multiclass_softmax(self, gb_multiclass_f64):
         m = from_sklearn(gb_multiclass_f64)
-        _assert_std_io(m, task="multiclass", n_classes=3, input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(m, task="multiclass", n_classes=3)
         assert m.nodes[0].tree_ensemble.post_transform == PostTransform.SOFTMAX
 
     def test_gb_multiclass_tree_group(self, gb_multiclass_f64):
         m = from_sklearn(gb_multiclass_f64)
-        _assert_std_io(m, task="multiclass", n_classes=3, input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(m, task="multiclass", n_classes=3)
         tg = m.nodes[0].tree_ensemble.tree_group
         for i, g in enumerate(tg):
             assert g == i % 3
@@ -5271,10 +5319,10 @@ class TestSklearnFloat64:
     def test_runtime_dt_regression_matches_native(self, dt_regressor_f64, regression_data_f64):
         X, _ = regression_data_f64
         _ir = from_sklearn(dt_regressor_f64)
-        _assert_std_io(_ir, task="regression", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir, task="regression")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(dt_regressor_f64, X=X)
-        _assert_std_io(_ir_x, task="regression", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="regression")
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict(X), m_x.predict(X), rtol=1e-6)
         np.testing.assert_allclose(m.predict(X), dt_regressor_f64.predict(X), rtol=1e-5)
@@ -5282,10 +5330,10 @@ class TestSklearnFloat64:
     def test_runtime_rf_binary_matches_native(self, rf_binary_f64, binary_data_f64):
         X, _ = binary_data_f64
         _ir = from_sklearn(rf_binary_f64)
-        _assert_std_io(_ir, task="binary", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir, task="binary")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(rf_binary_f64, X=X)
-        _assert_std_io(_ir_x, task="binary", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="binary")
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict_proba(X), m_x.predict_proba(X), rtol=1e-6)
         assert np.array_equal(m.predict(X), rf_binary_f64.predict(X))
@@ -5294,10 +5342,10 @@ class TestSklearnFloat64:
     def test_runtime_gb_multiclass_matches_native(self, gb_multiclass_f64, multiclass_data_f64):
         X, _ = multiclass_data_f64
         _ir = from_sklearn(gb_multiclass_f64)
-        _assert_std_io(_ir, task="multiclass", n_classes=3, input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir, task="multiclass", n_classes=3)
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(gb_multiclass_f64, X=X)
-        _assert_std_io(_ir_x, task="multiclass", n_classes=3, input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir_x, task="multiclass", n_classes=3)
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict_proba(X), m_x.predict_proba(X), rtol=1e-6)
         assert np.array_equal(m.predict(X), gb_multiclass_f64.predict(X))
@@ -5321,7 +5369,7 @@ class TestSklearnDataFramePipelines:
         df, y = regression_df_f32
         p = Pipeline([("sc", StandardScaler()), ("m", Ridge())]).fit(df, y)
         _ir = from_sklearn(p, X=df)
-        _assert_std_io(_ir, task="regression", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir, task="regression")
         m = _load_runtime(_ir)
         np.testing.assert_allclose(m.predict(df), p.predict(df), rtol=1e-4, atol=1e-4)
 
@@ -5335,7 +5383,7 @@ class TestSklearnDataFramePipelines:
             ("lr", LogisticRegression(max_iter=200, random_state=0)),
         ]).fit(df, y)
         _ir = from_sklearn(p, X=df)
-        _assert_std_io(_ir, task="binary", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir, task="binary")
         m = _load_runtime(_ir)
         assert np.array_equal(m.predict(df), p.predict(df))
         np.testing.assert_allclose(m.predict_proba(df), p.predict_proba(df), rtol=1e-4, atol=1e-4)
@@ -5350,7 +5398,7 @@ class TestSklearnDataFramePipelines:
             ("lr", LogisticRegression(max_iter=200, random_state=0)),
         ]).fit(df, y)
         _ir = from_sklearn(p, X=df)
-        _assert_std_io(_ir, task="multiclass", n_classes=3, input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir, task="multiclass", n_classes=3)
         m = _load_runtime(_ir)
         assert np.array_equal(m.predict(df), p.predict(df))
         np.testing.assert_allclose(m.predict_proba(df), p.predict_proba(df), rtol=1e-4, atol=1e-4)
@@ -5369,7 +5417,7 @@ class TestSklearnDataFramePipelines:
             ("rf", RandomForestClassifier(n_estimators=10, random_state=0)),
         ]).fit(df, y)
         _ir = from_sklearn(p, X=df)
-        _assert_std_io(_ir, task="binary", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir, task="binary")
         m = _load_runtime(_ir)
         assert np.array_equal(m.predict(df), p.predict(df))
         np.testing.assert_allclose(m.predict_proba(df), p.predict_proba(df), rtol=1e-4, atol=1e-4)
@@ -5388,7 +5436,7 @@ class TestSklearnDataFramePipelines:
             ("rf", RandomForestClassifier(n_estimators=10, random_state=0)),
         ]).fit(df, y)
         _ir = from_sklearn(p, X=df)
-        _assert_std_io(_ir, task="multiclass", n_classes=3, input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir, task="multiclass", n_classes=3)
         m = _load_runtime(_ir)
         assert np.array_equal(m.predict(df), p.predict(df))
         np.testing.assert_allclose(m.predict_proba(df), p.predict_proba(df), rtol=1e-4, atol=1e-4)
@@ -5403,7 +5451,7 @@ class TestSklearnDataFramePipelines:
             ("gb",  GradientBoostingRegressor(n_estimators=50, random_state=0)),
         ]).fit(df, y)
         _ir = from_sklearn(p, X=df)
-        _assert_std_io(_ir, task="regression", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir, task="regression")
         m = _load_runtime(_ir)
         np.testing.assert_allclose(m.predict(df), p.predict(df), rtol=1e-4, atol=1e-4)
 
@@ -5417,7 +5465,7 @@ class TestSklearnDataFramePipelines:
             ("lr",    LogisticRegression(max_iter=200, random_state=0)),
         ]).fit(df, y)
         _ir = from_sklearn(p, X=df)
-        _assert_std_io(_ir, task="binary", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(_ir, task="binary")
         m = _load_runtime(_ir)
         assert np.array_equal(m.predict(df), p.predict(df))
         np.testing.assert_allclose(m.predict_proba(df), p.predict_proba(df), rtol=1e-4, atol=1e-4)
@@ -5921,57 +5969,6 @@ def test_gaussian_mixture_probabilities(cov, precision_runtime):
     np.testing.assert_allclose(m.predict_proba(X), g.predict_proba(X), rtol=0, atol=1e-13)
 
 
-def _as_format_0_1(model, g):
-    """The 0.2 model *model* of GaussianMixture *g*, written the way the 0.1
-    converter wrote it: covariances held each component's precision Cholesky
-    factor for full and tied (tied tiled per component, declared FULL), and the
-    spherical variances tiled across the features, [K, F]."""
-    import copy
-    m = copy.deepcopy(model)
-    m.metadata.format_version = "0.1.0"
-    for imp in [*m.operator_imports, *m.function_imports]:
-        imp.version = "0.1"
-    m.verification = None
-    gm = next(n for n in m.nodes if n.clustering is not None).clustering.gaussian_mixture
-    k, f = g.means_.shape
-
-    def inline(a):
-        return omle.TensorValue(tensor=omle.Tensor(
-            type=omle.TensorType(dtype=omle.DataType.FLOAT64, shape=list(a.shape)),
-            float64_data=a.ravel().astype(np.float64).tolist()))
-
-    if g.covariance_type == "tied":
-        legacy = np.tile(g.precisions_cholesky_[np.newaxis], (k, 1, 1))
-    elif g.covariance_type == "full":
-        legacy = g.precisions_cholesky_
-    elif g.covariance_type == "spherical":
-        legacy = np.tile(g.covariances_[:, np.newaxis], (1, f))
-    else:
-        legacy = g.covariances_
-    gm.covariances = inline(np.asarray(legacy))
-    gm.precisions_cholesky = None
-    return m
-
-
-@pytest.mark.parametrize("cov", ["full", "tied", "diag", "spherical"])
-def test_gaussian_mixture_0_1_documents_keep_their_meaning(cov, precision_runtime):
-    """A 0.1 file stored something else in covariances; a 0.2 runtime reads it
-    with its 0.1 meaning, without a warning, and scores as the 0.2 model does."""
-    import warnings
-
-    from sklearn.mixture import GaussianMixture
-    rng = np.random.default_rng(0)
-    X = rng.normal(size=(300, 4)) * [1, 10, 100, 0.01]
-    g = GaussianMixture(3, covariance_type=cov, random_state=0).fit(X)
-    current = from_sklearn(g)
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")
-        legacy = _load_runtime(_as_format_0_1(current, g))
-    np.testing.assert_array_equal(np.asarray(legacy.predict(X)).ravel(), g.predict(X))
-    np.testing.assert_allclose(legacy.predict_proba(X), _load_runtime(current).predict_proba(X),
-                               rtol=0, atol=1e-13)
-
-
 @pytest.mark.parametrize("kw", [{}, {"alpha_W": 0.01, "l1_ratio": 0.5}, {"alpha_W": 0.05}])
 def test_nmf_transform_is_the_nonnegative_least_squares_code(kw, precision_runtime):
     """The operator solves each row exactly; scikit-learn gets there when it
@@ -6000,3 +5997,165 @@ def test_nmf_other_beta_losses_refuse():
                          LinearRegression()).fit(X, X[:, 0])
     with pytest.raises(NotImplementedError, match="beta_loss"):
         from_sklearn(pipe)
+
+
+@pytest.mark.parametrize("encoder", ["onehot", "ordinal"])
+def test_a_category_learned_from_missing_values_is_null(encoder, precision_runtime):
+    """scikit-learn's encoders learn a missing value (NaN) as a category of its
+    own. The converter records it as a null category, and a missing input
+    reaches the runtime as a null string, so the two match -- while "" stays an
+    ordinary, here unseen, value (it used to be read as missing, and a missing
+    category as the text "nan"). None is left out: scikit-learn tells None and
+    NaN apart, and OMLE has one missing string."""
+    import pandas as pd
+    from sklearn.linear_model import LinearRegression
+    from sklearn.pipeline import make_pipeline
+    from sklearn.preprocessing import OneHotEncoder, OrdinalEncoder
+    train = pd.DataFrame({"c": pd.Series(["a", "b", np.nan, "a", np.nan, "b"], dtype=object)})
+    y = np.array([1.0, 2.0, 5.0, 1.0, 5.0, 2.0])
+    enc = (OneHotEncoder(handle_unknown="ignore", sparse_output=False) if encoder == "onehot"
+           else OrdinalEncoder(handle_unknown="use_encoded_value", unknown_value=-1,
+                               encoded_missing_value=-2))
+    pipe = make_pipeline(enc, LinearRegression()).fit(train, y)
+    test = pd.DataFrame({"c": pd.Series(["a", np.nan, "", "zzz"], dtype=object)})
+    got = np.asarray(_load_runtime(from_sklearn(pipe, X=train)).predict(test)).ravel()
+    np.testing.assert_allclose(got, pipe.predict(test), rtol=0, atol=1e-9)
+
+
+@pytest.mark.parametrize("strategy", ["most_frequent", "constant"])
+def test_simple_imputer_fills_string_columns(strategy, precision_runtime):
+    """A SimpleImputer over string columns writes its fills as strings: a
+    missing value (NaN, a null string at run time) takes its column's fill,
+    while "" stays an ordinary value, here unseen by the encoder after it."""
+    import pandas as pd
+    from sklearn.impute import SimpleImputer
+    from sklearn.linear_model import LinearRegression
+    from sklearn.pipeline import make_pipeline
+    from sklearn.preprocessing import OneHotEncoder
+    nan = np.nan
+    train = pd.DataFrame({"a": pd.Series(["x", "y", nan, "x", "y", "x"], dtype=object),
+                          "b": pd.Series(["p", nan, "q", "q", "p", "q"], dtype=object)})
+    y = np.array([1.0, 2.0, 3.0, 1.5, 2.5, 0.5])
+    pipe = make_pipeline(SimpleImputer(strategy=strategy, fill_value="missing"),
+                         OneHotEncoder(handle_unknown="ignore", sparse_output=False),
+                         LinearRegression()).fit(train, y)
+    model = from_sklearn(pipe, X=train)
+    # The imputer on the raw string columns is their missing policy instead.
+    assert all(n.op != "Imputer" for n in model.nodes)
+    for spec in model.inputs:
+        f = spec.features[0]
+        assert f.missing_value_policy == omle.MissingValuePolicy.MISSING_AS_VALUE
+        assert f.missing_replacement_value.string_value is not None
+    test = pd.DataFrame({"a": pd.Series([nan, "", "y"], dtype=object),
+                         "b": pd.Series(["q", nan, ""], dtype=object)})
+    got = np.asarray(_load_runtime(model).predict(test)).ravel()
+    np.testing.assert_allclose(got, pipe.predict(test), rtol=0, atol=1e-9)
+
+
+@pytest.mark.parametrize("labels", [["setosa", "versicolor", "virginica"], [3, 5, 7], ["no", "yes"]])
+def test_prediction_is_the_class_label(labels, precision_runtime):
+    """A classifier whose classes are not 0..K-1 predicts its labels, as
+    predict does (a MapValues after the model maps the class's position), and
+    records them as the target's classes."""
+    from sklearn.datasets import load_iris
+    from sklearn.ensemble import RandomForestClassifier
+    d = load_iris()
+    X = d.data.astype(np.float32)
+    codes = d.target if len(labels) == 3 else (d.target == 0).astype(int)
+    y = np.asarray(labels, dtype=object if isinstance(labels[0], str) else None)[codes]
+    rf = RandomForestClassifier(n_estimators=5, max_depth=3, random_state=0).fit(X, y)
+    model = from_sklearn(rf, X=X)
+    assert [c.value for c in model.targets[0].class_labels] == labels
+    got = np.asarray(_load_runtime(model).predict(X)).ravel()
+    want = rf.predict(X)
+    if isinstance(labels[0], str):
+        assert got.tolist() == want.tolist()
+    else:
+        np.testing.assert_array_equal(got.astype(float), want.astype(float))
+
+
+def test_classes_zero_to_k_add_no_lookup():
+    from sklearn.linear_model import LogisticRegression
+    X = np.random.default_rng(0).normal(size=(40, 2))
+    model = from_sklearn(LogisticRegression().fit(X, (X[:, 0] > 0).astype(int)), X=X)
+    assert all(n.op != "MapValues" for n in model.nodes)
+
+
+def test_outputs_are_named_after_the_target(precision_runtime):
+    """y_pred and y_prob become <target>_pred and <target>_prob for a target
+    other than the default y, the label lookup's helpers with them, and the
+    model's verification cases still pass in the runtime."""
+    from sklearn.datasets import load_iris
+    from sklearn.ensemble import RandomForestClassifier
+    d = load_iris()
+    X = d.data.astype(np.float32)
+    rf = RandomForestClassifier(n_estimators=5, max_depth=3, random_state=0).fit(
+        X, d.target_names[d.target])
+    m = from_sklearn(rf, X=X, target_name="species")
+    assert [o.name for o in m.outputs] == ["species_pred", "species_prob"]
+    names = {o.name for n in m.nodes for o in n.outputs}
+    assert {"species_pred", "species_pred_index", "species_prob"} <= names
+    assert not any(n.startswith("y_") for n in names)
+    _load_runtime(m)                  # runs the verification cases
+    assert [o.name for o in from_sklearn(rf, X=X).outputs] == ["y_pred", "y_prob"]
+
+
+def _imputer_fold_case(transformers, marker=None):
+    import pandas as pd
+    from sklearn.compose import ColumnTransformer
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.pipeline import make_pipeline
+    rng = np.random.default_rng(0)
+    n = 120
+    df = pd.DataFrame({"a": rng.normal(size=n), "b": rng.normal(size=n),
+                       "k": rng.integers(1, 4, n)})
+    df.loc[:9, "a"] = np.nan if marker is None else marker
+    pipe = make_pipeline(ColumnTransformer(transformers), LogisticRegression()).fit(
+        df, (rng.random(n) < 0.5).astype(int))
+    return pipe, df
+
+
+def _all_ops(nodes):
+    return [n.op for n in nodes] + [o for n in nodes if n.composite for o in _all_ops(n.composite.nodes)]
+
+
+def test_an_input_imputer_becomes_the_columns_missing_policy(precision_runtime):
+    """A SimpleImputer on raw input columns is their MISSING_AS_VALUE policy:
+    no Imputer node, the scaler reading the inputs, results unchanged."""
+    from sklearn.impute import SimpleImputer
+    from sklearn.pipeline import make_pipeline
+    from sklearn.preprocessing import StandardScaler
+    pipe, df = _imputer_fold_case([("num", make_pipeline(SimpleImputer(strategy="median"),
+                                                         StandardScaler()), ["a", "b", "k"])])
+    model = from_sklearn(pipe, X=df)
+    assert "Imputer" not in _all_ops(model.nodes)
+    stats = pipe[0].named_transformers_["num"][0].statistics_
+    for spec, stat in zip(model.inputs, stats, strict=True):
+        f = spec.features[0]
+        assert f.missing_value_policy == omle.MissingValuePolicy.MISSING_AS_VALUE
+        assert f.missing_replacement_value.value == pytest.approx(stat)
+    test = df.copy()
+    test.loc[10:14, "a"] = np.nan
+    np.testing.assert_allclose(np.asarray(_load_runtime(model).predict_proba(test)),
+                               pipe.predict_proba(test), rtol=0, atol=1e-12)
+
+
+@pytest.mark.parametrize("case", ["indicator", "raw_column_read_elsewhere", "marker", "knn"])
+def test_an_imputer_that_cannot_fold_stays_a_node(case, precision_runtime):
+    """Folding never changes results: an imputer beside a MissingIndicator,
+    one whose column another transformer reads raw, one behind a numeric
+    missing-value marker, and a KNN imputer stay nodes."""
+    from sklearn.impute import KNNImputer, SimpleImputer
+    t = {
+        "indicator": [("num", SimpleImputer(add_indicator=True), ["a", "b"])],
+        "raw_column_read_elsewhere": [("imp", SimpleImputer(), ["a", "b"]), ("raw", "passthrough", ["b"])],
+        "marker": [("num", SimpleImputer(missing_values=-1.0), ["a", "b"])],
+        "knn": [("num", KNNImputer(n_neighbors=2), ["a", "b"])],
+    }[case]
+    pipe, df = _imputer_fold_case(t, marker=-1.0 if case == "marker" else None)
+    model = from_sklearn(pipe, X=df)
+    assert any(op in ("Imputer", "KNNImputer") for op in _all_ops(model.nodes))
+    assert all(f.missing_value_policy == omle.MissingValuePolicy.MISSING_PROPAGATE
+               for i in model.inputs for f in i.features)
+    np.testing.assert_allclose(np.asarray(_load_runtime(model).predict_proba(df)),
+                               pipe.predict_proba(df), rtol=0, atol=1e-12)

@@ -61,14 +61,14 @@ omle-convert model.tar.gz output.omle
 | `MinMaxScalerModel` | `MinMaxScaler` | `data_max` stores `originalMax − originalMin`; feature range attrs |
 | `MaxAbsScalerModel` | `MaxAbsScaler` | |
 | `Normalizer` | `Normalizer` | `p` = 1, 2, ∞ as `norm` = `l1`, `l2`, `max`, any other `p` as the operator's general `p`; `zero_threshold` 0, since Spark divides any non-zero norm. Before, every Spark Normalizer ran as l2 |
-| `Binarizer` | `Binarizer` | threshold attr; several `inputCols` need omle-runtime 0.5.6 |
+| `Binarizer` | `Binarizer` | threshold attr; several `inputCols` need omle-runtime 0.6.0 |
 | `StringIndexerModel` | `LabelEncoder` / `OrdinalEncoder` | per-column label arrays. `handleInvalid="keep"` maps an unseen label to `numLabels`; under `error` and `skip` an unseen label gives NaN (Spark raises or drops the row, which a model cannot) |
 | `OneHotEncoderModel` | `OneHotEncoder` | `dropLast` attr. `handleInvalid="keep"` adds the extra category Spark adds, and maps invalid indices onto it |
-| `Bucketizer` | `Bucketizer` | finite split boundaries; `QuantileDiscretizer.fit()` produces a `Bucketizer` and is therefore supported transparently. Several `inputCols` need omle-runtime 0.5.6 |
-| `ImputerModel` | `Imputer` / `Derive` | strategy + surrogate values. A non-NaN `missingValue` imputes the cells equal to it and leaves NaN alone, as Spark does (a `Derive` expression per column) |
+| `Bucketizer` | `Bucketizer` | finite split boundaries; `QuantileDiscretizer.fit()` produces a `Bucketizer` and is therefore supported transparently. Several `inputCols` need omle-runtime 0.6.0 |
+| `ImputerModel` | the inputs' missing policy, or `Imputer` / `Derive` | strategy + surrogate values. On raw input columns no other stage reads, the surrogates become those columns' `MISSING_AS_VALUE` policy and no node remains; the output columns' names stay on the assembled vector. A non-NaN `missingValue` imputes the cells equal to it and leaves NaN alone, as Spark does (a `Derive` expression per column) |
 | `TargetEncoderModel` | `OrdinalEncoder` | Spark 4.0+. Smoothed target mean per category, binary or continuous target; an unseen category gets the global mean under `handleInvalid="keep"`, NaN otherwise |
 | `PolynomialExpansion` | `PolynomialFeatures` | explicit term exponents in Spark's order (grouped by the last variable's power), which differs from scikit-learn's; needs the input vector's width from an earlier stage |
-| `IndexToString` | `MapValues` | index → label string, including after the estimator (`prediction` → label). An index with no label gives an empty string; needs omle-runtime 0.5.4 |
+| `IndexToString` | `MapValues` | index → label string, including after the estimator (`prediction` → label). An index with no label, or a missing one, gives null (Spark raises); needs omle-runtime 0.6.0 |
 | `VectorSizeHint` | — | pass-through: it declares a vector's size and changes no values |
 | `VectorIndexerModel` | `TakeSlots` + `OrdinalEncoder` + `Concat` | categorical features of the vector → category index, the rest unchanged; an unseen value → the number of categories under `handleInvalid="keep"`, NaN otherwise (Spark raises or drops the row) |
 | `RFormulaModel` | its own stages | converts as the pipeline it saves (`StringIndexer`, `OneHotEncoder`, `Interaction`, `VectorAssembler`, …), standalone or inside a `PipelineModel`; its metadata-only stages are skipped, and so is the indexer of a string label, which is not an inference input |

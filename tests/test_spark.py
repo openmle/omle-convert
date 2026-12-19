@@ -380,7 +380,7 @@ class TestEstimators:
         nd_prob = next(o for o in nd.outputs if o.name == "probability")
         assert nd_pred.type.dtype == omle.DataType.INT64   and nd_pred.type.shape == [-1]
         assert nd_prob.type.dtype == omle.DataType.FLOAT64 and nd_prob.type.shape == [-1, 2]
-        assert m.model_schema.targets[0].name == "label"
+        assert m.targets[0].name == "label"
 
     def test_logistic_regression_multiclass(self, multiclass_df, tmp_path):
         model = C.LogisticRegression(maxIter=5).fit(multiclass_df)
@@ -410,7 +410,7 @@ class TestEstimators:
         nd = next(n for n in m.nodes if n.op == "Linear")
         assert nd.outputs[0].type.dtype == omle.DataType.FLOAT64
         assert nd.outputs[0].type.shape == [-1]
-        assert m.model_schema.targets[0].name == "label"
+        assert m.targets[0].name == "label"
 
     def test_linear_svc(self, binary_df, tmp_path):
         model = C.LinearSVC(maxIter=5).fit(binary_df)
@@ -662,7 +662,7 @@ class TestEstimators:
         nd = next(n for n in m.nodes if n.op == "Clustering")
         assert nd.outputs[0].type.dtype == omle.DataType.INT32
         assert nd.outputs[0].type.shape == [-1]
-        assert m.model_schema.targets == []                     # unsupervised
+        assert m.targets == []                     # unsupervised
 
     def test_gaussian_mixture(self, binary_df, tmp_path):
         model = CL.GaussianMixture(k=2, seed=42).fit(binary_df)
@@ -678,7 +678,7 @@ class TestEstimators:
         nd = next(n for n in m.nodes if n.op == "Clustering")
         assert nd.outputs[0].type.dtype == omle.DataType.INT32
         assert nd.outputs[0].type.shape == [-1]
-        assert m.model_schema.targets == []
+        assert m.targets == []
 
     def test_cross_validator(self, binary_df, tmp_path):
         from pyspark.ml.evaluation import BinaryClassificationEvaluator

@@ -7,7 +7,7 @@ import numpy as np
 
 import omle
 from omle.ir.bodies import SVM, KernelSVM, LinearSVM
-from omle.ir.enums import SVMKernelType, SVMMulticlassStrategy, TaskType
+from omle.ir.enums import SVMKernelType, TaskType
 from omle.ir.types import Scalar, TensorValue
 
 from .._common import make_node_outputs
@@ -70,10 +70,8 @@ def _convert_svm(estimator, input_name, task: TaskType, n_classes: int, builder:
             if hasattr(estimator, "n_support_") else []
         kernel_type = _SVM_KERNEL_MAP.get(estimator.kernel, SVMKernelType.KERNEL_TYPE_UNSPECIFIED)
 
-        multiclass_strategy: Optional[SVMMulticlassStrategy] = None
-        if task == TaskType.MULTICLASS:
-            multiclass_strategy = SVMMulticlassStrategy.ONE_VS_ONE  # sklearn SVC always OVO
-
+        # A multiclass SVC is one-vs-one: n_support with dual_coef_ in
+        # libsvm's layout says so (omle.proto, KernelSVM.n_support).
         # Platt scaling parameters (set when probability=True)
         prob_a: Optional[TensorValue] = None
         prob_b: Optional[TensorValue] = None
@@ -87,7 +85,6 @@ def _convert_svm(estimator, input_name, task: TaskType, n_classes: int, builder:
 
         body = SVM(
             task_type=ir_task,
-            multiclass_strategy=multiclass_strategy,
             kernel=KernelSVM(
                 kernel_type=kernel_type,
                 support_vectors=sv_tv,

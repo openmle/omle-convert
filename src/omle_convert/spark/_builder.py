@@ -1,13 +1,16 @@
 """Builder: accumulates nodes, tensors, and namespace imports for OMLE models."""
 from __future__ import annotations
 
-from typing import List, Optional
+from typing import TYPE_CHECKING, List, Optional
 
 import numpy as np
 
 import omle
 
 from .._common import _inline_threshold, propagate_field_names
+
+if TYPE_CHECKING:
+    from .._common import ConverterSchema
 
 
 class Builder:
@@ -201,10 +204,15 @@ class Builder:
         version: str = "",
         timestamp: str = "",
         copyright: str = "",
-        model_schema: "omle.ModelSchema | None" = None,
+        schema: "ConverterSchema | None" = None,
         framework_version: str = "",
     ) -> omle.OMLEModel:
-        from .._common import _namespace_version, make_metadata
+        from .._common import (
+            _namespace_version,
+            attach_schema,
+            fold_input_imputers,
+            make_metadata,
+        )
         operator_imports = [
             omle.NamespaceImport(namespace=ns, version=_namespace_version(ns))
             for ns in sorted(self._namespaces)
@@ -213,15 +221,14 @@ class Builder:
         inputs += [i for i in self.extra_inputs if all(j.name != i.name for j in inputs)]
         for node in self.nodes:
             _unrole_variadic_outputs(node)
-        return propagate_field_names(omle.OMLEModel(
+        return fold_input_imputers(propagate_field_names(attach_schema(omle.OMLEModel(
             metadata=make_metadata("spark", framework_version, model_name, version=version, timestamp=timestamp, copyright=copyright),
             operator_imports=operator_imports,
             inputs=inputs,
             outputs=outputs or [],
-            model_schema=model_schema,
             nodes=list(self.nodes),
             tensor_entries=list(self.tensor_entries),
-        ))
+        ), schema)))
 
 
 def _unrole_variadic_outputs(node: omle.Node) -> None:

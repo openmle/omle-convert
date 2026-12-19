@@ -5,6 +5,8 @@ import pytest
 
 lgb = pytest.importorskip("lightgbm", reason="lightgbm not installed")
 
+from conftest import schema_features
+
 import omle
 from omle.ir.enums import (
     OutputRole,
@@ -31,11 +33,34 @@ def _tv_float64(tv, model):
     return []
 
 
+def _expected_input_dtype(m, framework):
+    """The training data's dtype when sample data was given (it adds
+    verification cases), else the framework's precision. Float32 data into a
+    model computing in float64 is read widened by a Cast."""
+    sampled = m.verification is not None or m.sample_inputs is not None
+    if not sampled:
+        return framework
+    actual = m.inputs[0].type.dtype
+    assert actual in (omle.DataType.FLOAT32, omle.DataType.FLOAT64)
+    if actual == omle.DataType.FLOAT32 and framework == omle.DataType.FLOAT64:
+        assert any(n.op == "Cast" and n.inputs[0].name.value == m.inputs[0].name
+                   for n in m.nodes), "float32 data must be widened for a float64 model"
+    return actual
+
+
+def _ensemble(m):
+    """The model's tree ensemble node (a Cast may come first)."""
+    return next(n for n in m.nodes if n.tree_ensemble is not None)
+
+
 def _assert_std_io(m, *, task, n_features=6, n_classes=2,
                    input_dtype=None, target_name="y"):
     """Assert standard IO invariants for models with a single 'X' matrix input."""
+    # Outputs are named after the target, except the default "y".
+    pred_name, prob_name = (("y_pred", "y_prob") if target_name == "y"
+                            else (f"{target_name}_pred", f"{target_name}_prob"))
     if input_dtype is None:
-        input_dtype = omle.DataType.FLOAT64
+        input_dtype = _expected_input_dtype(m, omle.DataType.FLOAT64)
     assert len(m.inputs) == 1
     assert m.inputs[0].name == "X"
     assert m.inputs[0].type.dtype == input_dtype
@@ -43,25 +68,25 @@ def _assert_std_io(m, *, task, n_features=6, n_classes=2,
     if task == "regression":
         assert len(m.outputs) == 1
         out = m.outputs[0]
-        assert out.name == "y_pred"
+        assert out.name == pred_name
         assert out.role == OutputRole.PREDICTION
         assert out.type.dtype == omle.DataType.FLOAT64
         assert out.type.shape == [-1]
-        assert m.model_schema.targets[0].kind == TargetKind.REGRESSION
-        assert m.model_schema.targets[0].name == target_name
+        assert m.targets[0].kind == TargetKind.REGRESSION
+        assert m.targets[0].name == target_name
     elif task in ("binary", "multiclass"):
-        pred = next(o for o in m.outputs if o.name == "y_pred")
-        prob = next(o for o in m.outputs if o.name == "y_prob")
+        pred = next(o for o in m.outputs if o.name == pred_name)
+        prob = next(o for o in m.outputs if o.name == prob_name)
         assert pred.role == OutputRole.PREDICTION
         assert pred.type.dtype == omle.DataType.INT64
         assert pred.type.shape == [-1]
         assert prob.role == OutputRole.PROBABILITY
         assert prob.type.dtype == omle.DataType.FLOAT64
         assert prob.type.shape == [-1, n_classes]
-        assert m.model_schema.targets[0].kind == (
+        assert m.targets[0].kind == (
             TargetKind.BINARY if task == "binary" else TargetKind.MULTICLASS
         )
-        assert m.model_schema.targets[0].name == target_name
+        assert m.targets[0].name == target_name
 
 
 # ── Fixtures ──────────────────────────────────────────────────────────────────
@@ -160,27 +185,27 @@ class TestLGBRegressor:
     def test_correct_tree_count(self, lgb_regressor):
         m = from_lightgbm(lgb_regressor)
         _assert_std_io(m, task="regression")
-        assert len(m.nodes[0].tree_ensemble.trees) == N_ESTIMATORS
+        assert len(_ensemble(m).tree_ensemble.trees) == N_ESTIMATORS
 
     def test_aggregation_sum(self, lgb_regressor):
         m = from_lightgbm(lgb_regressor)
         _assert_std_io(m, task="regression")
-        assert m.nodes[0].tree_ensemble.aggregation == TreeAggregation.SUM
+        assert _ensemble(m).tree_ensemble.aggregation == TreeAggregation.SUM
 
     def test_no_post_transform(self, lgb_regressor):
         m = from_lightgbm(lgb_regressor)
         _assert_std_io(m, task="regression")
-        assert m.nodes[0].tree_ensemble.post_transform == PostTransform.POST_TRANSFORM_UNSPECIFIED
+        assert _ensemble(m).tree_ensemble.post_transform == PostTransform.POST_TRANSFORM_UNSPECIFIED
 
     def test_no_tree_group(self, lgb_regressor):
         m = from_lightgbm(lgb_regressor)
         _assert_std_io(m, task="regression")
-        assert m.nodes[0].tree_ensemble.tree_group == []
+        assert _ensemble(m).tree_ensemble.tree_group == []
 
     def test_schema_regression_target(self, lgb_regressor):
         m = from_lightgbm(lgb_regressor)
         _assert_std_io(m, task="regression")
-        assert m.model_schema.targets[0].kind == TargetKind.REGRESSION
+        assert m.targets[0].kind == TargetKind.REGRESSION
 
     def test_json_roundtrip(self, lgb_regressor, tmp_path):
         m = from_lightgbm(lgb_regressor)
@@ -198,33 +223,33 @@ class TestLGBRegressorWithX:
     def test_converts(self, lgb_regressor, regression_data):
         X, _ = regression_data
         m = from_lightgbm(lgb_regressor, X=X)
-        _assert_std_io(m, task="regression", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(m, task="regression")
         assert isinstance(m, omle.OMLEModel)
 
     def test_tree_count(self, lgb_regressor, regression_data):
         X, _ = regression_data
         m = from_lightgbm(lgb_regressor, X=X)
-        _assert_std_io(m, task="regression", input_dtype=omle.DataType.FLOAT64)
-        assert len(m.nodes[0].tree_ensemble.trees) == N_ESTIMATORS
+        _assert_std_io(m, task="regression")
+        assert len(_ensemble(m).tree_ensemble.trees) == N_ESTIMATORS
 
     def test_no_post_transform(self, lgb_regressor, regression_data):
         X, _ = regression_data
         m = from_lightgbm(lgb_regressor, X=X)
-        _assert_std_io(m, task="regression", input_dtype=omle.DataType.FLOAT64)
-        assert m.nodes[0].tree_ensemble.post_transform == PostTransform.POST_TRANSFORM_UNSPECIFIED
+        _assert_std_io(m, task="regression")
+        assert _ensemble(m).tree_ensemble.post_transform == PostTransform.POST_TRANSFORM_UNSPECIFIED
 
     def test_input_spec_dtype(self, lgb_regressor, regression_data):
         X, _ = regression_data  # float32 — InputSpec reflects actual input dtype
         m = from_lightgbm(lgb_regressor, X=X)
-        _assert_std_io(m, task="regression", input_dtype=omle.DataType.FLOAT64)
-        assert m.inputs[0].type.dtype == omle.DataType.FLOAT64
+        _assert_std_io(m, task="regression")
+        assert m.inputs[0].type.dtype == omle.DataType.FLOAT32
 
     def test_feature_dtype(self, lgb_regressor, regression_data):
         X, _ = regression_data
         m = from_lightgbm(lgb_regressor, X=X)
-        _assert_std_io(m, task="regression", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(m, task="regression")
         # Feature dtype is always FLOAT64 (LightGBM internal precision)
-        assert m.model_schema.features[0].type.dtype == omle.DataType.FLOAT64
+        assert schema_features(m)[0].type.dtype == omle.DataType.FLOAT32
 
 
 # ── Binary classifier ─────────────────────────────────────────────────────────
@@ -240,22 +265,22 @@ class TestLGBBinary:
     def test_sigmoid_post_transform(self, lgb_binary):
         m = from_lightgbm(lgb_binary)
         _assert_std_io(m, task="binary")
-        assert m.nodes[0].tree_ensemble.post_transform == PostTransform.SIGMOID_BINARY
+        assert _ensemble(m).tree_ensemble.post_transform == PostTransform.SIGMOID_BINARY
 
     def test_correct_tree_count(self, lgb_binary):
         m = from_lightgbm(lgb_binary)
         _assert_std_io(m, task="binary")
-        assert len(m.nodes[0].tree_ensemble.trees) == N_ESTIMATORS
+        assert len(_ensemble(m).tree_ensemble.trees) == N_ESTIMATORS
 
     def test_schema_binary_target(self, lgb_binary):
         m = from_lightgbm(lgb_binary)
         _assert_std_io(m, task="binary")
-        assert m.model_schema.targets[0].kind == TargetKind.BINARY
+        assert m.targets[0].kind == TargetKind.BINARY
 
     def test_class_labels_inferred(self, lgb_binary):
         m = from_lightgbm(lgb_binary)
         _assert_std_io(m, task="binary")
-        labels = [s.value for s in m.model_schema.targets[0].class_labels]
+        labels = [s.value for s in m.targets[0].class_labels]
         assert len(labels) == 2
 
 
@@ -265,26 +290,26 @@ class TestLGBBinaryWithX:
     def test_converts(self, lgb_binary, binary_data):
         X, _ = binary_data
         m = from_lightgbm(lgb_binary, X=X)
-        _assert_std_io(m, task="binary", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(m, task="binary")
         assert isinstance(m, omle.OMLEModel)
 
     def test_sigmoid(self, lgb_binary, binary_data):
         X, _ = binary_data
         m = from_lightgbm(lgb_binary, X=X)
-        _assert_std_io(m, task="binary", input_dtype=omle.DataType.FLOAT64)
-        assert m.nodes[0].tree_ensemble.post_transform == PostTransform.SIGMOID_BINARY
+        _assert_std_io(m, task="binary")
+        assert _ensemble(m).tree_ensemble.post_transform == PostTransform.SIGMOID_BINARY
 
     def test_tree_count(self, lgb_binary, binary_data):
         X, _ = binary_data
         m = from_lightgbm(lgb_binary, X=X)
-        _assert_std_io(m, task="binary", input_dtype=omle.DataType.FLOAT64)
-        assert len(m.nodes[0].tree_ensemble.trees) == N_ESTIMATORS
+        _assert_std_io(m, task="binary")
+        assert len(_ensemble(m).tree_ensemble.trees) == N_ESTIMATORS
 
     def test_input_spec_dtype(self, lgb_binary, binary_data):
         X, _ = binary_data  # float32
         m = from_lightgbm(lgb_binary, X=X)
-        _assert_std_io(m, task="binary", input_dtype=omle.DataType.FLOAT64)
-        assert m.inputs[0].type.dtype == omle.DataType.FLOAT64
+        _assert_std_io(m, task="binary")
+        assert m.inputs[0].type.dtype == omle.DataType.FLOAT32
 
 
 # ── Multiclass classifier ─────────────────────────────────────────────────────
@@ -293,30 +318,30 @@ class TestLGBMulticlass:
     def test_total_trees(self, lgb_multiclass):
         m = from_lightgbm(lgb_multiclass)
         _assert_std_io(m, task="multiclass", n_classes=3)
-        assert len(m.nodes[0].tree_ensemble.trees) == N_ESTIMATORS * 3
+        assert len(_ensemble(m).tree_ensemble.trees) == N_ESTIMATORS * 3
 
     def test_softmax_post_transform(self, lgb_multiclass):
         m = from_lightgbm(lgb_multiclass)
         _assert_std_io(m, task="multiclass", n_classes=3)
-        assert m.nodes[0].tree_ensemble.post_transform == PostTransform.SOFTMAX
+        assert _ensemble(m).tree_ensemble.post_transform == PostTransform.SOFTMAX
 
     def test_tree_group_length(self, lgb_multiclass):
         m = from_lightgbm(lgb_multiclass)
         _assert_std_io(m, task="multiclass", n_classes=3)
-        tg = m.nodes[0].tree_ensemble.tree_group
+        tg = _ensemble(m).tree_ensemble.tree_group
         assert len(tg) == N_ESTIMATORS * 3
 
     def test_tree_group_round_robin(self, lgb_multiclass):
         m = from_lightgbm(lgb_multiclass)
         _assert_std_io(m, task="multiclass", n_classes=3)
-        tg = m.nodes[0].tree_ensemble.tree_group
+        tg = _ensemble(m).tree_ensemble.tree_group
         for i, g in enumerate(tg):
             assert g == i % 3
 
     def test_schema_multiclass_target(self, lgb_multiclass):
         m = from_lightgbm(lgb_multiclass)
         _assert_std_io(m, task="multiclass", n_classes=3)
-        assert m.model_schema.targets[0].kind == TargetKind.MULTICLASS
+        assert m.targets[0].kind == TargetKind.MULTICLASS
 
 
 class TestLGBMulticlassWithX:
@@ -325,26 +350,26 @@ class TestLGBMulticlassWithX:
     def test_converts(self, lgb_multiclass, multiclass_data):
         X, _ = multiclass_data
         m = from_lightgbm(lgb_multiclass, X=X)
-        _assert_std_io(m, task="multiclass", n_classes=3, input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(m, task="multiclass", n_classes=3)
         assert isinstance(m, omle.OMLEModel)
 
     def test_softmax(self, lgb_multiclass, multiclass_data):
         X, _ = multiclass_data
         m = from_lightgbm(lgb_multiclass, X=X)
-        _assert_std_io(m, task="multiclass", n_classes=3, input_dtype=omle.DataType.FLOAT64)
-        assert m.nodes[0].tree_ensemble.post_transform == PostTransform.SOFTMAX
+        _assert_std_io(m, task="multiclass", n_classes=3)
+        assert _ensemble(m).tree_ensemble.post_transform == PostTransform.SOFTMAX
 
     def test_tree_count(self, lgb_multiclass, multiclass_data):
         X, _ = multiclass_data
         m = from_lightgbm(lgb_multiclass, X=X)
-        _assert_std_io(m, task="multiclass", n_classes=3, input_dtype=omle.DataType.FLOAT64)
-        assert len(m.nodes[0].tree_ensemble.trees) == N_ESTIMATORS * 3
+        _assert_std_io(m, task="multiclass", n_classes=3)
+        assert len(_ensemble(m).tree_ensemble.trees) == N_ESTIMATORS * 3
 
     def test_input_spec_dtype(self, lgb_multiclass, multiclass_data):
         X, _ = multiclass_data  # float32
         m = from_lightgbm(lgb_multiclass, X=X)
-        _assert_std_io(m, task="multiclass", n_classes=3, input_dtype=omle.DataType.FLOAT64)
-        assert m.inputs[0].type.dtype == omle.DataType.FLOAT64
+        _assert_std_io(m, task="multiclass", n_classes=3)
+        assert m.inputs[0].type.dtype == omle.DataType.FLOAT32
 
 
 # ── Feature names ─────────────────────────────────────────────────────────────
@@ -354,25 +379,25 @@ class TestLGBFeatureNames:
         model, cols = lgb_named_features
         m = from_lightgbm(model)
         _assert_std_io(m, task="binary")
-        expanded = [n for f in m.model_schema.features for n in f.expand_names()]
+        expanded = [n for f in schema_features(m) for n in f.expand_names()]
         assert expanded == cols
 
     def test_explicit_feature_names(self, lgb_binary):
         names = [f"col_{i}" for i in range(6)]
         m = from_lightgbm(lgb_binary, feature_names=names)
         _assert_std_io(m, task="binary")
-        expanded = [n for f in m.model_schema.features for n in f.expand_names()]
+        expanded = [n for f in schema_features(m) for n in f.expand_names()]
         assert expanded == names
 
     def test_custom_target_name(self, lgb_regressor):
         m = from_lightgbm(lgb_regressor, target_name="price")
         _assert_std_io(m, task="regression", target_name="price")
-        assert m.model_schema.targets[0].name == "price"
+        assert m.targets[0].name == "price"
 
     def test_custom_class_labels(self, lgb_binary):
         m = from_lightgbm(lgb_binary, class_labels=["no", "yes"])
         _assert_std_io(m, task="binary")
-        labels = [s.value for s in m.model_schema.targets[0].class_labels]
+        labels = [s.value for s in m.targets[0].class_labels]
         assert labels == ["no", "yes"]
 
 
@@ -382,7 +407,7 @@ class TestLGBTreeStructure:
     def test_tree_flat_arrays_consistent(self, lgb_binary):
         m = from_lightgbm(lgb_binary)
         _assert_std_io(m, task="binary")
-        for tree in m.nodes[0].tree_ensemble.trees:
+        for tree in _ensemble(m).tree_ensemble.trees:
             n = tree.num_nodes
             assert len(tree.node_kind) == n
             assert len(tree.split_feature) == n
@@ -396,7 +421,7 @@ class TestLGBTreeStructure:
     def test_leaf_nodes_have_zero_children(self, lgb_binary):
         m = from_lightgbm(lgb_binary)
         _assert_std_io(m, task="binary")
-        for tree in m.nodes[0].tree_ensemble.trees:
+        for tree in _ensemble(m).tree_ensemble.trees:
             for i, kind in enumerate(tree.node_kind):
                 if kind == TreeNodeKind.LEAF:
                     assert tree.children_count[i] == 0
@@ -404,7 +429,7 @@ class TestLGBTreeStructure:
     def test_branch_nodes_have_two_children(self, lgb_binary):
         m = from_lightgbm(lgb_binary)
         _assert_std_io(m, task="binary")
-        for tree in m.nodes[0].tree_ensemble.trees:
+        for tree in _ensemble(m).tree_ensemble.trees:
             for i, kind in enumerate(tree.node_kind):
                 if kind == TreeNodeKind.BRANCH:
                     assert tree.children_count[i] == 2
@@ -412,7 +437,7 @@ class TestLGBTreeStructure:
     def test_children_index_within_range(self, lgb_binary):
         m = from_lightgbm(lgb_binary)
         _assert_std_io(m, task="binary")
-        for tree in m.nodes[0].tree_ensemble.trees:
+        for tree in _ensemble(m).tree_ensemble.trees:
             n = tree.num_nodes
             for c in tree.children_index:
                 assert 0 <= c < n
@@ -420,7 +445,7 @@ class TestLGBTreeStructure:
     def test_leaves_sum_equals_n_internal_plus_one(self, lgb_binary):
         m = from_lightgbm(lgb_binary)
         _assert_std_io(m, task="binary")
-        for tree in m.nodes[0].tree_ensemble.trees:
+        for tree in _ensemble(m).tree_ensemble.trees:
             n_leaves = sum(1 for k in tree.node_kind if k == TreeNodeKind.LEAF)
             n_branch = sum(1 for k in tree.node_kind if k == TreeNodeKind.BRANCH)
             # Full binary tree: n_leaves == n_branch + 1
@@ -431,7 +456,7 @@ class TestLGBTreeStructure:
         m = from_lightgbm(booster, feature_names=[f"f{i}" for i in range(6)])
         _assert_std_io(m, task="binary")
         assert isinstance(m, omle.OMLEModel)
-        assert len(m.nodes[0].tree_ensemble.trees) == N_ESTIMATORS
+        assert len(_ensemble(m).tree_ensemble.trees) == N_ESTIMATORS
 
 
 # ── Mixed-dtype DataFrame ─────────────────────────────────────────────────────
@@ -487,7 +512,7 @@ class TestLGBMixedData:
         m = from_lightgbm(pipeline, X=df[cols])
         pipeline.predict(df)
         assert isinstance(m, omle.OMLEModel)
-        assert m.model_schema.targets[0].kind == TargetKind.REGRESSION
+        assert m.targets[0].kind == TargetKind.REGRESSION
 
     def test_source_frameworks_pipeline(self, lgb_mixed_regression, mixed_df):
         pipeline, cols = lgb_mixed_regression
@@ -517,7 +542,7 @@ class TestLGBMixedData:
         pipeline, cols = lgb_mixed_regression
         df, _, _, _ = mixed_df
         m = from_lightgbm(pipeline, X=df[cols])
-        feat_by_name = {f.name: f for f in m.model_schema.features}
+        feat_by_name = {f.name: f for f in schema_features(m)}
         assert feat_by_name["age"].type.dtype     == omle.DataType.INT64
         assert feat_by_name["income"].type.dtype  == omle.DataType.FLOAT64
         assert feat_by_name["active"].measure_level == omle.MeasureLevel.FLAG
@@ -529,7 +554,7 @@ class TestLGBMixedData:
         pipeline, cols = lgb_mixed_regression
         df, _, _, _ = mixed_df
         m = from_lightgbm(pipeline, X=df[cols])
-        for feat in m.model_schema.features:
+        for feat in schema_features(m):
             assert feat.source == feat.name
 
     def test_regression_scalar_shape(self, lgb_mixed_regression, mixed_df):
@@ -538,14 +563,14 @@ class TestLGBMixedData:
         m = from_lightgbm(pipeline, X=df[cols])
         for spec in m.inputs:
             assert spec.type.shape == [-1], f"{spec.name} shape != [-1]"
-        for feat in m.model_schema.features:
+        for feat in schema_features(m):
             assert feat.type.shape == [-1], f"{feat.name} shape != [-1]"
 
     def test_regression_string_categories_in_domain(self, lgb_mixed_regression, mixed_df):
         pipeline, cols = lgb_mixed_regression
         df, _, _, _ = mixed_df
         m = from_lightgbm(pipeline, X=df[cols])
-        feat_by_name = {f.name: f for f in m.model_schema.features}
+        feat_by_name = {f.name: f for f in schema_features(m)}
         gender_cats = [dv.value.string_value for dv in feat_by_name["gender"].domain.discrete.values]
         assert set(gender_cats) == {"M", "F"}
         assert feat_by_name["gender"].domain.discrete.ordered is False
@@ -559,7 +584,7 @@ class TestLGBMixedData:
         df, _, _, _ = mixed_df
         m = from_lightgbm(pipeline, X=df[cols])
         # OrdinalEncoder + TreeEnsemble = 2 nodes (no TakeSlots)
-        assert len(m.nodes) == 2
+        assert len(m.nodes) == 3  # + the Cast widening float32 data
         oe_nodes = [n for n in m.nodes if n.op == "OrdinalEncoder"]
         assert len(oe_nodes) == 1
         oe = oe_nodes[0]
@@ -597,7 +622,7 @@ class TestLGBMixedData:
         pipeline, cols = lgb_mixed_binary
         df, _, _, _ = mixed_df
         m = from_lightgbm(pipeline, X=df[cols])
-        assert m.model_schema.targets[0].kind == TargetKind.BINARY
+        assert m.targets[0].kind == TargetKind.BINARY
         assert [s.name for s in m.inputs] == cols
 
     def test_binary_sigmoid(self, lgb_mixed_binary, mixed_df):
@@ -610,7 +635,7 @@ class TestLGBMixedData:
         pipeline, cols = lgb_mixed_multiclass
         df, _, _, _ = mixed_df
         m = from_lightgbm(pipeline, X=df[cols])
-        assert m.model_schema.targets[0].kind == TargetKind.MULTICLASS
+        assert m.targets[0].kind == TargetKind.MULTICLASS
         assert [s.name for s in m.inputs] == cols
 
     def test_multiclass_softmax(self, lgb_mixed_multiclass, mixed_df):
@@ -632,7 +657,7 @@ class TestLGBMixedData:
         pipeline, cols = lgb_mixed_binary
         df, _, _, _ = mixed_df
         m = from_lightgbm(pipeline, X=df[cols])
-        target = m.model_schema.targets[0]
+        target = m.targets[0]
         assert target.type.dtype == omle.DataType.INT64
         assert target.type.shape == [-1]
         assert all(s.int_value is not None for s in target.class_labels)
@@ -641,7 +666,7 @@ class TestLGBMixedData:
         pipeline, cols = lgb_mixed_multiclass
         df, _, _, _ = mixed_df
         m = from_lightgbm(pipeline, X=df[cols])
-        target = m.model_schema.targets[0]
+        target = m.targets[0]
         assert target.type.dtype == omle.DataType.INT64
         assert target.type.shape == [-1]
 
@@ -673,7 +698,7 @@ class TestLGBMixedDataStringTarget:
         pipeline, cols = lgb_mixed_binary_str
         df, _, _, _ = mixed_df
         m = from_lightgbm(pipeline, X=df[cols])
-        target = m.model_schema.targets[0]
+        target = m.targets[0]
         assert target.kind == TargetKind.BINARY
         assert target.type.dtype == omle.DataType.STRING
         assert target.type.shape == [-1]
@@ -684,7 +709,7 @@ class TestLGBMixedDataStringTarget:
         pipeline, cols = lgb_mixed_multiclass_str
         df, _, _, _ = mixed_df
         m = from_lightgbm(pipeline, X=df[cols])
-        target = m.model_schema.targets[0]
+        target = m.targets[0]
         assert target.kind == TargetKind.MULTICLASS
         assert target.type.dtype == omle.DataType.STRING
         assert target.type.shape == [-1]
@@ -695,13 +720,23 @@ class TestLGBMixedDataStringTarget:
         pipeline, cols = lgb_mixed_binary_str
         df, _, _, _ = mixed_df
         m = from_lightgbm(pipeline, X=df[cols])
-        assert m.nodes[-1].tree_ensemble.post_transform == PostTransform.SIGMOID_BINARY
+        ens = next(n for n in m.nodes if n.op == "TreeEnsemble")
+        assert ens.tree_ensemble.post_transform == PostTransform.SIGMOID_BINARY
+        # The prediction is the class label, mapped from the ensemble's position.
+        pred = next(o for o in m.outputs if o.role == omle.OutputRole.PREDICTION)
+        assert pred.type.dtype == omle.DataType.STRING
+        assert m.nodes[-1].op == "MapValues" and m.nodes[-1].outputs[0].name == pred.name
 
     def test_multiclass_str_softmax(self, lgb_mixed_multiclass_str, mixed_df):
         pipeline, cols = lgb_mixed_multiclass_str
         df, _, _, _ = mixed_df
         m = from_lightgbm(pipeline, X=df[cols])
-        assert m.nodes[-1].tree_ensemble.post_transform == PostTransform.SOFTMAX
+        ens = next(n for n in m.nodes if n.op == "TreeEnsemble")
+        assert ens.tree_ensemble.post_transform == PostTransform.SOFTMAX
+        # The prediction is the class label, mapped from the ensemble's position.
+        pred = next(o for o in m.outputs if o.role == omle.OutputRole.PREDICTION)
+        assert pred.type.dtype == omle.DataType.STRING
+        assert m.nodes[-1].op == "MapValues" and m.nodes[-1].outputs[0].name == pred.name
 
 
 class TestLGBMixedDataNoX:
@@ -711,7 +746,7 @@ class TestLGBMixedDataNoX:
         pipeline, _ = lgb_mixed_regression
         m = from_lightgbm(pipeline)
         assert isinstance(m, omle.OMLEModel)
-        assert m.model_schema.targets[0].kind == TargetKind.REGRESSION
+        assert m.targets[0].kind == TargetKind.REGRESSION
 
     def test_regression_tree_count(self, lgb_mixed_regression):
         pipeline, _ = lgb_mixed_regression
@@ -743,13 +778,13 @@ class TestLGBMixedDataNoX:
     def test_binary_converts(self, lgb_mixed_binary):
         pipeline, _ = lgb_mixed_binary
         m = from_lightgbm(pipeline)
-        assert m.model_schema.targets[0].kind == TargetKind.BINARY
+        assert m.targets[0].kind == TargetKind.BINARY
         assert m.nodes[-1].tree_ensemble.post_transform == PostTransform.SIGMOID_BINARY
 
     def test_multiclass_converts(self, lgb_mixed_multiclass):
         pipeline, _ = lgb_mixed_multiclass
         m = from_lightgbm(pipeline)
-        assert m.model_schema.targets[0].kind == TargetKind.MULTICLASS
+        assert m.targets[0].kind == TargetKind.MULTICLASS
         assert m.nodes[-1].tree_ensemble.post_transform == PostTransform.SOFTMAX
 
 
@@ -762,7 +797,7 @@ class TestLGBFromText:
         m = from_lightgbm_text(p)
         _assert_std_io(m, task="regression")
         assert isinstance(m, omle.OMLEModel)
-        assert len(m.nodes[0].tree_ensemble.trees) == N_ESTIMATORS
+        assert len(_ensemble(m).tree_ensemble.trees) == N_ESTIMATORS
 
     def test_from_text_binary(self, lgb_binary, tmp_path):
         p = tmp_path / "clf.txt"
@@ -771,21 +806,21 @@ class TestLGBFromText:
         _assert_std_io(m, task="binary")
         assert isinstance(m, omle.OMLEModel)
         from omle.ir.enums import PostTransform
-        assert m.nodes[0].tree_ensemble.post_transform == PostTransform.SIGMOID_BINARY
+        assert _ensemble(m).tree_ensemble.post_transform == PostTransform.SIGMOID_BINARY
 
     def test_from_text_multiclass(self, lgb_multiclass, tmp_path):
         p = tmp_path / "mc.txt"
         lgb_multiclass.booster_.save_model(str(p))
         m = from_lightgbm_text(p)
         _assert_std_io(m, task="multiclass", n_classes=3)
-        assert len(m.nodes[0].tree_ensemble.trees) == N_ESTIMATORS * 3
+        assert len(_ensemble(m).tree_ensemble.trees) == N_ESTIMATORS * 3
 
     def test_from_text_kwargs_forwarded(self, lgb_regressor, tmp_path):
         p = tmp_path / "reg.txt"
         lgb_regressor.booster_.save_model(str(p))
         m = from_lightgbm_text(p, target_name="price", model_name="my_model")
         _assert_std_io(m, task="regression", target_name="price")
-        assert m.model_schema.targets[0].name == "price"
+        assert m.targets[0].name == "price"
         assert m.metadata.name == "my_model"
 
 
@@ -804,13 +839,13 @@ class TestLGBAuxiliaryData:
     def test_tensor_entries_populated(self, lgb_regressor, regression_data):
         X, _ = regression_data
         m = from_lightgbm(lgb_regressor, X=X)
-        _assert_std_io(m, task="regression", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(m, task="regression")
         assert len(m.tensor_entries) > 0
 
     def test_verification_populated(self, lgb_regressor, regression_data):
         X, _ = regression_data
         m = from_lightgbm(lgb_regressor, X=X)
-        _assert_std_io(m, task="regression", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(m, task="regression")
         assert m.verification is not None
         assert len(m.verification.cases) == 1
         assert m.verification.tolerance is not None
@@ -818,7 +853,7 @@ class TestLGBAuxiliaryData:
     def test_warmup_populated(self, lgb_regressor, regression_data):
         X, _ = regression_data
         m = from_lightgbm(lgb_regressor, X=X)
-        _assert_std_io(m, task="regression", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(m, task="regression")
         assert m.warmup is not None
         assert len(m.warmup.cases) == 1
         assert m.warmup.cases[0].repeat == 3
@@ -826,40 +861,40 @@ class TestLGBAuxiliaryData:
     def test_sample_inputs_populated(self, lgb_regressor, regression_data):
         X, _ = regression_data
         m = from_lightgbm(lgb_regressor, X=X)
-        _assert_std_io(m, task="regression", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(m, task="regression")
         assert m.sample_inputs is not None
         assert len(m.sample_inputs.cases) == 3
 
     def test_n_verify_zero_skips_verification(self, lgb_regressor, regression_data):
         X, _ = regression_data
         m = from_lightgbm(lgb_regressor, X=X, n_verify=0)
-        _assert_std_io(m, task="regression", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(m, task="regression")
         assert m.verification is None
         assert m.warmup is not None
 
     def test_n_warmup_zero_skips_warmup(self, lgb_regressor, regression_data):
         X, _ = regression_data
         m = from_lightgbm(lgb_regressor, X=X, n_warmup=0)
-        _assert_std_io(m, task="regression", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(m, task="regression")
         assert m.warmup is None
         assert m.sample_inputs is not None
 
     def test_n_sample_zero_skips_sample_inputs(self, lgb_regressor, regression_data):
         X, _ = regression_data
         m = from_lightgbm(lgb_regressor, X=X, n_sample=0)
-        _assert_std_io(m, task="regression", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(m, task="regression")
         assert m.sample_inputs is None
 
     def test_custom_n_sample(self, lgb_regressor, regression_data):
         X, _ = regression_data
         m = from_lightgbm(lgb_regressor, X=X, n_sample=3)
-        _assert_std_io(m, task="regression", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(m, task="regression")
         assert len(m.sample_inputs.cases) == 3
 
     def test_verify_inputs_reference_tensor_entries(self, lgb_binary, binary_data):
         X, _ = binary_data
         m = from_lightgbm(lgb_binary, X=X)
-        _assert_std_io(m, task="binary", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(m, task="binary")
         entry_ids = {te.id for te in m.tensor_entries}
         case = m.verification.cases[0]
         assert all(r.id in entry_ids for r in case.inputs)
@@ -868,21 +903,21 @@ class TestLGBAuxiliaryData:
     def test_regression_verify_output_name(self, lgb_regressor, regression_data):
         X, _ = regression_data
         m = from_lightgbm(lgb_regressor, X=X)
-        _assert_std_io(m, task="regression", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(m, task="regression")
         out_names = {te.dense.name for te in m.tensor_entries if te.dense}
         assert "y_pred" in out_names
 
     def test_binary_verify_output_name(self, lgb_binary, binary_data):
         X, _ = binary_data
         m = from_lightgbm(lgb_binary, X=X)
-        _assert_std_io(m, task="binary", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(m, task="binary")
         out_names = {te.dense.name for te in m.tensor_entries if te.dense}
         assert "y_prob" in out_names
 
     def test_multiclass_verify_output_name(self, lgb_multiclass, multiclass_data):
         X, _ = multiclass_data
         m = from_lightgbm(lgb_multiclass, X=X)
-        _assert_std_io(m, task="multiclass", n_classes=3, input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(m, task="multiclass", n_classes=3)
         assert m.verification is not None
         out_names = {te.dense.name for te in m.tensor_entries if te.dense}
         assert "y_prob" in out_names
@@ -890,13 +925,13 @@ class TestLGBAuxiliaryData:
     def test_warmup_repeat_param(self, lgb_regressor, regression_data):
         X, _ = regression_data
         m = from_lightgbm(lgb_regressor, X=X, n_warmup_repeat=7)
-        _assert_std_io(m, task="regression", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(m, task="regression")
         assert m.warmup.cases[0].repeat == 7
 
     def test_tolerance_values(self, lgb_regressor, regression_data):
         X, _ = regression_data
         m = from_lightgbm(lgb_regressor, X=X, verify_atol=1e-3, verify_rtol=2e-3)
-        _assert_std_io(m, task="regression", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(m, task="regression")
         tol = m.verification.tolerance
         assert abs(tol.atol.float_value - 1e-3) < 1e-10
         assert abs(tol.rtol.float_value - 2e-3) < 1e-10
@@ -904,11 +939,11 @@ class TestLGBAuxiliaryData:
     def test_json_roundtrip_preserves_auxiliary(self, lgb_binary, binary_data, tmp_path):
         X, _ = binary_data
         m = from_lightgbm(lgb_binary, X=X, n_verify=2, n_warmup=4, n_sample=2)
-        _assert_std_io(m, task="binary", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(m, task="binary")
         p = tmp_path / "with_aux.json"
         omle.save_json(m, p)
         loaded = omle.load_json(p)
-        _assert_std_io(loaded, task="binary", input_dtype=omle.DataType.FLOAT64)
+        _assert_std_io(loaded, task="binary")
         assert loaded.verification is not None
         assert loaded.warmup is not None
         assert loaded.sample_inputs is not None
@@ -927,17 +962,17 @@ class TestLGBFloat64:
     def test_regression_tree_count(self, lgb_regressor_f64):
         m = from_lightgbm(lgb_regressor_f64)
         _assert_std_io(m, task="regression")
-        assert len(m.nodes[0].tree_ensemble.trees) == N_ESTIMATORS
+        assert len(_ensemble(m).tree_ensemble.trees) == N_ESTIMATORS
 
     def test_regression_aggregation(self, lgb_regressor_f64):
         m = from_lightgbm(lgb_regressor_f64)
         _assert_std_io(m, task="regression")
-        assert m.nodes[0].tree_ensemble.aggregation == TreeAggregation.SUM
+        assert _ensemble(m).tree_ensemble.aggregation == TreeAggregation.SUM
 
     def test_regression_no_post_transform(self, lgb_regressor_f64):
         m = from_lightgbm(lgb_regressor_f64)
         _assert_std_io(m, task="regression")
-        assert m.nodes[0].tree_ensemble.post_transform == PostTransform.POST_TRANSFORM_UNSPECIFIED
+        assert _ensemble(m).tree_ensemble.post_transform == PostTransform.POST_TRANSFORM_UNSPECIFIED
 
     def test_binary_converts(self, lgb_binary_f64):
         m = from_lightgbm(lgb_binary_f64)
@@ -947,12 +982,12 @@ class TestLGBFloat64:
     def test_binary_sigmoid(self, lgb_binary_f64):
         m = from_lightgbm(lgb_binary_f64)
         _assert_std_io(m, task="binary")
-        assert m.nodes[0].tree_ensemble.post_transform == PostTransform.SIGMOID_BINARY
+        assert _ensemble(m).tree_ensemble.post_transform == PostTransform.SIGMOID_BINARY
 
     def test_binary_tree_count(self, lgb_binary_f64):
         m = from_lightgbm(lgb_binary_f64)
         _assert_std_io(m, task="binary")
-        assert len(m.nodes[0].tree_ensemble.trees) == N_ESTIMATORS
+        assert len(_ensemble(m).tree_ensemble.trees) == N_ESTIMATORS
 
     def test_multiclass_converts(self, lgb_multiclass_f64):
         m = from_lightgbm(lgb_multiclass_f64)
@@ -962,12 +997,12 @@ class TestLGBFloat64:
     def test_multiclass_softmax(self, lgb_multiclass_f64):
         m = from_lightgbm(lgb_multiclass_f64)
         _assert_std_io(m, task="multiclass", n_classes=3)
-        assert m.nodes[0].tree_ensemble.post_transform == PostTransform.SOFTMAX
+        assert _ensemble(m).tree_ensemble.post_transform == PostTransform.SOFTMAX
 
     def test_multiclass_tree_group(self, lgb_multiclass_f64):
         m = from_lightgbm(lgb_multiclass_f64)
         _assert_std_io(m, task="multiclass", n_classes=3)
-        tg = m.nodes[0].tree_ensemble.tree_group
+        tg = _ensemble(m).tree_ensemble.tree_group
         for i, g in enumerate(tg):
             assert g == i % 3
 
@@ -1270,12 +1305,12 @@ class TestLGBCatStringDataFrame:
         m = from_lightgbm(lgb_mixed_cat, X=df)
         input_by_name = {s.name: s for s in m.inputs}
         assert input_by_name["income"].type.dtype == omle.DataType.FLOAT64
-        assert input_by_name["stock"].type.dtype  == omle.DataType.FLOAT64
+        assert input_by_name["stock"].type.dtype  == omle.DataType.FLOAT32
 
     def test_categorical_features_are_string_nominal(self, lgb_mixed_cat, cat_mixed_df):
         df, _, _, _ = cat_mixed_df
         m = from_lightgbm(lgb_mixed_cat, X=df)
-        feat_by_name = {f.name: f for f in m.model_schema.features}
+        feat_by_name = {f.name: f for f in schema_features(m)}
         assert feat_by_name["gender"].type.dtype    == omle.DataType.STRING
         assert feat_by_name["gender"].measure_level  == omle.MeasureLevel.NOMINAL
         assert feat_by_name["segment"].type.dtype   == omle.DataType.STRING
@@ -1284,7 +1319,7 @@ class TestLGBCatStringDataFrame:
     def test_categorical_domain_values(self, lgb_mixed_cat, cat_mixed_df):
         df, _, _, _ = cat_mixed_df
         m = from_lightgbm(lgb_mixed_cat, X=df)
-        feat_by_name = {f.name: f for f in m.model_schema.features}
+        feat_by_name = {f.name: f for f in schema_features(m)}
         gender_cats = sorted(dv.value.string_value
                              for dv in feat_by_name["gender"].domain.discrete.values)
         assert gender_cats == ["F", "M"]
@@ -1296,7 +1331,7 @@ class TestLGBCatStringDataFrame:
         # float64 column → Feature.type is FLOAT64 (LightGBM internal precision)
         df, _, _, _ = cat_mixed_df
         m = from_lightgbm(lgb_mixed_cat, X=df)
-        feat_by_name = {f.name: f for f in m.model_schema.features}
+        feat_by_name = {f.name: f for f in schema_features(m)}
         assert feat_by_name["income"].type.dtype == omle.DataType.FLOAT64
 
     def test_label_encoder_nodes_present(self, lgb_mixed_cat, cat_mixed_df):
@@ -1377,7 +1412,7 @@ class TestLGBCatStringDataFrameNoX:
 
     def test_feature_names_from_model(self, lgb_mixed_cat):
         m = from_lightgbm(lgb_mixed_cat)
-        feat_names = {f.name for f in m.model_schema.features}
+        feat_names = {f.name for f in schema_features(m)}
         assert "gender"  in feat_names
         assert "segment" in feat_names
 
@@ -1416,19 +1451,19 @@ class TestLGBNumericMixedDataFrame:
         m = from_lightgbm(lgb_numeric_mixed, X=df)
         input_by_name = {s.name: s for s in m.inputs}
         assert input_by_name["a_int"].type.dtype     == omle.DataType.INT64
-        assert input_by_name["b_float32"].type.dtype == omle.DataType.FLOAT64
+        assert input_by_name["b_float32"].type.dtype == omle.DataType.FLOAT32
         assert input_by_name["c_float64"].type.dtype == omle.DataType.FLOAT64
         assert input_by_name["d_bool"].type.dtype    == omle.DataType.BOOL
 
     def test_feature_dtypes_reflect_lgb_precision(self, lgb_numeric_mixed, numeric_mixed_df):
         df, _ = numeric_mixed_df
         m = from_lightgbm(lgb_numeric_mixed, X=df)
-        feat_by_name = {f.name: f for f in m.model_schema.features}
+        feat_by_name = {f.name: f for f in schema_features(m)}
         # non-float columns: Feature dtype = InputSpec dtype (no cast)
         assert feat_by_name["a_int"].type.dtype   == omle.DataType.INT64
         assert feat_by_name["d_bool"].type.dtype  == omle.DataType.BOOL
         # float columns: Feature dtype = FLOAT64 regardless of input precision
-        assert feat_by_name["b_float32"].type.dtype == omle.DataType.FLOAT64
+        assert feat_by_name["b_float32"].type.dtype == omle.DataType.FLOAT32
         assert feat_by_name["c_float64"].type.dtype == omle.DataType.FLOAT64
 
     def test_no_label_encode_nodes(self, lgb_numeric_mixed, numeric_mixed_df):
@@ -1454,8 +1489,8 @@ class TestLGBNumericMixedDataFrameNoX:
 
     def test_feature_names_from_model(self, lgb_numeric_mixed):
         m = from_lightgbm(lgb_numeric_mixed)
-        # Feature names are preserved in model_schema (from booster's feature names)
-        feat_names = {f.name for f in m.model_schema.features}
+        # Feature names are preserved in the input's features (from booster's feature names)
+        feat_names = {f.name for f in schema_features(m)}
         assert feat_names == {"a_int", "b_float32", "c_float64", "d_bool"}
 
     def test_no_label_encode_nodes(self, lgb_numeric_mixed):
@@ -1503,7 +1538,7 @@ class TestLGBHomogeneousDataFrame:
         m = from_lightgbm(model, X=df)
         assert len(m.inputs) == 1
         assert m.inputs[0].name == "X"
-        assert m.inputs[0].type.dtype == omle.DataType.FLOAT64
+        assert m.inputs[0].type.dtype == omle.DataType.FLOAT32
         assert m.inputs[0].type.shape == [-1, len(df.columns)]
 
     def test_single_input_spec_f64(self, lgb_homogeneous_f64):
@@ -1517,8 +1552,8 @@ class TestLGBHomogeneousDataFrame:
     def test_features_name_range_f32(self, lgb_homogeneous_f32):
         model, df = lgb_homogeneous_f32
         m = from_lightgbm(model, X=df)
-        assert len(m.model_schema.features) == 1
-        feat = m.model_schema.features[0]
+        assert len(schema_features(m)) == 1
+        feat = schema_features(m)[0]
         assert feat.range is not None
         assert feat.range.start == 0
         assert feat.range.end == len(df.columns)
@@ -1528,8 +1563,8 @@ class TestLGBHomogeneousDataFrame:
     def test_features_name_range_f64(self, lgb_homogeneous_f64):
         model, df = lgb_homogeneous_f64
         m = from_lightgbm(model, X=df)
-        assert len(m.model_schema.features) == 1
-        feat = m.model_schema.features[0]
+        assert len(schema_features(m)) == 1
+        feat = schema_features(m)[0]
         assert feat.range is not None
         assert feat.range.start == 0
         assert feat.range.end == len(df.columns)
@@ -1540,18 +1575,18 @@ class TestLGBHomogeneousDataFrame:
         model, df = lgb_homogeneous_f32
         m = from_lightgbm(model, X=df)
         # LightGBM uses float64 internally regardless of input dtype
-        assert m.model_schema.features[0].type.dtype == omle.DataType.FLOAT64
+        assert schema_features(m)[0].type.dtype == omle.DataType.FLOAT32
 
     def test_feature_dtype_is_lgb_internal_f64(self, lgb_homogeneous_f64):
         model, df = lgb_homogeneous_f64
         m = from_lightgbm(model, X=df)
-        assert m.model_schema.features[0].type.dtype == omle.DataType.FLOAT64
+        assert schema_features(m)[0].type.dtype == omle.DataType.FLOAT64
 
     def test_estimator_node_input_is_X(self, lgb_homogeneous_f32):
         model, df = lgb_homogeneous_f32
         m = from_lightgbm(model, X=df)
-        assert len(m.nodes) == 1
-        assert m.nodes[0].inputs[0].name.value == "X"
+        assert len(m.nodes) == 2  # Cast, then the ensemble
+        assert m.nodes[0].op == "Cast" and m.nodes[0].inputs[0].name.value == "X"
 
 
 # ── Numpy input dtype ─────────────────────────────────────────────────────────
@@ -1566,14 +1601,14 @@ class TestLGBNumpyInputDtype:
         # The InputSpec is the precision the model computes in: float64 for LightGBM, whatever the data
         X, _ = regression_data  # float32
         m = from_lightgbm(lgb_regressor, X=X)
-        assert m.inputs[0].type.dtype == omle.DataType.FLOAT64
+        assert m.inputs[0].type.dtype == omle.DataType.FLOAT32
 
     def test_float32_feature_dtype_is_float64(self, lgb_regressor, regression_data):
         # LightGBM internal precision is always float64
         X, _ = regression_data  # float32
         m = from_lightgbm(lgb_regressor, X=X)
-        feat = m.model_schema.features[0]
-        assert feat.type.dtype == omle.DataType.FLOAT64
+        feat = schema_features(m)[0]
+        assert feat.type.dtype == omle.DataType.FLOAT32
 
     def test_float64_input_spec_dtype(self, lgb_regressor_f64, regression_data_f64):
         # float64 numpy → InputSpec should reflect actual input dtype (FLOAT64)
@@ -1585,26 +1620,26 @@ class TestLGBNumpyInputDtype:
         # float64 input and float64 internal — both agree
         X, _ = regression_data_f64  # float64
         m = from_lightgbm(lgb_regressor_f64, X=X)
-        feat = m.model_schema.features[0]
+        feat = schema_features(m)[0]
         assert feat.type.dtype == omle.DataType.FLOAT64
 
     def test_no_X_uses_feature_dtype(self, lgb_regressor):
         # No training data → InputSpec and Feature both use framework internal (FLOAT64)
         m = from_lightgbm(lgb_regressor)
         assert m.inputs[0].type.dtype == omle.DataType.FLOAT64
-        assert m.model_schema.features[0].type.dtype == omle.DataType.FLOAT64
+        assert schema_features(m)[0].type.dtype == omle.DataType.FLOAT64
 
     def test_binary_float32_input_spec(self, lgb_binary, binary_data):
         X, _ = binary_data  # float32
         m = from_lightgbm(lgb_binary, X=X)
-        assert m.inputs[0].type.dtype == omle.DataType.FLOAT64
-        assert m.model_schema.features[0].type.dtype == omle.DataType.FLOAT64
+        assert m.inputs[0].type.dtype == omle.DataType.FLOAT32
+        assert schema_features(m)[0].type.dtype == omle.DataType.FLOAT32
 
     def test_multiclass_float64_input_spec(self, lgb_multiclass_f64, multiclass_data_f64):
         X, _ = multiclass_data_f64
         m = from_lightgbm(lgb_multiclass_f64, X=X)
         assert m.inputs[0].type.dtype == omle.DataType.FLOAT64
-        assert m.model_schema.features[0].type.dtype == omle.DataType.FLOAT64
+        assert schema_features(m)[0].type.dtype == omle.DataType.FLOAT64
 
 
 # ── LGBMRanker ────────────────────────────────────────────────────────────────
@@ -1662,3 +1697,31 @@ class TestLGBRankerRuntime:
         X, _ = regression_data
         m = _load_runtime(from_lightgbm(lgb_ranker))
         assert m.predict(X).dtype == np.float64
+
+
+@pytest.mark.parametrize("entry", ["to_omle", "from_sklearn"])
+def test_categorical_dataframe_through_every_entry_point_matches_lightgbm(entry):
+    """A LGBMClassifier fitted on a pandas categorical column, converted through
+    to_omle or from_sklearn, encodes the strings into LightGBM's category codes
+    (a LabelEncoder before the ensemble). Both used to send it down the
+    scikit-learn path, which fed the raw strings to the trees, so the model
+    failed its own verification."""
+    omle_runtime = pytest.importorskip("omle_runtime")
+    import pandas as pd
+
+    from omle.proto.convert import ir_to_proto
+    from omle_convert import from_sklearn, to_omle
+    rng = np.random.default_rng(0)
+    n = 300
+    X = pd.DataFrame({"a": rng.normal(size=n),
+                      "c": pd.Categorical(rng.choice(["p", "q", "r"], n))})
+    y = ((X.a + (X.c == "p")) > 0.3).astype(int).to_numpy()
+    est = lgb.LGBMClassifier(n_estimators=10, verbose=-1).fit(X, y)
+    m = (to_omle if entry == "to_omle" else from_sklearn)(est, X=X)
+    assert [n.op for n in m.nodes] == ["LabelEncoder", "TreeEnsemble"]
+    rt = omle_runtime.load_bytes(ir_to_proto(m).SerializeToString())   # runs verification
+    from omle_runtime import _ext
+    got = _ext.model_predict(rt._ptr, {"a": X.a.to_numpy(),
+                                       "c": X.c.astype(str).to_numpy(dtype=object)},
+                             ["y_prob"])["y_prob"]
+    np.testing.assert_allclose(np.asarray(got), est.predict_proba(X), rtol=0, atol=1e-12)

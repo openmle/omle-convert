@@ -5,6 +5,8 @@ import pytest
 xgb = pytest.importorskip("xgboost", reason="xgboost not installed")
 lgb = pytest.importorskip("lightgbm", reason="lightgbm not installed")
 
+from conftest import schema_features
+
 import omle
 from omle_convert.cli import main
 
@@ -51,7 +53,7 @@ class TestCLIXGBoost:
             main([str(xgb_model_json), str(out), "--feature-names", "a,b,c,d,e,f"])
         assert exc.value.code == 0
         loaded = omle.load_json(out)
-        assert [f.name for f in loaded.model_schema.features] == list("abcdef")
+        assert [f.name for f in schema_features(loaded)] == list("abcdef")
 
     def test_target_name_option(self, xgb_model_json, tmp_path):
         out = tmp_path / "out.json"
@@ -59,7 +61,7 @@ class TestCLIXGBoost:
             main([str(xgb_model_json), str(out), "--target-name", "label"])
         assert exc.value.code == 0
         loaded = omle.load_json(out)
-        assert loaded.model_schema.targets[0].name == "label"
+        assert loaded.targets[0].name == "label"
 
     def test_model_name_option(self, xgb_model_json, tmp_path):
         out = tmp_path / "out.json"
@@ -87,7 +89,7 @@ class TestCLILightGBM:
             main([str(lgb_model_txt), str(out), "--feature-names", "a,b,c,d,e,f"])
         assert exc.value.code == 0
         loaded = omle.load_json(out)
-        assert [f.name for f in loaded.model_schema.features] == list("abcdef")
+        assert [f.name for f in schema_features(loaded)] == list("abcdef")
 
     def test_model_name_option(self, lgb_model_txt, tmp_path):
         out = tmp_path / "out.json"

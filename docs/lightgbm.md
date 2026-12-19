@@ -28,19 +28,19 @@ Both produce an equivalent `TreeEnsemble`, but the serialized bytes differ. Call
 
 Decision operators (`<=`, `<`, `>=`, `>`, `==`, `!=`) are preserved from the `decision_type` field. Missing values follow `default_left`.
 
-## Input and feature dtypes
+## Input dtypes
 
-An `InputSpec`'s dtype is the precision the model computes in (the OMLE numeric precision rule: a consumer converts supplied data to it), so floating-point inputs are declared at LightGBM's own precision, `FLOAT64`, whatever the sample data's dtype. Integer, boolean and string columns keep their types.
+An `InputSpec`'s dtype is the data the model takes: the training data's dtype, from the sample `X` (a consumer converts supplied data to it). Without `X`, a float input is declared `FLOAT64`, LightGBM's own precision. Integer, boolean and string columns keep their types. A feature has its input's type.
 
-| Scenario | `InputSpec.type.dtype` | `Feature.type.dtype` (floats) |
-|---|---|---|
-| numpy `float32` array | `FLOAT64` | `FLOAT64` |
-| numpy `float64` array | `FLOAT64` | `FLOAT64` |
-| DataFrame with mixed column dtypes | float columns `FLOAT64`; other columns their own dtype | `FLOAT64` (float columns only) |
-| no `X` — model has pandas categoricals | per-column specs; categorical → `STRING` | `FLOAT64` (float) |
-| no `X` — pure-numeric model | single `X` matrix at `FLOAT64` | `FLOAT64` |
+| Scenario | `InputSpec.type.dtype` |
+|---|---|
+| numpy `float32` array | `FLOAT32`, widened by a `Cast` to `FLOAT64` |
+| numpy `float64` array | `FLOAT64` |
+| DataFrame with mixed column dtypes | each column its own dtype (a `FLOAT32` one widened) |
+| no `X` — model has pandas categoricals | per-column specs; categorical → `STRING` |
+| no `X` — pure-numeric model | single `X` matrix at `FLOAT64` |
 
-LightGBM converts all numeric input to `float64` internally regardless of input precision. Non-float columns (int, bool, categorical) retain their own dtype in `Feature.type`; only float columns are overridden to `FLOAT64`.
+LightGBM computes in float64: a `FLOAT32` input is read through a `Cast` to `FLOAT64` (exact), so the model computes as LightGBM does.
 
 **Without X (CLI / model-file-only path):**
 - *Model was trained with pandas `CategoricalDtype` columns*: LightGBM stores the full category labels in `pandas_categorical` and the feature indices in `[categorical_feature: …]` within the model text. The converter recovers this automatically — emitting per-column `InputSpec`s with `STRING` type for the categorical columns, and `LabelEncoder` nodes with the **exact category labels**. Non-categorical columns fall back to `FLOAT64` for the `InputSpec` (actual input dtype not stored in the model).

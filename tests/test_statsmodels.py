@@ -286,7 +286,7 @@ def test_mnlogit(data, engine):
     ir = from_statsmodels(r, X=test)
     assert [(o.name, o.role) for o in ir.outputs] == [
         ("prediction", omle.OutputRole.PREDICTION), ("probability", omle.OutputRole.PROBABILITY)]
-    assert [c.int_value for c in ir.model_schema.targets[0].class_labels] == [3, 7, 9]
+    assert [c.int_value for c in ir.targets[0].class_labels] == [3, 7, 9]
     m = _runtime().load_bytes(omle.to_proto_bytes(ir))
     frame = pd.DataFrame({s.name: test[s.name].astype(str) if s.type.dtype == omle.DataType.STRING
                           else test[s.name].astype(np.float64) for s in ir.inputs})
@@ -390,7 +390,7 @@ def test_ordered_model(data, engine, distr):
         .fit(disp=0, method="bfgs", maxiter=500))
     test = data.sample(120, random_state=2)
     ir = from_statsmodels(r, X=test)
-    assert [c.string_value for c in ir.model_schema.targets[0].class_labels] == ["lo", "mid", "hi"]
+    assert [c.string_value for c in ir.targets[0].class_labels] == ["lo", "mid", "hi"]
     out = _run(ir, test)
     np.testing.assert_allclose(out["probability"], r.predict(test), rtol=1e-12, atol=1e-15)
     np.testing.assert_array_equal(out["prediction"].ravel(), np.argmax(r.predict(test), axis=1))
@@ -547,3 +547,24 @@ def test_glmgam(data, engine, smoother):
     if smoother != "cyclic":
         got = _predict(ir, test.head(1).assign(w6=-1.0))
         assert np.isnan(got).all()
+
+
+def test_a_single_response_model_names_its_target(data):
+    """The target is named after the model's endog: a binary target with
+    classes 0 and 1 for Logit, a regression target for OLS and a GLM, the
+    Series name for an array fit, and none for PHReg (its prediction is a
+    hazard ratio, not the survival time)."""
+    def target(r):
+        return [(t.name, t.kind, [c.int_value for c in t.class_labels])
+                for t in from_statsmodels(r).targets]
+
+    assert target(smf.logit(f"bin ~ {SIMPLE}", data).fit(disp=0)) == [
+        ("bin", omle.TargetKind.BINARY, [0, 1])]
+    assert target(smf.ols(f"y ~ {SIMPLE}", data).fit()) == [
+        ("y", omle.TargetKind.REGRESSION, [])]
+    assert target(smf.glm(f"cnt ~ {SIMPLE}", data, family=sm.families.Poisson()).fit()) == [
+        ("cnt", omle.TargetKind.REGRESSION, [])]
+    assert target(sm.OLS(data.y.rename("price"), sm.add_constant(data[["x", "z"]])).fit()) == [
+        ("price", omle.TargetKind.REGRESSION, [])]
+    ph = smf.phreg("y ~ x", data.assign(y=data.y.abs() + 1)).fit()
+    assert from_statsmodels(ph).targets == []
