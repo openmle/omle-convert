@@ -139,7 +139,10 @@ def from_spark_live(
     dataset:
         Optional PySpark DataFrame used to populate verification cases, warmup
         inputs, and sample inputs.  ``model.transform(dataset)`` is called to obtain
-        expected outputs.  When ``None``, those sections are omitted.
+        expected outputs. Standalone Binarizer and Bucketizer stages use
+        rows with non-null inputs because numeric tensors cannot distinguish
+        Spark SQL null from NaN. A standalone Imputer encodes SQL null as its
+        configured missing value. When ``None``, those sections are omitted.
     feature_names:
         Names of the raw input scalar columns, in the order they appear in
         the assembled feature vector.
@@ -231,8 +234,29 @@ def _attach_auxiliary(
 ) -> None:
     """Populate omle_model verification/warmup/sample sections from a Spark DataFrame."""
     import numpy as np
+    from pyspark.ml.feature import Binarizer, Bucketizer, ImputerModel
+    from pyspark.sql import functions as F
 
     from omle_convert._common import make_auxiliary_data
+
+    # Spark SQL null and IEEE NaN both become NaN in pandas. Threshold
+    # operators compare NaN, whereas Spark propagates SQL null. Select
+    # representable examples before collecting either inputs or outputs.
+    if isinstance(spark_model, (Binarizer, Bucketizer)):
+        cols = _get_stage_cols(spark_model, "getInputCols") or [spark_model.getInputCol()]
+        for col in cols:
+            dataset = dataset.where(dataset[col].isNotNull())
+
+    reference_dataset = dataset
+    if isinstance(spark_model, ImputerModel):
+        missing = spark_model.getMissingValue()
+        if not np.isnan(missing):
+            # Encode SQL null as the sentinel in the inputs only. Keep IEEE
+            # NaN unchanged and get the expected outputs from the original rows.
+            cols = _get_stage_cols(spark_model, "getInputCols") or [spark_model.getInputCol()]
+            dataset = dataset.withColumns({
+                col: F.coalesce(dataset[col], F.lit(missing)) for col in cols
+            })
 
     # Build the feature input for make_auxiliary_data.
     # Per-column inputs (feature_cols provided): pass a pandas DataFrame.
@@ -310,7 +334,9 @@ def _attach_auxiliary(
     raw_col     = _get_stage_col(spark_model, "getRawPredictionCol", "rawPrediction")
 
     # Run Spark predictions.
-    transformed_pd = spark_model.transform(dataset).toPandas()
+    if len(X_in) == 0:
+        raise ValueError("No input rows available for model examples")
+    transformed_pd = spark_model.transform(reference_dataset).toPandas()
 
     # Map Spark output columns → OMLE output spec names.
     output_map = {}

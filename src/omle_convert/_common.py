@@ -1569,8 +1569,18 @@ def widen_inputs(model: omle.OMLEModel, precision: omle.DataType) -> omle.OMLEMo
             obj.value = renames.get(obj.value, obj.value)
             return
         if isinstance(obj, omle.Node) and obj.composite is not None:
-            # A composite's inner graph refers to its own aliases, not to the
-            # model's inputs: only its inputs are renamed.
+            # Keep the local namespace unchanged when the outer input is
+            # widened. An unaliased input inherited its original name.
+            aliases = obj.composite.input_aliases
+            by_source = {a.from_name: a for a in aliases}
+            for inp in obj.inputs:
+                if inp.name is None or inp.name.value not in renames:
+                    continue
+                old = inp.name.value
+                if old in by_source:
+                    by_source[old].from_name = renames[old]
+                else:
+                    aliases.append(omle.NameAlias(from_name=renames[old], to_name=old))
             rename(obj.inputs)
             return
         if isinstance(obj, omle.Node):
