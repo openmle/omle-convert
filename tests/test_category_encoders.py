@@ -7,6 +7,7 @@ import pytest
 ce = pytest.importorskip("category_encoders", reason="category_encoders not installed")
 sklearn = pytest.importorskip("sklearn", reason="scikit-learn not installed")
 
+from conftest import schema_features
 from sklearn.linear_model import Ridge
 from sklearn.pipeline import Pipeline
 
@@ -28,12 +29,12 @@ def _assert_cat_io(m, *, target_name="y"):
     assert m.outputs[0].role == OutputRole.PREDICTION
     assert m.outputs[0].type.dtype == omle.DataType.FLOAT64
     assert m.outputs[0].type.shape == [-1]
-    assert m.model_schema.targets[0].kind == TargetKind.REGRESSION
-    assert m.model_schema.targets[0].name == target_name
-    feat_names = {f.name for f in m.model_schema.features}
+    assert m.targets[0].kind == TargetKind.REGRESSION
+    assert m.targets[0].name == target_name
+    feat_names = {f.name for f in schema_features(m)}
     assert "color" in feat_names
     assert "size" in feat_names
-    for feat in m.model_schema.features:
+    for feat in schema_features(m):
         assert feat.type.dtype == omle.DataType.STRING
         assert feat.type.shape == [-1]
 

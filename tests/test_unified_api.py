@@ -32,7 +32,7 @@ class TestObjectDispatch:
         X, y = binary_data
         pipe = make_pipeline(StandardScaler(), LogisticRegression(max_iter=300)).fit(X, y)
         m = to_omle(pipe, X=X)
-        assert [n.op for n in m.nodes] == ["StandardScaler", "Linear"]
+        assert [n.op for n in m.nodes] == ["Cast", "StandardScaler", "Linear"]  # float32 data widened
         assert omle.validate(m).is_valid
 
     def test_xgboost_sklearn_wrapper(self, binary_data):

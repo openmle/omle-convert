@@ -66,13 +66,20 @@ from .._common import (
     _df_uniform_dtype,
     _is_str_dtype,
     _namespace_version,
+    attach_schema,
+    fold_input_imputers,
+    label_predictions,
     make_auxiliary_data,
     make_input_spec,
     make_input_specs,
     make_metadata,
     make_model_schema,
     make_output_specs,
+    name_outputs_after_target,
     numpy_input_dtype,
+    propagate_field_names,
+    str_or_null,
+    widen_inputs,
 )
 from ._builder import Builder
 from ._estimators import (
@@ -87,7 +94,7 @@ from ._estimators import (
     _VOTING_CLASSES,
     convert_estimator_to_node,
 )
-from ._transformers import convert_transformer
+from ._transformers import _placeholder_names, convert_transformer
 from ._xgboost_lgbm import _CB_CLASSES, _LGB_CLASSES, _XGB_CLASSES
 
 # ── Public API ────────────────────────────────────────────────────────────────
@@ -137,7 +144,7 @@ def from_sklearn(
         Column names for the raw input tensor.  Inferred from the model when
         possible (``feature_names_in_``).
     target_name:
-        Name for the target variable in ``ModelSchema``.
+        Name for the target variable in ``OMLEModel.targets``.
     class_labels:
         Class label strings for classification models.  Inferred from
         ``model.classes_`` when available.
@@ -170,6 +177,25 @@ def from_sklearn(
         import sklearn  # noqa: F401
     except ImportError as e:
         raise ImportError("scikit-learn is required: pip install scikit-learn") from e
+
+    # A bare LightGBM or XGBoost estimator trained on string categorical
+    # columns needs their encoding into the booster's category codes, which
+    # only its own converter writes; it hands back here when there are none.
+    if type(model).__name__ in (_LGB_CLASSES | _XGB_CLASSES):
+        import pandas as pd
+
+        from .._common import _is_string_categorical
+        if isinstance(X, pd.DataFrame) and any(_is_string_categorical(X[c]) for c in X.columns):
+            if type(model).__name__ in _LGB_CLASSES:
+                from ..lightgbm import from_lightgbm as native
+            else:
+                from ..xgboost import from_xgboost as native
+            return native(
+                model, X=X, feature_names=feature_names, target_name=target_name,
+                class_labels=class_labels, model_name=model_name, model_version=model_version,
+                copyright=copyright, n_verify=n_verify, n_warmup=n_warmup,
+                n_warmup_repeat=n_warmup_repeat, n_sample=n_sample, verify_atol=verify_atol,
+                verify_rtol=verify_rtol, random_state=random_state)
 
     builder = Builder()
 
@@ -249,11 +275,11 @@ def from_sklearn(
             type=omle.TensorType(dtype=omle.DataType.STRING, shape=[-1]),
         )]
     else:
-        # The input's dtype is the precision the model computes in. A bare
-        # estimator gets its framework's own (float32 for XGBoost and CatBoost);
-        # behind scikit-learn preprocessing, which computes in float64, the
-        # input is float64, and a booster at the end still compares in float32
-        # because its thresholds are stored as float32.
+        # The input's dtype is the training data's (X's); without X, the
+        # framework's own precision (float32 for a bare tree estimator, XGBoost
+        # or CatBoost; float64 behind preprocessing). The precision the model
+        # computes in is the graph's: see widen_inputs below, and the float32
+        # thresholds of trees that compare in float32.
         input_specs = make_input_specs(raw_feat_names, df=_df,
                                        feature_dtype=feat_dtype if not pre_steps
                                        else omle.DataType.FLOAT64,
@@ -335,15 +361,33 @@ def from_sklearn(
         if any(n.op == "Derive" for n in builder.nodes) else [],
         inputs=input_specs,
         outputs=output_specs,
-        model_schema=make_model_schema(raw_feat_names, task, target_name, class_labels,
-                                       df=_df,
-                                       feature_dtype=omle.DataType.STRING if _text_input else feat_dtype),
         nodes=builder.nodes,
         tensor_entries=builder.tensor_entries,
     )
+    attach_schema(omle_model, make_model_schema(raw_feat_names, task, target_name, class_labels,
+                                       df=_df,
+                                       # Picks the features' measure level;
+                                       # a feature has its input's type.
+                                       feature_dtype=omle.DataType.STRING if _text_input
+                                       else feat_dtype if not pre_steps
+                                       else omle.DataType.FLOAT64))
+    propagate_field_names(omle_model)
+    # The input is the training data; the model computes at its framework's
+    # precision (scikit-learn preprocessing and linear models in float64).
+    widen_inputs(omle_model, feat_dtype if not pre_steps else omle.DataType.FLOAT64)
+    # An imputer on raw input columns becomes their missing policy.
+    fold_input_imputers(omle_model)
+    # The prediction is what predict gives: the model's own class label (not
+    # its position) when its classes are not 0..K-1. Names a caller passes in
+    # class_labels label the target only.
+    if task in (TaskType.BINARY, TaskType.MULTICLASS) and _output_classes(model) is None:
+        label_predictions(omle_model, _class_labels(estimator, n_classes), "y_pred")
 
+    renamed = name_outputs_after_target(omle_model, target_name)
     if X is not None:
         output_map = _get_sklearn_outputs(model, X, task) if n_verify > 0 else None
+        if output_map:
+            output_map = {renamed.get(k, k): v for k, v in output_map.items()}
         make_auxiliary_data(
             omle_model, X, output_map,
             n_verify=n_verify, n_warmup=n_warmup, n_warmup_repeat=n_warmup_repeat,
@@ -408,20 +452,33 @@ def _transformer_model(model, steps, X, raw_feat_names, model_name, model_versio
     if isinstance(current, list):
         raise NotImplementedError("from_sklearn: a transformer whose output is several "
                                   "columns of different types")
-    try:
-        width = len(model.get_feature_names_out())
-    except Exception:
-        width = -1
-    out = "transformed"
     # A sparse result (a one-hot) is the output densified, as a dense matrix.
     producer = next((n for n in reversed(builder.nodes)
                      if any(o.name == current for o in n.outputs)), None)
+    # The width the graph declares, else one column per get_feature_names_out()
+    # name; the names only when there is one per column (see _names_fit).
+    src = (next(o for o in producer.outputs if o.name == current)
+           if producer is not None else None)
+    try:
+        names = [str(n) for n in model.get_feature_names_out()]
+    except Exception:
+        names = []
+    if _placeholder_names(names):
+        names = []
+    declared = (src.type.shape[-1] if src is not None and src.type is not None
+                and len(src.type.shape) >= 2 else -1)
+    width = declared if declared > 0 else (len(names) or -1)
+    field_names = (names if len(names) == width
+                   else list(src.field_names) if src is not None
+                   and len(src.field_names) == width else [])
+    out = "transformed"
     final_op = "SparseToDense" if producer is not None and producer.op == "DenseToSparse" \
         else "Identity"
     builder.add_node(omle.Node(
         name=builder.unique_name("transformed_output"), domain="omle.core", op=final_op,
         inputs=[omle.NodeInput(name=current)],
         outputs=[omle.NodeOutput(name=out, role=omle.OutputRole.TRANSFORMED_VALUE,
+                                 field_names=field_names,
                                  type=omle.TensorType(dtype=omle.DataType.FLOAT64,
                                                       shape=[-1, width]))]))
     if text_input:
@@ -439,11 +496,14 @@ def _transformer_model(model, steps, X, raw_feat_names, model_name, model_versio
         if any(n.op == "Derive" for n in builder.nodes) else [],
         inputs=input_specs,
         outputs=[omle.OutputSpec(name=out, role=omle.OutputRole.TRANSFORMED_VALUE,
+                                 field_names=field_names,
                                  type=omle.TensorType(dtype=omle.DataType.FLOAT64,
                                                       shape=[-1, width]))],
         nodes=builder.nodes,
         tensor_entries=builder.tensor_entries,
     )
+    widen_inputs(omle_model, omle.DataType.FLOAT64)
+    propagate_field_names(omle_model)
     if X is not None:
         output_map = None
         if n_verify > 0:
@@ -628,8 +688,10 @@ def _class_labels(estimator, n_classes: int) -> list:
     classes = getattr(estimator, "classes_", None)
     if classes is None:
         return list(range(n_classes))
-    # Multi-output: classes_ is a list of per-output arrays — not a single label list
-    if len(classes) > 0 and hasattr(classes[0], "__len__"):
+    # Multi-output: classes_ is a list of per-output arrays — not a single label
+    # list. A string label has a length too, which this test used to take for
+    # an array, so string classes came out as 0..K-1.
+    if len(classes) > 0 and hasattr(classes[0], "__len__") and not isinstance(classes[0], (str, bytes)):
         return list(range(n_classes))
     return list(classes)
 
@@ -736,23 +798,20 @@ def _get_sklearn_outputs(model, X, task: TaskType) -> dict:
             return {"y_pred": pred}
         raw = np.asarray(raw, dtype=np.float32)
         if task == TaskType.BINARY:
-            return {
-                "y_pred": np.asarray(model.predict(X), dtype=np.float32),
-                "y_prob": raw,
-            }
+            return {"y_pred": _predicted_labels(model, model.predict(X)), "y_prob": raw}
         # predict, not the most probable class: an SVC's label is its
         # one-vs-one vote, which its probabilities need not agree with.
-        return {"y_pred": _class_index(model, model.predict(X)), "y_prob": raw}
+        return {"y_pred": _predicted_labels(model, model.predict(X)), "y_prob": raw}
 
     # Models without predict_proba (e.g. LinearSVC)
-    return {"y_pred": _class_index(model, model.predict(X))}
+    return {"y_pred": _predicted_labels(model, model.predict(X))}
 
 
-def _class_index(model, labels) -> np.ndarray:
-    """predict's labels as indices into classes_, which y_pred holds."""
-    classes = getattr(model, "classes_", None)
+def _predicted_labels(model, labels) -> np.ndarray:
+    """What y_pred holds: predict's labels, which the model gives as they are
+    unless its classes are 0..K-1 (then also their positions)."""
+    import numpy as np
     labels = np.asarray(labels)
-    if classes is None or np.ndim(classes) != 1 or labels.ndim != 1:
-        return labels.astype(np.float32)
-    index = {c: i for i, c in enumerate(np.asarray(classes).tolist())}
-    return np.array([index.get(v, v) for v in labels.tolist()], dtype=np.float32)
+    if labels.dtype.kind in "OUS":
+        return np.array([str_or_null(v) for v in labels.tolist()], dtype=object)
+    return labels.astype(np.float64)

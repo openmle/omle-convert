@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re as _re
+from dataclasses import dataclass, field, replace
 from typing import Optional, Union
 
 import omle
@@ -56,6 +57,24 @@ def _cat_data_type(cat_dtype) -> omle.DataType:
     if pd.api.types.is_float_dtype(cat_dtype):
         return omle.DataType.FLOAT64
     return omle.DataType.STRING
+
+
+def str_or_null(v) -> Optional[str]:
+    """A value as a string cell: None, a null (missing) string, when it is
+    missing -- None, a float NaN or pandas.NA -- and str(v) otherwise.
+
+    str() would make a missing value the text "None" or "nan", which a model
+    then matches as an ordinary category.
+    """
+    if v is None or type(v).__name__ == "NAType":
+        return None
+    if not isinstance(v, str):
+        try:
+            if v != v:  # NaN, numpy's included
+                return None
+        except (TypeError, ValueError):
+            pass
+    return str(v)
 
 
 def _token_row(v):
@@ -565,23 +584,14 @@ def make_input_specs(
 ) -> list[omle.InputSpec]:
     """Return per-column InputSpecs when *df* is a DataFrame, else a single 'X' tensor.
 
-    An InputSpec's dtype is the precision the model computes in (the spec's
-    numeric precision rule: a consumer converts supplied data to it), so a
-    floating-point input is declared at the framework's own precision,
-    *feature_dtype*, whatever the dtype of the sample data: scikit-learn fed
-    float32 still computes a linear model in float64, XGBoost fed float64
-    still compares in float32. Integer, boolean and string columns keep their
-    own types. *input_dtype*, the sample array's dtype, no longer decides it.
+    An InputSpec's dtype is the data the model takes: the training data's
+    dtype, as the sample *df* or *input_dtype* (the sample array's dtype) shows
+    it. A consumer converts supplied data to it. Without sample data the
+    framework's own precision, *feature_dtype*, stands in. The precision the
+    model computes in is the graph's (see widen_inputs).
     """
-    floats = (omle.DataType.FLOAT32, omle.DataType.FLOAT64)
-
-    def precision(dtype):
-        return feature_dtype if dtype in floats and feature_dtype in floats else dtype
-
     if df is not None:
         uniform = _df_uniform_dtype(df)
-        if uniform is not None:
-            uniform = precision(uniform)
         if uniform is not None:
             return [omle.InputSpec(
                 name="X",
@@ -591,12 +601,12 @@ def make_input_specs(
         return [
             omle.InputSpec(
                 name=name,
-                type=omle.TensorType(dtype=precision(dtype), shape=[-1]),
+                type=omle.TensorType(dtype=dtype, shape=[-1]),
             )
             for name, dtype, _, _domain in col_info
         ]
     n = len(feature_names)
-    spec_dtype = precision(input_dtype) if input_dtype is not None else feature_dtype
+    spec_dtype = input_dtype if input_dtype is not None else feature_dtype
     return [omle.InputSpec(
         name="X",
         type=omle.TensorType(dtype=spec_dtype, shape=[-1, n]),
@@ -691,6 +701,51 @@ def _dtype_for_class_labels(class_labels: list) -> omle.DataType:
 _FLOAT_DTYPES = frozenset({omle.DataType.FLOAT32, omle.DataType.FLOAT64})
 
 
+def _Src(source: str, feature: omle.Feature) -> tuple[str, omle.Feature]:
+    return (source, feature)
+
+
+@dataclass
+class ConverterSchema:
+    """A model's features, each with the input it belongs to, and its targets.
+
+    The converters build this before the model exists; attach_schema then puts
+    each feature on its input (InputSpec.features) and the targets on the model.
+    features and sources are parallel: sources[i] is the input features[i]
+    describes.
+    """
+
+    features: list = field(default_factory=list)
+    sources: list = field(default_factory=list)
+    targets: list = field(default_factory=list)
+
+
+def attach_schema(model: omle.OMLEModel, schema: Optional[ConverterSchema]) -> omle.OMLEModel:
+    """Put schema's features on their inputs and its targets on model.
+
+    The feature of an [N] input carries no name (it is the input's); a feature
+    type equal to its input's is left out; and a discrete domain, which the
+    converters take from the training values, documents them rather than
+    rejecting others (INVALID_AS_IS): the model's own encoders decide what an
+    unseen value becomes.
+    """
+    if schema is None:
+        return model
+    model.targets = list(schema.targets)
+    inputs = {i.name: i for i in model.inputs}
+    for feat, src in zip(schema.features, schema.sources, strict=True):
+        spec = inputs.get(src)
+        if spec is None:
+            continue
+        column = spec.type is None or len(spec.type.shape) <= 1
+        if column:
+            feat = replace(feat, name=None, range=None, index=0)
+        if feat.domain is not None and feat.domain.discrete is not None:
+            feat = replace(feat, invalid_value_policy=omle.InvalidValuePolicy.INVALID_AS_IS)
+        spec.features.append(feat)
+    return model
+
+
 def make_model_schema(
     feature_names: list[str],
     task: TaskType,
@@ -701,13 +756,11 @@ def make_model_schema(
     feature_dtype: omle.DataType = omle.DataType.FLOAT32,
     per_feature_inputs: bool = False,
     no_targets: bool = False,
-) -> omle.ModelSchema:
-    """Build ModelSchema.
+) -> "ConverterSchema":
+    """Build the features and targets for a model (see ConverterSchema).
 
-    Feature.type.dtype always reflects the framework's internal *feature_dtype*
-    for float columns.  InputSpec.type.dtype (set separately) reflects the actual
-    training-data dtype when a DataFrame is provided.  Non-float columns (string,
-    int, bool) keep their own dtype in Feature.type.
+    A feature has its input's type (Feature has no type of its own);
+    *feature_dtype* only picks the measure level of float columns.
     """
     if df is not None:
         col_info = df_column_info(df)
@@ -715,74 +768,56 @@ def make_model_schema(
         if uniform is not None:
             col_names = [name for name, *_ in col_info]
             nr = _try_name_range(col_names)
-            eff_dtype = feature_dtype
-            measure = _measure_level_for_dtype(eff_dtype)
+            measure = _measure_level_for_dtype(feature_dtype)
             if nr is not None:
-                features = [omle.Feature(
+                features = [_Src("X", omle.Feature(
                     range=nr,
-                    source="X",
                     index=0,
-                    type=omle.TensorType(dtype=eff_dtype, shape=[-1]),
                     measure_level=measure,
-                )]
+                ))]
             else:
                 features = [
-                    omle.Feature(
+                    _Src("X", omle.Feature(
                         name=name,
-                        source="X",
                         index=i,
-                        type=omle.TensorType(dtype=eff_dtype, shape=[-1]),
                         measure_level=measure,
-                    )
+                    ))
                     for i, (name, *_) in enumerate(col_info)
                 ]
         else:
             features = [
-                omle.Feature(
+                _Src(name, omle.Feature(
                     name=name,
-                    source=name,
-                    index=0,
-                    type=omle.TensorType(
-                        dtype=feature_dtype if dtype in _FLOAT_DTYPES else dtype,
-                        shape=[-1],
-                    ),
                     measure_level=measure,
                     domain=domain,
-                )
+                ))
                 for name, dtype, measure, domain in col_info
             ]
     else:
         measure = _measure_level_for_dtype(feature_dtype)
         if per_feature_inputs:
             features = [
-                omle.Feature(
+                _Src(name, omle.Feature(
                     name=name,
-                    source=name,
-                    index=0,
-                    type=omle.TensorType(dtype=feature_dtype, shape=[-1]),
                     measure_level=measure,
-                )
+                ))
                 for name in feature_names
             ]
         else:
             nr = _try_name_range(feature_names)
             if nr is not None:
-                features = [omle.Feature(
+                features = [_Src("X", omle.Feature(
                     range=nr,
-                    source="X",
                     index=0,
-                    type=omle.TensorType(dtype=feature_dtype, shape=[-1]),
                     measure_level=measure,
-                )]
+                ))]
             else:
                 features = [
-                    omle.Feature(
+                    _Src("X", omle.Feature(
                         name=name,
-                        source="X",
                         index=i,
-                        type=omle.TensorType(dtype=feature_dtype, shape=[-1]),
                         measure_level=measure,
-                    )
+                    ))
                     for i, name in enumerate(feature_names)
                 ]
 
@@ -813,7 +848,8 @@ def make_model_schema(
             class_labels=[_scalar_for_value(c) for c in raw],
         )]
 
-    return omle.ModelSchema(features=features, targets=targets)
+    return ConverterSchema(features=[f for _, f in features],
+                           sources=[src for src, _ in features], targets=targets)
 
 
 # Operator-set versions come from omle's registry, which is where they are
@@ -980,7 +1016,7 @@ def _make_input_entries(
                     in_shape = [n_rows, max_len]
                 else:
                     # Scalar string input (e.g. Tokenizer sentence column).
-                    flat = [str(v) for v in rows_in]
+                    flat = [str_or_null(v) for v in rows_in]
                     in_shape = [n_rows]
                 tensor = omle.Tensor(
                     name=in_name,
@@ -1019,7 +1055,7 @@ def _make_input_entries(
                                 for t in (row + [""] * (max_len - len(row)))]
                         col_shape = [n_rows, max_len]
                     else:
-                        flat = [str(v) for v in rows_in]
+                        flat = [str_or_null(v) for v in rows_in]
                         col_shape = [n_rows, 1]
                     tensor = omle.Tensor(
                         name=col,
@@ -1261,3 +1297,473 @@ def make_auxiliary_data(
     model.verification = verification
     model.warmup = warmup
     model.sample_inputs = sample_inputs
+
+
+# ── Column names through the graph ───────────────────────────────────────────
+# A node output's field_names name its columns (omle.proto: for [N, D], D
+# names). An operator that keeps its input's columns, or selects some of them,
+# passes their names on; one that makes new columns (PCA, a one-hot encoding
+# without a converter naming it, a model's scores) leaves them unnamed, and so
+# does any operator whose inputs are all unnamed. With several inputs of which
+# some are named, an unnamed one is named after its tensor: <tensor> for an [N]
+# column, <tensor>_0, <tensor>_1, … for an [N, k] one.
+
+# Output column j is input column j, in order (counting every input's columns).
+_KEEPS_COLUMNS = frozenset({
+    "Identity", "Cast", "Clip", "SparseToDense", "DenseToSparse",
+    "StandardScaler", "MinMaxScaler", "RobustScaler", "MaxAbsScaler", "Normalizer",
+    "PowerTransformer", "QuantileTransformer", "Bucketizer", "Discretizer",
+    "NormContinuous", "OrdinalEncoder", "LabelEncoder", "NormDiscrete", "MapValues",
+    "Imputer", "KNNImputer", "Binarizer", "TfIdfTransformer",
+    "Concat",
+})
+
+
+def _width(t) -> int:
+    """The column count a type declares: 1 for [N], else the last dim (-1 if unknown)."""
+    if t is None or not t.shape:
+        return -1
+    return 1 if len(t.shape) == 1 else int(t.shape[-1])
+
+
+def _ref(inp) -> tuple[str, str]:
+    name = inp.name
+    return (name.value, name.field) if hasattr(name, "value") else (str(name), "")
+
+
+def propagate_field_names(model: omle.OMLEModel) -> omle.OMLEModel:
+    """Name the columns of every node output that keeps or selects named columns.
+
+    Only fills outputs that have no field_names, and only when the names fit the
+    declared width; model outputs then take their node output's names. A matrix
+    input's columns are named by its features, when they cover all of them.
+    """
+    names: dict[str, list[str]] = {}
+    width = {i.name: _width(i.type) for i in model.inputs}
+    rank1 = {i.name for i in model.inputs if i.type is not None and len(i.type.shape) == 1}
+    for i in model.inputs:
+        if width[i.name] > 1 and i.column_names():
+            names[i.name] = i.column_names()
+
+    def input_names(inp):
+        value, fld = _ref(inp)
+        if fld:
+            return [fld]
+        return names.get(value)
+
+    def tensor_names(inp):
+        """An unnamed input's columns, named after its tensor; None if its width is unknown."""
+        value, _ = _ref(inp)
+        w = width.get(value, -1)
+        if value in rank1:
+            return [value]
+        return [f"{value}_{j}" for j in range(w)] if w > 0 else None
+
+    def walk(nodes):
+        for node in nodes:
+            if node.composite is not None:
+                walk(node.composite.nodes)
+            for o in node.outputs:
+                width[o.name] = _width(o.type)
+                if o.type is not None and len(o.type.shape) == 1:
+                    rank1.add(o.name)
+                if o.field_names:
+                    names[o.name] = list(o.field_names)
+                    continue
+                got = None
+                if node.op in _KEEPS_COLUMNS:
+                    parts = [input_names(i) for i in node.inputs]
+                    if parts and any(parts):
+                        parts = [p or tensor_names(i) for p, i in zip(parts, node.inputs,
+                                                                     strict=True)]
+                        if all(parts):
+                            got = [n for p in parts for n in p]
+                elif node.op == "TakeSlots" and len(node.inputs) == 1:
+                    src = input_names(node.inputs[0])
+                    idx = next((a.ints for a in node.attributes
+                                if a.name == "indices" and a.ints is not None), None)
+                    if src and idx and all(0 <= k < len(src) for k in idx):
+                        got = [src[k] for k in idx]
+                w = _width(o.type)
+                if got and w > 0 and len(got) == w:
+                    o.field_names = got
+                    names[o.name] = got
+
+    walk(model.nodes)
+    for spec in model.outputs:
+        if not spec.field_names and spec.name in names \
+                and len(names[spec.name]) == _width(spec.type):
+            spec.field_names = list(names[spec.name])
+    return model
+
+
+def labels_are_indices(class_labels) -> bool:
+    """Whether a classifier's classes are 0..K-1, so the position of a class
+    is its label."""
+    try:
+        return [int(c) for c in class_labels] == list(range(len(class_labels))) and all(
+            not isinstance(c, (str, bytes)) and float(c) == int(c) for c in class_labels)
+    except (TypeError, ValueError):
+        return False
+
+
+def label_predictions(model: omle.OMLEModel, class_labels: list,
+                      pred_name: Optional[str] = None) -> omle.OMLEModel:
+    """Make a classifier's prediction its class label, as the framework's
+    predict gives it, instead of the class's position.
+
+    The prediction output's producer is renamed ``<name>_index`` and a
+    MapValues maps the position to class_labels[position] under the original
+    name: a STRING output for string classes, else INT64 or FLOAT64. Nothing
+    changes when the classes are 0..K-1, where the two are the same.
+    """
+    if not class_labels or labels_are_indices(class_labels):
+        return model
+    spec = next((o for o in model.outputs if o.role == omle.OutputRole.PREDICTION
+                 and (pred_name is None or o.name == pred_name)), None)
+    if spec is None:
+        return model
+    producer_out = next((o for n in model.nodes for o in n.outputs if o.name == spec.name), None)
+    if producer_out is None:
+        return model
+    index_name = f"{spec.name}_index"
+    producer_out.name = index_name
+    strings = any(isinstance(c, (str, bytes)) for c in class_labels) or any(
+        type(c).__name__ == "str_" for c in class_labels)
+    n = len(class_labels)
+    if strings:
+        values = omle.Tensor(type=omle.TensorType(dtype=omle.DataType.STRING, shape=[n]),
+                             string_data=[str_or_null(c) for c in class_labels])
+        dtype = omle.DataType.STRING
+    else:
+        integral = all(float(c) == int(c) for c in class_labels)
+        values = omle.Tensor(type=omle.TensorType(dtype=omle.DataType.FLOAT64, shape=[n]),
+                             float64_data=[float(c) for c in class_labels])
+        dtype = omle.DataType.INT64 if integral else omle.DataType.FLOAT64
+    keys = omle.Tensor(type=omle.TensorType(dtype=omle.DataType.FLOAT64, shape=[n]),
+                       float64_data=[float(i) for i in range(n)])
+    shape = list(spec.type.shape) if spec.type is not None else [-1]
+    model.nodes.append(omle.Node(
+        name=f"{spec.name}_label", domain="omle.feature", op="MapValues",
+        inputs=[omle.NodeInput(name=index_name)],
+        outputs=[omle.NodeOutput(name=spec.name, role=omle.OutputRole.PREDICTION,
+                                 type=omle.TensorType(dtype=dtype, shape=shape))],
+        attributes=[omle.Attribute(name="keys", tensor=keys),
+                    omle.Attribute(name="values", tensor=values),
+                    omle.Attribute(name="output_dtype", s=dtype.name)]))
+    spec.type = omle.TensorType(dtype=dtype, shape=shape)
+    if not any(i.namespace == "omle.feature" for i in model.operator_imports):
+        model.operator_imports.append(omle.NamespaceImport(
+            namespace="omle.feature", version=_namespace_version("omle.feature")))
+    return model
+
+
+# What each output named after the default target becomes: y_pred -> <target>_pred.
+_TARGET_OUTPUTS = {"y_pred": "pred", "y_prob": "prob"}
+
+
+def name_outputs_after_target(model: omle.OMLEModel, target_name: Optional[str]) -> dict:
+    """Name the y_pred and y_prob outputs after the target, <target>_pred and
+    <target>_prob, when it is not the default "y". Returns old name -> new
+    name, for anything keyed by output name (expected verification outputs).
+
+    Every reference is renamed with the definition: node outputs and inputs,
+    expression refs, composite aliases and predicate columns, at any depth,
+    and the label lookup's helpers (y_pred_index, the y_pred_label node). A
+    name already in use keeps the old one.
+    """
+    if not target_name or target_name == "y":
+        return {}
+    import dataclasses
+
+    from omle.ir.expression import Expression
+
+    taken = {i.name for i in model.inputs}
+
+    def walk_names(obj, out):
+        if isinstance(obj, list):
+            for x in obj:
+                walk_names(x, out)
+        elif dataclasses.is_dataclass(obj) and not isinstance(obj, type):
+            if isinstance(obj, omle.NodeOutput):
+                out.add(obj.name)
+            for f in dataclasses.fields(obj):
+                walk_names(getattr(obj, f.name), out)
+    walk_names(model.nodes, taken)
+
+    names = {}
+    for spec in model.outputs:
+        suffix = _TARGET_OUTPUTS.get(spec.name)
+        if suffix:
+            new = f"{target_name}_{suffix}"
+            if new not in taken:
+                names[spec.name] = new
+    if "y_pred" in names and "y_pred_index" in taken and f"{names['y_pred']}_index" not in taken:
+        names["y_pred_index"] = f"{names['y_pred']}_index"
+    if not names:
+        return {}
+
+    def rename(obj):
+        if isinstance(obj, list):
+            for x in obj:
+                rename(x)
+            return
+        if not dataclasses.is_dataclass(obj) or isinstance(obj, type):
+            return
+        if isinstance(obj, omle.NodeOutput):
+            obj.name = names.get(obj.name, obj.name)
+        elif isinstance(obj, omle.NameRef):
+            obj.value = names.get(obj.value, obj.value)
+        elif isinstance(obj, Expression) and obj.ref is not None:
+            obj.ref = names.get(obj.ref, obj.ref)
+        elif isinstance(obj, omle.Node) and obj.name == "y_pred_label" and "y_pred" in names:
+            obj.name = f"{names['y_pred']}_label"
+        for attr in ("from_name", "to_name", "column"):
+            v = getattr(obj, attr, None)
+            if isinstance(v, str) and v in names:
+                setattr(obj, attr, names[v])
+        for f in dataclasses.fields(obj):
+            rename(getattr(obj, f.name))
+
+    rename(model.nodes)
+    for spec in model.outputs:
+        spec.name = names.get(spec.name, spec.name)
+    return names
+
+
+def widen_inputs(model: omle.OMLEModel, precision: omle.DataType) -> omle.OMLEModel:
+    """Compute a FLOAT32 input at FLOAT64 where the framework does.
+
+    An input declares the training data's dtype. A framework that computes in
+    float64 (scikit-learn's linear models and preprocessing, LightGBM,
+    statsmodels) reads float32 data widened: a Cast to FLOAT64 after each
+    FLOAT32 input, the graph reading it instead. Widening is exact. A
+    framework computing in float32 needs nothing here: its trees round their
+    inputs to their FLOAT32 thresholds.
+    """
+    if precision != omle.DataType.FLOAT64:
+        return model
+    import dataclasses
+    taken = {i.name for i in model.inputs} | {o.name for n in model.nodes for o in n.outputs}
+    renames = {}
+    for spec in model.inputs:
+        if spec.type is None or spec.type.dtype != omle.DataType.FLOAT32:
+            continue
+        name = f"{spec.name}_f64"
+        while name in taken:
+            name += "_"
+        taken.add(name)
+        renames[spec.name] = name
+
+    if not renames:
+        return model
+
+    def rename(obj):
+        if isinstance(obj, list):
+            for x in obj:
+                rename(x)
+            return
+        if not dataclasses.is_dataclass(obj) or isinstance(obj, type):
+            return
+        if isinstance(obj, omle.NameRef):
+            obj.value = renames.get(obj.value, obj.value)
+            return
+        if isinstance(obj, omle.Node) and obj.composite is not None:
+            # A composite's inner graph refers to its own aliases, not to the
+            # model's inputs: only its inputs are renamed.
+            rename(obj.inputs)
+            return
+        if isinstance(obj, omle.Node):
+            rename(obj.inputs)
+            for a in obj.attributes:
+                if a.expr is not None:
+                    _rename_expr_refs(a.expr, renames)
+            return
+        for f in dataclasses.fields(obj):
+            rename(getattr(obj, f.name))
+
+    rename(model.nodes)
+    for spec in model.outputs:
+        spec.name = renames.get(spec.name, spec.name)
+    casts = [omle.Node(
+        name=new, domain="omle.core", op="Cast",
+        inputs=[omle.NodeInput(name=old)],
+        outputs=[omle.NodeOutput(name=new, type=omle.TensorType(
+            dtype=omle.DataType.FLOAT64,
+            shape=list(next(i for i in model.inputs if i.name == old).type.shape)))],
+        attributes=[omle.Attribute(name="output_dtype", s="FLOAT64")]) for old, new in renames.items()]
+    model.nodes[:0] = casts
+    if not any(i.namespace == "omle.core" for i in model.operator_imports):
+        model.operator_imports.append(omle.NamespaceImport(
+            namespace="omle.core", version=_namespace_version("omle.core")))
+    return model
+
+
+def _rename_expr_refs(expr, renames: dict) -> None:
+    if expr is None:
+        return
+    if getattr(expr, "ref", None) in renames:
+        expr.ref = renames[expr.ref]
+    apply = getattr(expr, "apply", None)
+    if apply is not None:
+        for arg in getattr(apply, "arguments", []) or []:
+            _rename_expr_refs(arg, renames)
+
+
+# ── Imputers folded into the inputs' features ────────────────────────────────
+
+def _fill_values(node: omle.Node, model: omle.OMLEModel, n: int) -> Optional[list]:
+    """An Imputer's per-column fills (numbers, strings or None), or None when
+    they cannot be read."""
+    attrs = {a.name: a for a in node.attributes}
+    a = attrs.get("fill_tensor")
+    if a is not None:
+        t = a.tensor
+        if t is None and a.tensor_ref is not None:
+            e = next((e for e in model.tensor_entries if e.id == a.tensor_ref.id), None)
+            t = e.dense if e is not None else None
+        if t is None:
+            return None
+        if t.type is not None and t.type.dtype == omle.DataType.STRING:
+            vals = list(t.string_data or [])
+        else:
+            vals = next((list(v) for v in (t.float64_data, t.float32_data, t.int64_data,
+                                           t.int32_data) if v), None)
+        return vals if vals is not None and len(vals) == n else None
+    a = attrs.get("fill_value")
+    if a is not None:
+        v = a.s if a.s is not None else a.f64 if a.f64 is not None else a.f32 if a.f32 is not None else a.i
+        return [v] * n if v is not None else None
+    return None
+
+
+def _references(model: omle.OMLEModel) -> "dict[str, int]":
+    """How many times each value name is read, at any depth: node inputs,
+    expression refs, aliases and model outputs."""
+    import dataclasses
+    from collections import Counter
+
+    from omle.ir.expression import Expression
+    refs: Counter = Counter()
+
+    def walk(obj):
+        if isinstance(obj, list):
+            for x in obj:
+                walk(x)
+            return
+        if not dataclasses.is_dataclass(obj) or isinstance(obj, type):
+            return
+        if isinstance(obj, omle.NameRef):
+            refs[obj.value] += 1
+            return
+        if isinstance(obj, Expression) and obj.ref is not None:
+            refs[obj.ref] += 1
+        if isinstance(obj, omle.NameAlias):
+            refs[obj.from_name] += 1
+            return
+        for f in dataclasses.fields(obj):
+            walk(getattr(obj, f.name))
+    walk(model.nodes)
+    for spec in model.outputs:
+        refs[spec.name] += 1
+    return refs
+
+
+def fold_input_imputers(model: omle.OMLEModel) -> omle.OMLEModel:
+    """Express an Imputer that fills raw input columns as those columns'
+    missing policy (MISSING_AS_VALUE and the fill) instead of a node.
+
+    It folds only when that changes nothing: the Imputer reads [N] model
+    inputs directly (at the top level, or inside a composite that passes them
+    in under their own names), no other node reads those inputs, and every
+    reader of the Imputer's output takes a variadic list of logical columns,
+    so it can read the inputs in its place (a Concat only when the dtypes
+    still agree). Any other Imputer (after another transformer, fed by a
+    missing-value marker, beside a MissingIndicator, a KNN or iterative
+    imputer) stays a node. A column whose fill is missing (null, NaN) keeps
+    the missing value as the Imputer did; an integer column, which cannot
+    hold one, takes only an integral fill.
+    """
+    import math
+
+    from omle.ir.types import Scalar
+    from omle.registry import load_operator_registry
+    try:
+        reg = load_operator_registry()
+    except Exception:
+        return model
+    inputs = {i.name: i for i in model.inputs}
+
+    def variadic_reader(node: omle.Node) -> bool:
+        if node.composite is not None or node.op == "Derive":
+            return False
+        op = reg.get(node.domain, node.op)
+        return op is not None and op.has_variadic_input
+
+    def graphs(nodes, depth=0):
+        yield nodes
+        for n in nodes:
+            if n.composite is not None:
+                yield from graphs(n.composite.nodes, depth + 1)
+
+    changed = True
+    while changed:
+        changed = False
+        refs = _references(model)
+        for nodes in graphs(model.nodes):
+            for node in list(nodes):
+                if node.domain != "omle.feature" or node.op != "Imputer" or len(node.outputs) != 1:
+                    continue
+                names = [i.name.value for i in node.inputs]
+                specs = [inputs.get(n) for n in names]
+                if any(s is None or s.type is None or len(s.type.shape) > 1 for s in specs):
+                    continue
+                # Each input is read here and, inside a composite, by the
+                # composite node that passes it in: nothing else.
+                depth_ok = all(refs[n] <= (1 if nodes is model.nodes else 2) for n in names)
+                if not depth_ok:
+                    continue
+                out = node.outputs[0].name
+                readers = [n for n in nodes if any(i.name.value == out for i in n.inputs)]
+                if refs[out] != sum(sum(1 for i in r.inputs if i.name.value == out) for r in readers):
+                    continue            # read by an expression, an alias or an output
+                if not readers or not all(variadic_reader(r) for r in readers):
+                    continue
+                if any(r.op == "Concat" for r in readers):
+                    dtypes = {s.type.dtype for s in specs}
+                    others = {inputs[i.name.value].type.dtype for r in readers for i in r.inputs
+                              if i.name.value != out and i.name.value in inputs}
+                    if len(dtypes | others) > 1:
+                        continue
+                fills = _fill_values(node, model, len(names))
+                if fills is None:
+                    continue
+                for spec, fill in zip(specs, fills, strict=True):
+                    if fill is None or (isinstance(fill, float) and math.isnan(fill)):
+                        continue                  # stays missing, as the Imputer leaves it
+                    dtype = spec.type.dtype
+                    if dtype == omle.DataType.STRING:
+                        value = Scalar.string(str(fill))
+                    elif dtype in (omle.DataType.FLOAT32, omle.DataType.FLOAT64):
+                        value = Scalar.float(float(fill))
+                    elif float(fill) == int(float(fill)):
+                        value = Scalar.int(int(float(fill)))
+                    else:
+                        continue                  # an integer column holds no missing value
+                    if not spec.features:
+                        spec.features.append(omle.Feature())
+                    f = spec.features[0]
+                    f.missing_value_policy = omle.MissingValuePolicy.MISSING_AS_VALUE
+                    f.missing_replacement_value = value
+                for r in readers:
+                    new = []
+                    for i in r.inputs:
+                        new.extend([omle.NodeInput(name=n) for n in names]
+                                   if i.name.value == out else [i])
+                    r.inputs = new
+                nodes.remove(node)
+                changed = True
+                break
+            if changed:
+                break
+    return model

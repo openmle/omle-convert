@@ -30,19 +30,19 @@ Both produce an equivalent `TreeEnsemble`, but the serialized bytes differ. Call
 
 Split direction: XGBoost uses `< threshold` (go to `yes` branch). Missing values routed to the `missing` child.
 
-## Input and feature dtypes
+## Input dtypes
 
-An `InputSpec`'s dtype is the precision the model computes in (the OMLE numeric precision rule: a consumer converts supplied data to it), so floating-point inputs are declared at XGBoost's own precision, `FLOAT32`, whatever the sample data's dtype. Integer, boolean and string columns keep their types.
+An `InputSpec`'s dtype is the data the model takes: the training data's dtype, from the sample `X` (a consumer converts supplied data to it). Without `X`, a float input is declared `FLOAT32`, XGBoost's own precision. Integer, boolean and string columns keep their types. A feature has its input's type.
 
-| Scenario | `InputSpec.type.dtype` | `Feature.type.dtype` (floats) |
-|---|---|---|
-| numpy `float32` array | `FLOAT32` | `FLOAT32` |
-| numpy `float64` array | `FLOAT32` (XGBoost casts to float32) | `FLOAT32` |
-| DataFrame with mixed column dtypes | float columns `FLOAT32`; other columns their own dtype | `FLOAT32` (float columns only) |
-| no `X` — model has categorical features | per-column specs; categorical → `INT64`, numeric → `FLOAT32` | `FLOAT32` |
-| no `X` — pure-numeric model | single `X` matrix at `FLOAT32` | `FLOAT32` |
+| Scenario | `InputSpec.type.dtype` |
+|---|---|
+| numpy `float32` array | `FLOAT32` |
+| numpy `float64` array | `FLOAT64` |
+| DataFrame with mixed column dtypes | each column its own dtype |
+| no `X` — model has categorical features | per-column specs; categorical → `INT64`, numeric → `FLOAT32` |
+| no `X` — pure-numeric model | single `X` matrix at `FLOAT32` |
 
-XGBoost converts all numeric input to `float32` internally regardless of input precision. Non-float columns (int, bool, categorical) retain their own dtype in `Feature.type`; only float columns are overridden to `FLOAT32`.
+XGBoost compares in float32 whatever the data's precision. The converted model says so through its trees: their split thresholds are `FLOAT32`, and a tree with `FLOAT32` thresholds rounds its inputs to float32 before comparing (omle.proto, `split_threshold`).
 
 **Without X (CLI / model-file-only path):** If the model has categorical features (`feature_types='c'`), this proves it was trained on a DataFrame, so per-column `InputSpec`s are emitted using the real column names — `INT64` for categorical columns (callers pass integer codes directly, as XGBoost never sees raw strings) and `FLOAT32` for numeric columns. No `LabelEncoder` nodes are emitted because XGBoost does not store the category label strings. For pure-numeric models a single matrix `InputSpec` named `X` at `FLOAT32` is emitted instead.
 

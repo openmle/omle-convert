@@ -52,6 +52,9 @@ from omle.ir.types import TensorValue
 
 from ._common import (
     TaskType,
+    attach_schema,
+    label_predictions,
+    labels_are_indices,
     make_auxiliary_data,
     make_input_specs,
     make_metadata,
@@ -60,7 +63,10 @@ from ._common import (
     make_node_outputs,
     make_operator_imports,
     make_output_specs,
+    name_outputs_after_target,
     numpy_input_dtype,
+    propagate_field_names,
+    str_or_null,
 )
 
 # ── Public API ────────────────────────────────────────────────────────────────
@@ -136,7 +142,7 @@ def from_catboost(
         Column names for the input tensor.  Inferred from the model when
         possible (``feature_names_``).
     target_name:
-        Name for the target variable in ``ModelSchema``.
+        Name for the target variable in ``OMLEModel.targets``.
     class_labels:
         Class label strings for classification models.  Inferred from
         ``model.classes_`` when available.
@@ -268,14 +274,22 @@ def from_catboost(
         # Multi-target and multi-label: one column per target or label, as
         # sklearn's MultiOutputRegressor / MultiOutputClassifier export them.
         outputs=_output_specs(task, n_classes, n_targets, multilabel),
-        model_schema=_model_schema(feat_names, task, target_name, class_labels,
-                                   schema_df, n_targets, multilabel),
         nodes=nodes,
         tensor_entries=tensor_entries,
     )
+    attach_schema(omle_model, _model_schema(feat_names, task, target_name, class_labels,
+                                   schema_df, n_targets, multilabel))
+    propagate_field_names(omle_model)
+    # The prediction is what predict gives: the model's own class label (not
+    # its position) when its classes are not 0..K-1.
+    if task in (TaskType.BINARY, TaskType.MULTICLASS) and not multilabel and n_targets <= 1:
+        label_predictions(omle_model, _class_labels(model, n_classes), "y_pred")
 
+    renamed = name_outputs_after_target(omle_model, target_name)
     if X is not None:
         output_map = _get_catboost_outputs(model, X, task, n_classes) if n_verify > 0 else None
+        if output_map:
+            output_map = {renamed.get(k, k): v for k, v in output_map.items()}
         make_auxiliary_data(
             omle_model, X, output_map,
             n_verify=n_verify, n_warmup=n_warmup, n_warmup_repeat=n_warmup_repeat,
@@ -711,15 +725,16 @@ def _get_catboost_outputs(model, X, task: TaskType, n_classes: int) -> dict:
     # predict(prediction_type="Probability") rather than predict_proba: a model
     # loaded from a file is a bare CatBoost object, which has no predict_proba.
     proba = np.asarray(model.predict(X, prediction_type="Probability"))
-    if task == TaskType.BINARY:
-        return {
-            "y_pred": (proba[:, 1] >= 0.5).astype(np.int64),
-            "y_prob": proba,
-        }
-    return {
-        "y_pred": np.argmax(proba, axis=1).astype(np.int64),
-        "y_prob": proba,
-    }
+    index = ((proba[:, 1] >= 0.5).astype(np.int64) if task == TaskType.BINARY
+             else np.argmax(proba, axis=1).astype(np.int64))
+    # The class label at that position, as the model's prediction gives it.
+    labels = _class_labels(model, n_classes)
+    if not labels_are_indices(labels):
+        if any(isinstance(c, str) for c in labels):
+            return {"y_pred": np.array([str_or_null(labels[i]) for i in index], dtype=object),
+                    "y_prob": proba}
+        return {"y_pred": np.asarray(labels, dtype=np.float64)[index], "y_prob": proba}
+    return {"y_pred": index, "y_prob": proba}
 
 
 # ── Categorical features: one-hot and single-feature CTR splits ──────────────
@@ -1048,7 +1063,7 @@ def _categorical_graph(model_json: dict, feat_names: list[str], df, categories):
                 inputs=[omle.NodeInput(name=col)],
                 outputs=[omle.NodeOutput(name=source, type=omle.TensorType(
                     dtype=omle.DataType.FLOAT32, shape=[-1, 1]))],
-                attributes=[omle.Attribute(name="output_dtype", s="float32")],
+                attributes=[omle.Attribute(name="output_dtype", s="FLOAT32")],
             ))
         if ff.get("nan_value_treatment") == "AsTrue":
             imputed = f"{col}_catboost_nan_high"
@@ -1213,7 +1228,7 @@ def _float32_inputs(ensemble_inputs, derived: set, existing: list):
                 name=cast, domain="omle.core", op="Cast",
                 inputs=[omle.NodeInput(name=name)],
                 outputs=[omle.NodeOutput(name=cast)],
-                attributes=[omle.Attribute(name="output_dtype", s="float32")],
+                attributes=[omle.Attribute(name="output_dtype", s="FLOAT32")],
             ))
             have.add(cast)
         inputs.append(omle.NodeInput(name=cast))

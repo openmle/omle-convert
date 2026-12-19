@@ -5,6 +5,8 @@ import pytest
 
 xgb = pytest.importorskip("xgboost", reason="xgboost not installed")
 
+from conftest import schema_features
+
 import omle
 from omle.ir.enums import (
     OutputRole,
@@ -32,11 +34,29 @@ def _tv_float(tv, model):
     return []
 
 
+def _expected_input_dtype(m, framework):
+    """The training data's dtype when sample data was given (it adds
+    verification cases), else the framework's precision. Float32 data into a
+    model computing in float64 is read widened by a Cast."""
+    sampled = m.verification is not None or m.sample_inputs is not None
+    if not sampled:
+        return framework
+    actual = m.inputs[0].type.dtype
+    assert actual in (omle.DataType.FLOAT32, omle.DataType.FLOAT64)
+    if actual == omle.DataType.FLOAT32 and framework == omle.DataType.FLOAT64:
+        assert any(n.op == "Cast" and n.inputs[0].name.value == m.inputs[0].name
+                   for n in m.nodes), "float32 data must be widened for a float64 model"
+    return actual
+
+
 def _assert_std_io(m, *, task, n_features=6, n_classes=2,
                    input_dtype=None, target_name="y"):
     """Assert standard IO invariants for models with a single 'X' matrix input."""
+    # Outputs are named after the target, except the default "y".
+    pred_name, prob_name = (("y_pred", "y_prob") if target_name == "y"
+                            else (f"{target_name}_pred", f"{target_name}_prob"))
     if input_dtype is None:
-        input_dtype = omle.DataType.FLOAT32
+        input_dtype = _expected_input_dtype(m, omle.DataType.FLOAT32)
     assert len(m.inputs) == 1
     assert m.inputs[0].name == "X"
     assert m.inputs[0].type.dtype == input_dtype
@@ -44,25 +64,25 @@ def _assert_std_io(m, *, task, n_features=6, n_classes=2,
     if task == "regression":
         assert len(m.outputs) == 1
         out = m.outputs[0]
-        assert out.name == "y_pred"
+        assert out.name == pred_name
         assert out.role == OutputRole.PREDICTION
         assert out.type.dtype == omle.DataType.FLOAT32
         assert out.type.shape == [-1]
-        assert m.model_schema.targets[0].kind == TargetKind.REGRESSION
-        assert m.model_schema.targets[0].name == target_name
+        assert m.targets[0].kind == TargetKind.REGRESSION
+        assert m.targets[0].name == target_name
     elif task in ("binary", "multiclass"):
-        pred = next(o for o in m.outputs if o.name == "y_pred")
-        prob = next(o for o in m.outputs if o.name == "y_prob")
+        pred = next(o for o in m.outputs if o.name == pred_name)
+        prob = next(o for o in m.outputs if o.name == prob_name)
         assert pred.role == OutputRole.PREDICTION
         assert pred.type.dtype == omle.DataType.INT64
         assert pred.type.shape == [-1]
         assert prob.role == OutputRole.PROBABILITY
         assert prob.type.dtype == omle.DataType.FLOAT32
         assert prob.type.shape == [-1, n_classes]
-        assert m.model_schema.targets[0].kind == (
+        assert m.targets[0].kind == (
             TargetKind.BINARY if task == "binary" else TargetKind.MULTICLASS
         )
-        assert m.model_schema.targets[0].name == target_name
+        assert m.targets[0].name == target_name
 
 
 # ── Fixtures ──────────────────────────────────────────────────────────────────
@@ -183,7 +203,7 @@ class TestXGBRegressor:
     def test_schema_regression_target(self, xgb_regressor):
         m = from_xgboost(xgb_regressor)
         _assert_std_io(m, task="regression")
-        assert m.model_schema.targets[0].kind == TargetKind.REGRESSION
+        assert m.targets[0].kind == TargetKind.REGRESSION
 
     def test_output_dtype_float32(self, xgb_regressor):
         m = from_xgboost(xgb_regressor)
@@ -193,7 +213,7 @@ class TestXGBRegressor:
     def test_target_dtype_float32(self, xgb_regressor):
         m = from_xgboost(xgb_regressor)
         _assert_std_io(m, task="regression")
-        assert m.model_schema.targets[0].type.dtype == omle.DataType.FLOAT32
+        assert m.targets[0].type.dtype == omle.DataType.FLOAT32
 
     def test_json_roundtrip(self, xgb_regressor, tmp_path):
         m = from_xgboost(xgb_regressor)
@@ -236,7 +256,7 @@ class TestXGBRegressorWithX:
         X, _ = regression_data
         m = from_xgboost(xgb_regressor, X=X)
         _assert_std_io(m, task="regression", input_dtype=omle.DataType.FLOAT32)
-        assert m.model_schema.features[0].type.dtype == omle.DataType.FLOAT32
+        assert schema_features(m)[0].type.dtype == omle.DataType.FLOAT32
 
 
 # ── Binary classifier ─────────────────────────────────────────────────────────
@@ -262,12 +282,12 @@ class TestXGBBinary:
     def test_schema_binary_target(self, xgb_binary):
         m = from_xgboost(xgb_binary)
         _assert_std_io(m, task="binary", n_classes=2)
-        assert m.model_schema.targets[0].kind == TargetKind.BINARY
+        assert m.targets[0].kind == TargetKind.BINARY
 
     def test_class_labels_inferred(self, xgb_binary):
         m = from_xgboost(xgb_binary)
         _assert_std_io(m, task="binary", n_classes=2)
-        labels = [s.value for s in m.model_schema.targets[0].class_labels]
+        labels = [s.value for s in m.targets[0].class_labels]
         assert len(labels) == 2
 
     def test_y_prob_dtype_float32(self, xgb_binary):
@@ -335,7 +355,7 @@ class TestXGBMulticlass:
     def test_schema_multiclass_target(self, xgb_multiclass):
         m = from_xgboost(xgb_multiclass)
         _assert_std_io(m, task="multiclass", n_classes=3)
-        assert m.model_schema.targets[0].kind == TargetKind.MULTICLASS
+        assert m.targets[0].kind == TargetKind.MULTICLASS
 
 
 class TestXGBMulticlassWithX:
@@ -373,25 +393,25 @@ class TestXGBFeatureNames:
         model, cols = xgb_named_features
         m = from_xgboost(model)
         _assert_std_io(m, task="binary")
-        expanded = [n for f in m.model_schema.features for n in f.expand_names()]
+        expanded = [n for f in schema_features(m) for n in f.expand_names()]
         assert expanded == cols
 
     def test_explicit_feature_names(self, xgb_binary):
         names = [f"col_{i}" for i in range(6)]
         m = from_xgboost(xgb_binary, feature_names=names)
         _assert_std_io(m, task="binary")
-        expanded = [n for f in m.model_schema.features for n in f.expand_names()]
+        expanded = [n for f in schema_features(m) for n in f.expand_names()]
         assert expanded == names
 
     def test_custom_target_name(self, xgb_regressor):
         m = from_xgboost(xgb_regressor, target_name="price")
         _assert_std_io(m, task="regression", target_name="price")
-        assert m.model_schema.targets[0].name == "price"
+        assert m.targets[0].name == "price"
 
     def test_custom_class_labels(self, xgb_binary):
         m = from_xgboost(xgb_binary, class_labels=["no", "yes"])
         _assert_std_io(m, task="binary")
-        labels = [s.value for s in m.model_schema.targets[0].class_labels]
+        labels = [s.value for s in m.targets[0].class_labels]
         assert labels == ["no", "yes"]
 
 
@@ -505,7 +525,7 @@ class TestXGBMixedData:
         df, _, _, _ = mixed_df
         m = from_xgboost(pipeline, X=df[cols])
         assert isinstance(m, omle.OMLEModel)
-        assert m.model_schema.targets[0].kind == TargetKind.REGRESSION
+        assert m.targets[0].kind == TargetKind.REGRESSION
 
     def test_source_frameworks_pipeline(self, xgb_mixed_regression, mixed_df):
         pipeline, cols = xgb_mixed_regression
@@ -537,12 +557,12 @@ class TestXGBMixedData:
         m = from_xgboost(pipeline, X=df[cols])
         # The InputSpec is the precision the model computes in: float32 for this booster, whatever the data
         input_by_name = {s.name: s for s in m.inputs}
-        assert input_by_name["income"].type.dtype == omle.DataType.FLOAT32
+        assert input_by_name["income"].type.dtype == omle.DataType.FLOAT64
         # Feature.type reflects XGBoost's internal float32 precision for float columns;
         # non-float columns keep their own dtype
-        feat_by_name = {f.name: f for f in m.model_schema.features}
+        feat_by_name = {f.name: f for f in schema_features(m)}
         assert feat_by_name["age"].type.dtype    == omle.DataType.INT64
-        assert feat_by_name["income"].type.dtype == omle.DataType.FLOAT32
+        assert feat_by_name["income"].type.dtype == omle.DataType.FLOAT64
         assert feat_by_name["active"].measure_level == omle.MeasureLevel.FLAG
         assert feat_by_name["gender"].type.dtype  == omle.DataType.STRING
         assert feat_by_name["gender"].measure_level == omle.MeasureLevel.NOMINAL
@@ -552,7 +572,7 @@ class TestXGBMixedData:
         pipeline, cols = xgb_mixed_regression
         df, _, _, _ = mixed_df
         m = from_xgboost(pipeline, X=df[cols])
-        for feat in m.model_schema.features:
+        for feat in schema_features(m):
             assert feat.source == feat.name
 
     def test_regression_scalar_shape(self, xgb_mixed_regression, mixed_df):
@@ -561,14 +581,14 @@ class TestXGBMixedData:
         m = from_xgboost(pipeline, X=df[cols])
         for spec in m.inputs:
             assert spec.type.shape == [-1], f"{spec.name} shape != [-1]"
-        for feat in m.model_schema.features:
+        for feat in schema_features(m):
             assert feat.type.shape == [-1], f"{feat.name} shape != [-1]"
 
     def test_regression_string_categories_in_domain(self, xgb_mixed_regression, mixed_df):
         pipeline, cols = xgb_mixed_regression
         df, _, _, _ = mixed_df
         m = from_xgboost(pipeline, X=df[cols])
-        feat_by_name = {f.name: f for f in m.model_schema.features}
+        feat_by_name = {f.name: f for f in schema_features(m)}
         gender_cats = [dv.value.string_value for dv in feat_by_name["gender"].domain.discrete.values]
         assert set(gender_cats) == {"M", "F"}
         assert feat_by_name["gender"].domain.discrete.ordered is False
@@ -630,7 +650,7 @@ class TestXGBMixedData:
         pipeline, cols = xgb_mixed_binary
         df, _, _, _ = mixed_df
         m = from_xgboost(pipeline, X=df[cols])
-        assert m.model_schema.targets[0].kind == TargetKind.BINARY
+        assert m.targets[0].kind == TargetKind.BINARY
         assert [s.name for s in m.inputs] == cols
 
     def test_binary_sigmoid(self, xgb_mixed_binary, mixed_df):
@@ -643,7 +663,7 @@ class TestXGBMixedData:
         pipeline, cols = xgb_mixed_multiclass
         df, _, _, _ = mixed_df
         m = from_xgboost(pipeline, X=df[cols])
-        assert m.model_schema.targets[0].kind == TargetKind.MULTICLASS
+        assert m.targets[0].kind == TargetKind.MULTICLASS
         assert [s.name for s in m.inputs] == cols
 
     def test_multiclass_tree_group(self, xgb_mixed_multiclass, mixed_df):
@@ -659,7 +679,7 @@ class TestXGBMixedData:
         pipeline, cols = xgb_mixed_binary
         df, _, _, _ = mixed_df
         m = from_xgboost(pipeline, X=df[cols])
-        target = m.model_schema.targets[0]
+        target = m.targets[0]
         assert target.type.dtype == omle.DataType.INT64
         assert target.type.shape == [-1]
         assert all(s.int_value is not None for s in target.class_labels)
@@ -668,7 +688,7 @@ class TestXGBMixedData:
         pipeline, cols = xgb_mixed_multiclass
         df, _, _, _ = mixed_df
         m = from_xgboost(pipeline, X=df[cols])
-        target = m.model_schema.targets[0]
+        target = m.targets[0]
         assert target.type.dtype == omle.DataType.INT64
         assert target.type.shape == [-1]
 
@@ -681,7 +701,7 @@ class TestXGBMixedDataStringTarget:
         pipeline, cols = xgb_mixed_binary
         df, _, _, _ = mixed_df
         m = from_xgboost(pipeline, X=df[cols], class_labels=["no", "yes"])
-        target = m.model_schema.targets[0]
+        target = m.targets[0]
         assert target.kind == TargetKind.BINARY
         assert target.type.dtype == omle.DataType.STRING
         assert target.type.shape == [-1]
@@ -692,7 +712,7 @@ class TestXGBMixedDataStringTarget:
         df, _, _, _ = mixed_df
         m = from_xgboost(pipeline, X=df[cols],
                          class_labels=["low", "mid", "high", "premium"])
-        target = m.model_schema.targets[0]
+        target = m.targets[0]
         assert target.kind == TargetKind.MULTICLASS
         assert target.type.dtype == omle.DataType.STRING
         assert target.type.shape == [-1]
@@ -708,7 +728,7 @@ class TestXGBMixedDataNoX:
         pipeline, _ = xgb_mixed_regression
         m = from_xgboost(pipeline)
         assert isinstance(m, omle.OMLEModel)
-        assert m.model_schema.targets[0].kind == TargetKind.REGRESSION
+        assert m.targets[0].kind == TargetKind.REGRESSION
 
     def test_regression_tree_count(self, xgb_mixed_regression):
         pipeline, _ = xgb_mixed_regression
@@ -740,13 +760,13 @@ class TestXGBMixedDataNoX:
     def test_binary_converts(self, xgb_mixed_binary):
         pipeline, _ = xgb_mixed_binary
         m = from_xgboost(pipeline)
-        assert m.model_schema.targets[0].kind == TargetKind.BINARY
+        assert m.targets[0].kind == TargetKind.BINARY
         assert m.nodes[-1].tree_ensemble.post_transform == PostTransform.SIGMOID_BINARY
 
     def test_multiclass_converts(self, xgb_mixed_multiclass):
         pipeline, _ = xgb_mixed_multiclass
         m = from_xgboost(pipeline)
-        assert m.model_schema.targets[0].kind == TargetKind.MULTICLASS
+        assert m.targets[0].kind == TargetKind.MULTICLASS
         assert m.nodes[-1].tree_ensemble.post_transform == PostTransform.SOFTMAX
 
 
@@ -933,7 +953,7 @@ class TestXGBFromJson:
         xgb_regressor.get_booster().save_model(str(p))
         m = from_xgboost_json(p, target_name="price", model_name="my_model")
         _assert_std_io(m, task="regression", target_name="price")
-        assert m.model_schema.targets[0].name == "price"
+        assert m.targets[0].name == "price"
         assert m.metadata.name == "my_model"
 
 
@@ -1305,13 +1325,13 @@ class TestXGBCatStringDataFrame:
         df, _, _, _ = cat_mixed_df
         m = from_xgboost(xgb_cat_mixed, X=df)
         input_by_name = {s.name: s for s in m.inputs}
-        assert input_by_name["income"].type.dtype == omle.DataType.FLOAT32
+        assert input_by_name["income"].type.dtype == omle.DataType.FLOAT64
         assert input_by_name["stock"].type.dtype  == omle.DataType.FLOAT32
 
     def test_categorical_features_are_string_nominal(self, xgb_cat_mixed, cat_mixed_df):
         df, _, _, _ = cat_mixed_df
         m = from_xgboost(xgb_cat_mixed, X=df)
-        feat_by_name = {f.name: f for f in m.model_schema.features}
+        feat_by_name = {f.name: f for f in schema_features(m)}
         assert feat_by_name["gender"].type.dtype   == omle.DataType.STRING
         assert feat_by_name["gender"].measure_level == omle.MeasureLevel.NOMINAL
         assert feat_by_name["segment"].type.dtype  == omle.DataType.STRING
@@ -1320,7 +1340,7 @@ class TestXGBCatStringDataFrame:
     def test_categorical_domain_values(self, xgb_cat_mixed, cat_mixed_df):
         df, _, _, _ = cat_mixed_df
         m = from_xgboost(xgb_cat_mixed, X=df)
-        feat_by_name = {f.name: f for f in m.model_schema.features}
+        feat_by_name = {f.name: f for f in schema_features(m)}
         gender_cats = sorted(dv.value.string_value
                              for dv in feat_by_name["gender"].domain.discrete.values)
         assert gender_cats == ["F", "M"]
@@ -1332,8 +1352,8 @@ class TestXGBCatStringDataFrame:
         # float64 column → Feature.type is FLOAT32 (XGBoost internal precision)
         df, _, _, _ = cat_mixed_df
         m = from_xgboost(xgb_cat_mixed, X=df)
-        feat_by_name = {f.name: f for f in m.model_schema.features}
-        assert feat_by_name["income"].type.dtype == omle.DataType.FLOAT32
+        feat_by_name = {f.name: f for f in schema_features(m)}
+        assert feat_by_name["income"].type.dtype == omle.DataType.FLOAT64
 
     def test_label_encoder_nodes_present(self, xgb_cat_mixed, cat_mixed_df):
         df, _, _, _ = cat_mixed_df
@@ -1448,7 +1468,7 @@ class TestXGBCatStringDataFrameNoX:
 
     def test_feature_names_from_model(self, xgb_cat_mixed):
         m = from_xgboost(xgb_cat_mixed)
-        feat_names = {f.name for f in m.model_schema.features}
+        feat_names = {f.name for f in schema_features(m)}
         assert "gender"  in feat_names
         assert "segment" in feat_names
 
@@ -1489,19 +1509,19 @@ class TestXGBNumericMixedDataFrame:
         input_by_name = {s.name: s for s in m.inputs}
         assert input_by_name["a_int"].type.dtype    == omle.DataType.INT64
         assert input_by_name["b_float32"].type.dtype == omle.DataType.FLOAT32
-        assert input_by_name["c_float64"].type.dtype == omle.DataType.FLOAT32
+        assert input_by_name["c_float64"].type.dtype == omle.DataType.FLOAT64
         assert input_by_name["d_bool"].type.dtype    == omle.DataType.BOOL
 
     def test_feature_dtypes_reflect_xgb_precision(self, xgb_numeric_mixed, numeric_mixed_df):
         df, _ = numeric_mixed_df
         m = from_xgboost(xgb_numeric_mixed, X=df)
-        feat_by_name = {f.name: f for f in m.model_schema.features}
+        feat_by_name = {f.name: f for f in schema_features(m)}
         # non-float columns: Feature dtype = InputSpec dtype (no cast)
         assert feat_by_name["a_int"].type.dtype    == omle.DataType.INT64
         assert feat_by_name["d_bool"].type.dtype   == omle.DataType.BOOL
         # float columns: Feature dtype = FLOAT32 regardless of input precision
         assert feat_by_name["b_float32"].type.dtype == omle.DataType.FLOAT32
-        assert feat_by_name["c_float64"].type.dtype == omle.DataType.FLOAT32
+        assert feat_by_name["c_float64"].type.dtype == omle.DataType.FLOAT64
 
     def test_no_label_encode_nodes(self, xgb_numeric_mixed, numeric_mixed_df):
         df, _ = numeric_mixed_df
@@ -1526,8 +1546,8 @@ class TestXGBNumericMixedDataFrameNoX:
 
     def test_feature_names_from_model(self, xgb_numeric_mixed):
         m = from_xgboost(xgb_numeric_mixed)
-        # Feature names are preserved in model_schema (from booster's feature_names)
-        feat_names = {f.name for f in m.model_schema.features}
+        # Feature names are preserved in the input's features (from booster's feature_names)
+        feat_names = {f.name for f in schema_features(m)}
         assert feat_names == {"a_int", "b_float32", "c_float64", "d_bool"}
 
     def test_no_label_encode_nodes(self, xgb_numeric_mixed):
@@ -1583,14 +1603,14 @@ class TestXGBHomogeneousDataFrame:
         m = from_xgboost(model, X=df)
         assert len(m.inputs) == 1
         assert m.inputs[0].name == "X"
-        assert m.inputs[0].type.dtype == omle.DataType.FLOAT32
+        assert m.inputs[0].type.dtype == omle.DataType.FLOAT64
         assert m.inputs[0].type.shape == [-1, len(df.columns)]
 
     def test_features_name_range_f32(self, xgb_homogeneous_f32):
         model, df = xgb_homogeneous_f32
         m = from_xgboost(model, X=df)
-        assert len(m.model_schema.features) == 1
-        feat = m.model_schema.features[0]
+        assert len(schema_features(m)) == 1
+        feat = schema_features(m)[0]
         assert feat.range is not None
         assert feat.range.start == 0
         assert feat.range.end == len(df.columns)
@@ -1600,8 +1620,8 @@ class TestXGBHomogeneousDataFrame:
     def test_features_name_range_f64(self, xgb_homogeneous_f64):
         model, df = xgb_homogeneous_f64
         m = from_xgboost(model, X=df)
-        assert len(m.model_schema.features) == 1
-        feat = m.model_schema.features[0]
+        assert len(schema_features(m)) == 1
+        feat = schema_features(m)[0]
         assert feat.range is not None
         assert feat.range.start == 0
         assert feat.range.end == len(df.columns)
@@ -1611,13 +1631,13 @@ class TestXGBHomogeneousDataFrame:
     def test_feature_dtype_is_xgb_internal_f32(self, xgb_homogeneous_f32):
         model, df = xgb_homogeneous_f32
         m = from_xgboost(model, X=df)
-        assert m.model_schema.features[0].type.dtype == omle.DataType.FLOAT32
+        assert schema_features(m)[0].type.dtype == omle.DataType.FLOAT32
 
     def test_feature_dtype_is_xgb_internal_f64(self, xgb_homogeneous_f64):
         model, df = xgb_homogeneous_f64
         m = from_xgboost(model, X=df)
         # XGBoost casts to float32 internally regardless of input dtype
-        assert m.model_schema.features[0].type.dtype == omle.DataType.FLOAT32
+        assert schema_features(m)[0].type.dtype == omle.DataType.FLOAT64
 
     def test_estimator_node_input_is_X(self, xgb_homogeneous_f32):
         model, df = xgb_homogeneous_f32
@@ -1645,39 +1665,39 @@ class TestXGBNumpyInputDtype:
         # XGBoost internal precision is always float32
         X, _ = regression_data  # float32
         m = from_xgboost(xgb_regressor, X=X)
-        feat = m.model_schema.features[0]
+        feat = schema_features(m)[0]
         assert feat.type.dtype == omle.DataType.FLOAT32
 
     def test_float64_input_spec_dtype(self, xgb_regressor_f64, regression_data_f64):
         # The InputSpec is the precision the model computes in: float32 for this booster, whatever the data
         X, _ = regression_data_f64  # float64
         m = from_xgboost(xgb_regressor_f64, X=X)
-        assert m.inputs[0].type.dtype == omle.DataType.FLOAT32
+        assert m.inputs[0].type.dtype == omle.DataType.FLOAT64
 
     def test_float64_feature_dtype_is_float32(self, xgb_regressor_f64, regression_data_f64):
         # Even with float64 input, XGBoost Feature.type is float32 (internal cast)
         X, _ = regression_data_f64  # float64
         m = from_xgboost(xgb_regressor_f64, X=X)
-        feat = m.model_schema.features[0]
-        assert feat.type.dtype == omle.DataType.FLOAT32
+        feat = schema_features(m)[0]
+        assert feat.type.dtype == omle.DataType.FLOAT64
 
     def test_no_X_uses_feature_dtype(self, xgb_regressor):
         # No training data → InputSpec and Feature both use framework internal (FLOAT32)
         m = from_xgboost(xgb_regressor)
         assert m.inputs[0].type.dtype == omle.DataType.FLOAT32
-        assert m.model_schema.features[0].type.dtype == omle.DataType.FLOAT32
+        assert schema_features(m)[0].type.dtype == omle.DataType.FLOAT32
 
     def test_binary_float64_input_spec(self, xgb_binary_f64, binary_data_f64):
         X, _ = binary_data_f64
         m = from_xgboost(xgb_binary_f64, X=X)
-        assert m.inputs[0].type.dtype == omle.DataType.FLOAT32
-        assert m.model_schema.features[0].type.dtype == omle.DataType.FLOAT32
+        assert m.inputs[0].type.dtype == omle.DataType.FLOAT64
+        assert schema_features(m)[0].type.dtype == omle.DataType.FLOAT64
 
     def test_multiclass_float64_input_spec(self, xgb_multiclass_f64, multiclass_data_f64):
         X, _ = multiclass_data_f64
         m = from_xgboost(xgb_multiclass_f64, X=X)
-        assert m.inputs[0].type.dtype == omle.DataType.FLOAT32
-        assert m.model_schema.features[0].type.dtype == omle.DataType.FLOAT32
+        assert m.inputs[0].type.dtype == omle.DataType.FLOAT64
+        assert schema_features(m)[0].type.dtype == omle.DataType.FLOAT64
 
 
 class TestXGBSklearnEquivalence:

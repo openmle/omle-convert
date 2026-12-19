@@ -101,23 +101,15 @@
 | `OutputCodeClassifier` | Binary, Multiclass | estimator scores + `Concat` + `Clustering` | The nearest code word of `code_book_` |
 | `DummyClassifier` (`most_frequent`, `prior`, `constant`), `DummyRegressor` | as fitted | `TakeSlots` + `Derive` | Constants; the random strategies raise. Several outputs: `y_pred` one column per output (a classifier's class indices, as `MultiOutputClassifier`), and `y_prob` of each positive class when every output is binary |
 
-## Feature dtypes
+## Input dtypes
 
-`Feature.type.dtype` is set based on the estimator's internal precision:
+`InputSpec.type.dtype` is the data the model takes: the training data's dtype, from the sample `X` (a runtime converts supplied data to it). Without `X`, a float input is declared at the estimator's own precision: `FLOAT32` for a bare XGBoost, CatBoost or scikit-learn tree estimator (DecisionTree, ExtraTree, RandomForest, ExtraTrees, GradientBoosting, IsolationForest, RandomTreesEmbedding), else `FLOAT64`. A feature has its input's type.
 
-| Estimator category | `Feature.type.dtype` |
-|---|---|
-| `XGBClassifier` / `XGBRegressor` | `FLOAT32` (XGBoost converts all inputs to float32 internally) |
-| All other sklearn estimators (trees, forests, GB, HGB, linear, SVM, MLP, KNN, NB, clustering) | `FLOAT64` (sklearn stores thresholds and leaf values as float64) |
+The precision the model computes in is its graph's:
 
-`InputSpec.type.dtype` is the precision the converted model computes in (a
-runtime converts supplied data to it), so it follows the same rule rather than
-the dtype of `X`: `FLOAT64`, except a bare XGBoost or CatBoost estimator, which
-is `FLOAT32`. Behind preprocessing it is `FLOAT64`; a booster there still
-compares in float32 because its thresholds are stored as float32. scikit-learn's
-own trees (DecisionTree, RandomForest, ExtraTrees, GradientBoosting,
-IsolationForest) cast X to float32 before comparing, so their thresholds are
-stored as float32 too, each rounded down, which makes the comparison exact.
+- A model computing in float64 (linear models, SVM, KNN, naive Bayes, preprocessing, HistGradientBoosting, …) fed float32 data reads it through a `Cast` to `FLOAT64`, which is exact.
+- scikit-learn's own trees cast X to float32 before comparing. Their thresholds are stored as `FLOAT32`, each rounded down, which makes the comparison exact, and a tree with `FLOAT32` thresholds rounds its inputs to float32 (omle.proto, `split_threshold`). The same holds for XGBoost and CatBoost, also behind preprocessing.
+- Behind preprocessing, scikit-learn keeps float32 data float32 through some transformers (StandardScaler, for one) where the converted model widens it at the input; the two agree to about 1e-7 relative.
 
 ## Per-column inputs (DataFrame)
 
@@ -171,7 +163,7 @@ These match the model-level `OutputSpec` types. The test suite verifies the cont
 | `RobustScaler` | `RobustScaler` | Falls back to zero center / unit scale when `with_centering/scaling=False` |
 | `MaxAbsScaler` | `MaxAbsScaler` | |
 | `Normalizer` | `Normalizer` | `norm` (`l1`, `l2`, `max`); `zero_threshold` = 10·eps, below which scikit-learn leaves a row unchanged |
-| `SimpleImputer` | (`Derive` →) `Imputer` (→ `TakeSlots`) (→ `MissingIndicator` + `Concat`) | `statistics_` stored as `fill_tensor`. A numeric `missing_values` other than NaN is read as missing by a `Derive` first (here, in `KNNImputer`, whose training rows have it replaced too, `MissingIndicator` and `IterativeImputer`); a string marker raises. A column with no value at fit time is dropped, as scikit-learn drops it, unless `keep_empty_features` or the constant strategy; `add_indicator=True` appends the fitted `indicator_`'s columns |
+| `SimpleImputer` | the inputs' missing policy, or (`Derive` →) `Imputer` (→ `TakeSlots`) (→ `MissingIndicator` + `Concat`) | On raw input columns that nothing else reads, with no `add_indicator`, the imputer becomes those columns' `MISSING_AS_VALUE` policy, each fill its feature's `missing_replacement_value`, and no node (an integer column, which holds no missing value, takes only an integral fill). Otherwise an `Imputer` node: `statistics_` stored as `fill_tensor`. String columns (`most_frequent` or `constant`) get a STRING `fill_tensor` and a STRING output: a missing value, a null string at run time, takes its column's fill, and `""` is an ordinary value. scikit-learn's default `missing_values=np.nan` treats only NaN as missing and passes `None` through as a value, where OMLE has one null, so a `None` is imputed. Needs omle-runtime 0.6.0. A numeric `missing_values` other than NaN is read as missing by a `Derive` first (here, in `KNNImputer`, whose training rows have it replaced too, `MissingIndicator` and `IterativeImputer`); a string marker raises. A column with no value at fit time is dropped, as scikit-learn drops it, unless `keep_empty_features` or the constant strategy; `add_indicator=True` appends the fitted `indicator_`'s columns |
 | `Binarizer` | `Binarizer` | `threshold` stored as float attr |
 | `PCA` | `Linear` | `components_` as `(n_components, n_features)` coefficient tensor, divided by `sqrt(explained_variance_)` when `whiten=True`; intercept `= −mean_ @ components.T` |
 | `OneHotEncoder` | `OneHotEncoder` + `Concat` | One node per feature column when `n_features > 1` |

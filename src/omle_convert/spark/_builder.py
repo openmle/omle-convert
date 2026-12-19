@@ -1,13 +1,16 @@
 """Builder: accumulates nodes, tensors, and namespace imports for OMLE models."""
 from __future__ import annotations
 
-from typing import List, Optional
+from typing import TYPE_CHECKING, List, Optional
 
 import numpy as np
 
 import omle
 
-from .._common import _inline_threshold
+from .._common import _inline_threshold, propagate_field_names
+
+if TYPE_CHECKING:
+    from .._common import ConverterSchema
 
 
 class Builder:
@@ -29,6 +32,9 @@ class Builder:
         # Model inputs a loader needs besides its own input, such as a GLM's
         # offsetCol: appended to the model's inputs unless already there.
         self.extra_inputs: List[omle.InputSpec] = []
+        # Spark column → the labels its values index (a StringIndexer's), so
+        # a one-hot encoding of it can name its columns <outputCol>_<label>.
+        self.column_labels: dict = {}
 
     def unique_name(self, base: str) -> str:
         name, i = base, 0
@@ -198,25 +204,53 @@ class Builder:
         version: str = "",
         timestamp: str = "",
         copyright: str = "",
-        model_schema: "omle.ModelSchema | None" = None,
+        schema: "ConverterSchema | None" = None,
         framework_version: str = "",
     ) -> omle.OMLEModel:
-        from .._common import _namespace_version, make_metadata
+        from .._common import (
+            _namespace_version,
+            attach_schema,
+            fold_input_imputers,
+            make_metadata,
+        )
         operator_imports = [
             omle.NamespaceImport(namespace=ns, version=_namespace_version(ns))
             for ns in sorted(self._namespaces)
         ]
         inputs = list(inputs or [])
         inputs += [i for i in self.extra_inputs if all(j.name != i.name for j in inputs)]
-        return omle.OMLEModel(
+        for node in self.nodes:
+            _unrole_variadic_outputs(node)
+        return fold_input_imputers(propagate_field_names(attach_schema(omle.OMLEModel(
             metadata=make_metadata("spark", framework_version, model_name, version=version, timestamp=timestamp, copyright=copyright),
             operator_imports=operator_imports,
             inputs=inputs,
             outputs=outputs or [],
-            model_schema=model_schema,
             nodes=list(self.nodes),
             tensor_entries=list(self.tensor_entries),
-        )
+        ), schema)))
+
+
+def _unrole_variadic_outputs(node: omle.Node) -> None:
+    """Clear TRANSFORMED_VALUE on a node's outputs when more than one carries it.
+
+    A multi-column stage (Imputer, StringIndexer or OneHotEncoder with
+    inputCols, Binarizer, Bucketizer...) becomes one node with an output per
+    column, and the loaders tag each TRANSFORMED_VALUE. Validation rule 9.5
+    allows one output per role without a binding, so such a node would not
+    validate. Nothing tells the columns apart but their names, which is what an
+    unspecified role means, so the role is dropped here, at assembly.
+
+    Not earlier: while the graph is built, the role is how the reader decides a
+    model is transformer-only and which outputs to declare. Those are computed
+    before build_model runs, so the model's OutputSpecs keep TRANSFORMED_VALUE
+    (rule 9.5 is node-level; nothing limits roles among a model's outputs).
+    """
+    tagged = [o for o in node.outputs
+              if o.role == omle.OutputRole.TRANSFORMED_VALUE and o.binding is None]
+    if len(tagged) > 1:
+        for o in tagged:
+            o.role = omle.OutputRole.OUTPUT_ROLE_UNSPECIFIED
 
 
 def feature_node(
@@ -271,3 +305,99 @@ def core_node(
         attributes=attrs,
     ))
     return output_name
+
+
+class ColumnMap(dict):
+    """Spark column → the tensor holding it, for a pipeline being loaded.
+
+    A stage with several inputCols becomes one node with one output, a
+    [n, width] tensor whose field_names name its columns; each of its Spark
+    output columns is then a slot of that tensor (several, for a vector such
+    as a one-hot encoding). A stage reading all of them in order reads the
+    tensor itself (tensors, runs). One reading a column on its own gets it
+    through a TakeSlots made the first time it is asked for (get, []), named
+    after the column.
+    """
+
+    def __init__(self, builder: Builder, items=()) -> None:
+        super().__init__(items)
+        self._builder = builder
+        # column → (tensor, slot indices, columns of that tensor in order, vector?)
+        self.slots: dict = {}
+        self._nominal: dict = {}     # column → category count (StringIndexer)
+
+    def add_columns(self, cols: List[str], tensor: str, widths: List[int] | None = None,
+                    nominal: List[int] | None = None) -> None:
+        """Record cols as the slots of tensor, in order; widths for vector columns."""
+        group = tuple(cols)
+        start = 0
+        for i, col in enumerate(cols):
+            w = widths[i] if widths else 1
+            super().pop(col, None)
+            self.slots[col] = (tensor, list(range(start, start + w)), group, widths is not None)
+            if nominal is not None:
+                self._nominal[col] = nominal[i]
+            start += w
+
+    def __setitem__(self, col, tensor) -> None:
+        self.slots.pop(col, None)
+        super().__setitem__(col, tensor)
+
+    def __contains__(self, col) -> bool:
+        return super().__contains__(col) or col in self.slots
+
+    def __getitem__(self, col):
+        if not super().__contains__(col) and col in self.slots:
+            return self._take(col)
+        return super().__getitem__(col)
+
+    def get(self, col, default=None):
+        return self[col] if col in self else default
+
+    def tensors(self, cols: List[str]) -> List[str]:
+        """What a multi-column encoder reads for cols: the tensor itself when
+        cols are all its columns in order, else one tensor per column.
+
+        All or nothing, because the runtimes read each input of a per-column
+        encoder as a single column."""
+        slots = [self.slots.get(c) for c in cols]
+        if slots and all(s is not None for s in slots) and slots[0][2] == tuple(cols):
+            return [slots[0][0]]
+        return [self.get(c, c) for c in cols]
+
+    def runs(self, cols: List[str]) -> List[tuple]:
+        """(columns, tensor) in order: every complete run of one tensor's columns
+        as that tensor, each other column on its own. For a Concat."""
+        out, i = [], 0
+        while i < len(cols):
+            slot = self.slots.get(cols[i])
+            if slot is not None and tuple(cols[i:i + len(slot[2])]) == slot[2]:
+                out.append((list(slot[2]), slot[0]))
+                i += len(slot[2])
+            else:
+                out.append(([cols[i]], self.get(cols[i], cols[i])))
+                i += 1
+        return out
+
+    def carry_slots(self, other: "ColumnMap") -> None:
+        """Keep other's slot columns that this mapping has not redefined."""
+        for col, slot in other.slots.items():
+            if not super().__contains__(col):
+                self.slots.setdefault(col, slot)
+                if col in other._nominal:
+                    self._nominal.setdefault(col, other._nominal[col])
+
+    def _take(self, col):
+        tensor, indices, _, vector = self.slots[col]
+        b = self._builder
+        src = next((o for nd in b.nodes for o in nd.outputs if o.name == tensor), None)
+        names = (src.field_names or []) if src is not None else []
+        name = b.unique_name(col)
+        core_node("TakeSlots", [tensor], name, [b.attr_is("indices", indices)], b,
+                  field_names=[names[i] for i in indices] if vector and names else None,
+                  output_type=omle.TensorType(dtype=omle.DataType.FLOAT64,
+                                              shape=[-1, len(indices)] if vector else [-1]))
+        if col in self._nominal:
+            b.nominal_sizes[name] = self._nominal[col]
+        super().__setitem__(col, name)
+        return name

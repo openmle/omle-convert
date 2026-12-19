@@ -126,6 +126,12 @@ def _column_transformer(ct, input_name, prefix: str, builder: Builder) -> str:
         output_aliases=[omle.NameAlias(from_name=inner_concat, to_name=outer_out)],
     )
     composite_type = out_type(len(field_names)) if field_names else None
+    # The inner Concat is the composite's output under another name: the same
+    # columns, so the same width and names.
+    for node in inner_nodes:
+        for o in node.outputs:
+            if o.name == inner_concat and composite_type is not None:
+                o.type, o.field_names = composite_type, list(field_names)
     builder.add_node(omle.Node(
         name=outer_out, domain="omle.core", op="Composite",
         inputs=ct_inputs,

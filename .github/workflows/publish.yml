@@ -8,8 +8,8 @@ name: Publish
 #   2. Run manually        →  builds, verifies, publishes to TestPyPI
 #        (Actions → Publish → Run workflow)
 #
-# ORDERING: this package depends on `omle>=0.1.0`, so the verify jobs cannot
-# install the built wheel until omle itself is on PyPI. Publish omle
+# ORDERING: this package depends on `omle>=0.6.0`, so the verify jobs cannot
+# install the built wheel until that omle is on PyPI. Publish omle
 # first; until then every run of this workflow fails at "Install the wheel".
 #
 # Authentication uses PyPI Trusted Publishing (OIDC) — no API tokens or

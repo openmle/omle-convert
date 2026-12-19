@@ -30,12 +30,15 @@ from omle.ir.expression import Expression
 from omle.ir.types import Scalar
 
 from .._common import (
+    ConverterSchema,
     _namespace_version,
     _scalar_for_value,
+    attach_schema,
     make_auxiliary_data,
     make_body_tensor_value,
     make_metadata,
     make_operator_imports,
+    propagate_field_names,
 )
 from ._design import DesignColumn, design_columns
 from ._expr import UnsupportedFormulaError
@@ -557,6 +560,8 @@ def from_statsmodels(
         outputs = _hurdle_outputs(graph, design, results)
     else:
         outputs = _phreg_outputs(graph, design, results, offsets)
+    if schema is None:
+        schema = _target_schema(model, kind)
 
     import statsmodels
     omle_model = omle.OMLEModel(
@@ -569,10 +574,11 @@ def from_statsmodels(
         if any(n.op == "Derive" for n in graph.nodes) else [],
         inputs=graph.inputs,
         outputs=outputs,
-        model_schema=schema,
         nodes=graph.nodes,
         tensor_entries=graph.tensor_entries,
     )
+    attach_schema(omle_model, schema)
+    propagate_field_names(omle_model)
     if X is not None:
         output_map = None
         if n_verify:
@@ -597,11 +603,39 @@ def _with_offsets(eta, offsets: list):
     return eta
 
 
+def _target_name(model) -> str:
+    """The model's endog name: the formula's response, or the name of the
+    pandas Series it was fitted on; "y" for a bare array."""
+    endog = getattr(model, "endog_names", None)
+    return endog if isinstance(endog, str) and endog else "y"
+
+
 def _class_schema(model, labels: list):
-    endog = model.endog_names
-    return omle.ModelSchema(targets=[omle.Target(
-        name=endog if isinstance(endog, str) else "y", kind=omle.TargetKind.MULTICLASS,
+    return ConverterSchema(targets=[omle.Target(
+        name=_target_name(model), kind=omle.TargetKind.MULTICLASS,
         class_labels=[_scalar_for_value(v) for v in labels])])
+
+
+# Binary-choice models: their endog is 0/1, and their mean P(endog = 1).
+_BINARY_CHOICE = ("Logit", "Probit")
+
+
+def _target_schema(model, kind: str) -> Optional[ConverterSchema]:
+    """The target of a model with one response, named after its endog: binary
+    (classes 0 and 1) for Logit and Probit, a regression target for the mean,
+    zero-inflated and hurdle models (a GLM's response included, whatever its
+    family). PHReg predicts a hazard ratio, not its endog (the survival
+    time), and gets none."""
+    if kind == "phreg":
+        return None
+    if type(model).__name__ in _BINARY_CHOICE:
+        return ConverterSchema(targets=[omle.Target(
+            name=_target_name(model), kind=omle.TargetKind.BINARY,
+            type=omle.TensorType(dtype=omle.DataType.INT64, shape=[-1]),
+            class_labels=[_scalar_for_value(0), _scalar_for_value(1)])])
+    return ConverterSchema(targets=[omle.Target(
+        name=_target_name(model), kind=omle.TargetKind.REGRESSION,
+        type=omle.TensorType(dtype=omle.DataType.FLOAT64, shape=[-1]))])
 
 
 # ── The mean of a single-index model ────────────────────────────────────────

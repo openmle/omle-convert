@@ -254,7 +254,9 @@ def convert_transformer(transformer, input_name, prefix: str, builder: Builder) 
         new_out = builder.unique_name(f"{base}_{out_suffix}")
         new_nodes[-1].name = builder.unique_node_name(f"{prefix}_{node_suffix}")
 
-    # Derive field_names from get_feature_names_out() when available.
+    # Derive field_names from get_feature_names_out() when available, and when
+    # there is one per column: MiniBatchDictionaryLearning(split_sign=True)
+    # gives n_components names for its 2 * n_components columns.
     # These are column-level metadata only; the tensor name (new_out) is always
     # unique and distinct from any input name, so there is no graph conflict.
     derived_field_names: list[str] = []
@@ -263,6 +265,11 @@ def convert_transformer(transformer, input_name, prefix: str, builder: Builder) 
             derived_field_names = [str(n) for n in transformer.get_feature_names_out()]
         except Exception:
             pass
+        if _placeholder_names(derived_field_names):
+            # x0, x1, …: scikit-learn did not know the columns' names (fitted on
+            # an array, as inside a ColumnTransformer). Leave the output to take
+            # its input's names, if any (propagate_field_names).
+            derived_field_names = []
 
     last = new_nodes[-1]
     last.outputs = [
@@ -274,7 +281,9 @@ def convert_transformer(transformer, input_name, prefix: str, builder: Builder) 
             description=o.description,
             role=o.role,
             binding=o.binding,
-            field_names=o.field_names or (derived_field_names if o.name == old_out else []),
+            field_names=o.field_names or (derived_field_names
+                                          if o.name == old_out and _names_fit(o, derived_field_names)
+                                          else []),
         )
         for o in last.outputs
     ]
@@ -287,3 +296,16 @@ def convert_transformer(transformer, input_name, prefix: str, builder: Builder) 
             for a in last.composite.output_aliases
         ]
     return new_out
+
+
+def _names_fit(output: omle.NodeOutput, names: list) -> bool:
+    """Whether names can be output's field_names: one per column of a known width."""
+    shape = output.type.shape if output.type is not None else None
+    if shape and len(shape) >= 2 and shape[-1] > 0:
+        return len(names) == shape[-1]
+    return True
+
+
+def _placeholder_names(names: list) -> bool:
+    """Whether names are the x0, x1, … scikit-learn makes up for unnamed columns."""
+    return bool(names) and names == [f"x{i}" for i in range(len(names))]

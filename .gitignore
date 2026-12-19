@@ -212,3 +212,5 @@ __marimo__/
 
 # setuptools-scm generated version file
 /src/omle_convert/_version.py
+
+**/.DS_Store

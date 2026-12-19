@@ -10,6 +10,7 @@ import omle
 from omle.ir.expression import Expression
 from omle.ir.types import Scalar
 
+from .._common import str_or_null
 from ._builder import Builder, out_type
 
 # ── FunctionTransformer: numpy func → omle.functions expression ────────────
@@ -232,7 +233,7 @@ def _ohe_group(t_cats, input_names, prefix, builder, suffix):
     if _cats_are_strings(t_cats[0]):
         cats_attr = builder.string_tensor_attr(
             "categories", f"{prefix}_cats{suffix}",
-            [str(c) for cats in t_cats for c in cats])
+            [str_or_null(c) for cats in t_cats for c in cats])
     else:
         flat = np.concatenate([np.asarray(c) for c in t_cats])
         # Keep the fitted dtype: the runtime matches a numeric input against
@@ -291,16 +292,45 @@ def _ohe(t, input_name, prefix, builder):
 
 
 def _ordinal_encoder(t, input_name, prefix, builder):
-    """OrdinalEncoder: single node with concatenated category vocab and offset index."""
-    all_cats = [str(c) for cats in t.categories_ for c in cats]
+    """OrdinalEncoder: single node with concatenated category vocab and offset index.
+
+    A category learned from missing values (NaN, last in categories_) is a null
+    category, encoded as encoded_missing_value with the others numbered without
+    it; an unseen value is unknown_value under handle_unknown="use_encoded_value".
+    Without either, the encoded value is the category's position, and NaN for
+    an unseen one.
+    """
+    all_cats = [str_or_null(c) for cats in t.categories_ for c in cats]
     offsets = [0]
     for cats in t.categories_:
         offsets.append(offsets[-1] + len(cats))
     out = builder.unique_name(f"{prefix}_ordinal")
-    return _feature_node("OrdinalEncoder", input_name, out, [
+    attrs = [
         builder.string_tensor_attr("categories",       f"{prefix}_cats",        all_cats),
         builder.int_tensor_attr(   "category_offsets", f"{prefix}_cat_offsets", np.array(offsets, dtype=np.int64)),
-    ], builder, output_type=out_type(len(t.categories_)))
+    ]
+    has_missing = any(c is None for c in all_cats)
+    known = getattr(t, "handle_unknown", "error") == "use_encoded_value"
+    if has_missing or known:
+        missing_code = float(getattr(t, "encoded_missing_value", np.nan))
+        values = []
+        for cats in t.categories_:
+            k = 0
+            for c in cats:
+                if str_or_null(c) is None:
+                    values.append(missing_code)
+                else:
+                    values.append(float(k))
+                    k += 1
+        unknown = float(t.unknown_value) if known else np.nan
+        attrs += [
+            builder.tensor_attr("encoded_values", f"{prefix}_values",
+                                np.array(values, dtype=np.float64)),
+            builder.tensor_attr("default_values", f"{prefix}_unk",
+                                np.full(len(t.categories_), unknown, dtype=np.float64)),
+        ]
+    return _feature_node("OrdinalEncoder", input_name, out, attrs, builder,
+                         output_type=out_type(len(t.categories_)))
 
 
 def _ordinal_encoder_with_values(
@@ -316,7 +346,7 @@ def _ordinal_encoder_with_values(
     Used by category_encoders: each category maps to a precomputed float (e.g. target mean).
     unknown_values[f] is the fallback for unseen categories in feature f.
     """
-    all_cats = [str(c) for cats in categories_per_feat for c in cats]
+    all_cats = [str_or_null(c) for cats in categories_per_feat for c in cats]
     all_vals = [float(v) for vals in values_per_feat for v in vals]
     offsets = [0]
     for cats in categories_per_feat:
@@ -336,7 +366,7 @@ def _ordinal_encoder_with_values(
 
 def _label_encoder(t, input_name, prefix, builder):
     """LabelEncoder: single node with label vocab and offset index."""
-    labels = [str(c) for c in t.classes_]
+    labels = [str_or_null(c) for c in t.classes_]
     out = builder.unique_name(f"{prefix}_label_encoder")
     return _feature_node("LabelEncoder", input_name, out, [
         builder.string_tensor_attr("labels",        f"{prefix}_labels",        labels),
@@ -369,7 +399,7 @@ def _target_encoder(t, input_name, prefix, builder):
     all_cats = []
     offsets = [0]
     for cats in t.categories_:
-        all_cats.extend(str(c) for c in cats)
+        all_cats.extend(str_or_null(c) for c in cats)
         offsets.append(len(all_cats))
 
     # Encoded values: shape [C_total], or [C_total, K] for a multiclass

@@ -42,6 +42,7 @@ from ._common import (
     TaskType,
     _ct_stub_df,
     _extract_pipeline_steps,
+    attach_schema,
     make_auxiliary_data,
     make_body_tensor_value,
     make_feature_index,
@@ -54,7 +55,9 @@ from ._common import (
     make_node_outputs,
     make_operator_imports,
     make_output_specs,
+    name_outputs_after_target,
     numpy_input_dtype,
+    propagate_field_names,
 )
 
 # ── Public API ────────────────────────────────────────────────────────────────
@@ -118,7 +121,7 @@ def from_xgboost(
         Column names for the input tensor.  Inferred from the model when
         possible (``feature_names_in_`` / ``booster.feature_names``).
     target_name:
-        Name for the target variable in ``ModelSchema``.
+        Name for the target variable in ``OMLEModel.targets``.
     class_labels:
         Class label strings for classification models.  Inferred from
         ``model.classes_`` when available.
@@ -190,7 +193,7 @@ def from_xgboost(
                         out.type = omle.TensorType(
                             dtype=omle.DataType.FLOAT32, shape=out.type.shape
                         )
-                for tgt in converted.model_schema.targets:
+                for tgt in converted.targets:
                     if tgt.type is not None and tgt.type.dtype == omle.DataType.FLOAT64:
                         tgt.type = omle.TensorType(
                             dtype=omle.DataType.FLOAT32, shape=tgt.type.shape
@@ -258,16 +261,20 @@ def from_xgboost(
         inputs=make_input_specs(feat_names, _df, feature_dtype=omle.DataType.FLOAT32,
                                input_dtype=numpy_input_dtype(X)),
         outputs=make_output_specs(task, n_classes, dtype=omle.DataType.FLOAT32),
-        model_schema=make_model_schema(feat_names, task, target_name, class_labels, _df,
-                                       target_dtype=omle.DataType.FLOAT32,
-                                       feature_dtype=omle.DataType.FLOAT32),
         nodes=nodes,
         tensor_entries=tensor_entries,
     )
+    attach_schema(omle_model, make_model_schema(feat_names, task, target_name, class_labels, _df,
+                                       target_dtype=omle.DataType.FLOAT32,
+                                       feature_dtype=omle.DataType.FLOAT32))
+    propagate_field_names(omle_model)
+    renamed = name_outputs_after_target(omle_model, target_name)
 
     if X is not None:
         X_arr = _prepare_X_arr(X)
         output_map = _get_xgb_outputs(model, booster, X, X_arr, task, n_classes) if n_verify > 0 else None
+        if output_map:
+            output_map = {renamed.get(k, k): v for k, v in output_map.items()}
         make_auxiliary_data(
             omle_model, X, output_map,
             n_verify=n_verify, n_warmup=n_warmup, n_warmup_repeat=n_warmup_repeat,
