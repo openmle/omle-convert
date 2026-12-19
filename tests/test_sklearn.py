@@ -1611,6 +1611,10 @@ class TestPipelinePreprocessing:
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(pipe, X=X)
         _assert_std_io(_ir_x, task="binary")
+        # The cast changes the external name, but TakeSlots still reads X.
+        ct = next(n for n in _ir_x.nodes if n.op == "Composite")
+        assert ct.composite.input_aliases == [
+            omle.NameAlias(from_name=ct.inputs[0].name.value, to_name="X")]
         m_x = _load_runtime(_ir_x)
         np.testing.assert_allclose(m.predict_proba(X), m_x.predict_proba(X), rtol=1e-6)
         np.testing.assert_allclose(m.predict_proba(X), pipe.predict_proba(X), rtol=1e-4, atol=1e-4)

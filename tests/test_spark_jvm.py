@@ -413,6 +413,17 @@ class TestTransformers:
         assert m.outputs[0].type.dtype == omle.DataType.FLOAT64
         assert m.outputs[0].type.shape == [-1]
 
+    def test_imputer_examples_distinguish_sql_null_from_nan(self, spark):
+        train = spark.createDataFrame([(1.0,), (3.0,)], ["a"])
+        model = F.Imputer(inputCol="a", outputCol="filled", missingValue=-1.0).fit(train)
+        data = spark.createDataFrame([(None,), (float("nan"),), (-1.0,), (4.0,)], ["a"])
+        m = from_spark_live(model, dataset=data)
+        case = m.verification.cases[0]
+        values = m.get_tensor_entry(case.inputs[0].id).dense.float64_data
+        expected = m.get_tensor_entry(case.expected_outputs[0].id).dense.float64_data
+        np.testing.assert_equal(values, [-1., np.nan, -1., 4.])
+        np.testing.assert_equal(expected, [2., np.nan, 2., 4.])
+
     def test_imputer_multi(self, spark):
         """Imputer with inputCols/outputCols: one node, one [n, 2] output."""
         data = spark.createDataFrame(
@@ -2516,6 +2527,9 @@ class TestMultiColumnStages:
         if isinstance(model, F.ImputerModel) and model.getMissingValue() == model.getMissingValue():
             # A non-NaN missingValue: an expression per column, each its own output.
             assert [o.name for o in m.outputs] == out_cols
+            case = m.verification.cases[0]
+            inputs = [m.get_tensor_entry(r.id).dense.float64_data for r in case.inputs]
+            assert inputs == [[1., 2., 0., 3.], [4., 0., 6., 7.]]
             return
         assert len(m.outputs) == 1
         spec = m.outputs[0]
@@ -2529,6 +2543,12 @@ class TestMultiColumnStages:
         assert len(producer.outputs) == 1
         # Spark's output columns side by side are what the model is checked against
         assert m.verification is not None and m.verification.cases
+        if isinstance(model, (F.Binarizer, F.Bucketizer)):
+            case = m.verification.cases[0]
+            inputs = [m.get_tensor_entry(r.id).dense.float64_data for r in case.inputs]
+            assert inputs == [[1., 3.], [4., 7.]]
+            expected = m.get_tensor_entry(case.expected_outputs[0].id).dense
+            assert expected.float64_data == [0., 0., 1., 1.]
 
         pytest.importorskip("omle_runtime")
         thresholds = isinstance(model, (F.Binarizer, F.Bucketizer))
