@@ -252,7 +252,7 @@ def convert_transformer(transformer, input_name, prefix: str, builder: Builder) 
         # Column-level names are not lost: they live on output.field_names.
         base = input_name if isinstance(input_name, str) else prefix
         new_out = builder.unique_name(f"{base}_{out_suffix}")
-        new_nodes[-1].name = builder.unique_node_name(f"{prefix}_{node_suffix}")
+        builder.rename_node(new_nodes[-1], f"{prefix}_{node_suffix}")
 
     # Derive field_names from get_feature_names_out() when available, and when
     # there is one per column: MiniBatchDictionaryLearning(split_sign=True)

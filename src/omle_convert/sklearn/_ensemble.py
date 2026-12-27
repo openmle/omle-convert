@@ -12,7 +12,6 @@ from omle.ir.enums import PostTransform, TreeAggregation
 from .._common import TaskType
 from ._builder import Builder, _node_inputs, out_type, sklearn_at_least
 from ._trees import (
-    cls_prob,
     make_bias_tree,
     parse_dt_tree,
     parse_dt_tree_multiclass,
@@ -57,16 +56,14 @@ def _forest(estimator, task: TaskType, n_classes: int, builder: Builder):
         trees = [parse_dt_tree(e.tree_, lambda v: float(v[0]), builder) for e in base_estimators]
         return trees, [], TreeAggregation.AVERAGE, PostTransform.POST_TRANSFORM_UNSPECIFIED, None
 
-    if task == TaskType.BINARY:
-        trees = [parse_dt_tree_multiclass(e.tree_, 2, builder) for e in base_estimators]
-        return trees, [], TreeAggregation.AVERAGE, PostTransform.POST_TRANSFORM_UNSPECIFIED, None
-
-    trees, tree_group = [], []
-    for e in base_estimators:
-        for k in range(n_classes):
-            trees.append(parse_dt_tree(e.tree_, lambda v, k=k: cls_prob(v, k), builder))
-            tree_group.append(k)
-    return trees, tree_group, TreeAggregation.SOFT_VOTE, PostTransform.POST_TRANSFORM_UNSPECIFIED, None
+    # A classifier: one tree per estimator, each leaf holding the whole class
+    # distribution, averaged as vectors -- as scikit-learn averages
+    # predict_proba. Multiclass forests used to be written as one copy of
+    # every tree per class (SOFT_VOTE over tree_group): the same output, at
+    # n_classes times the size and n_classes walks of each tree.
+    trees = [parse_dt_tree_multiclass(e.tree_, n_classes if task != TaskType.BINARY else 2, builder)
+             for e in base_estimators]
+    return trees, [], TreeAggregation.AVERAGE, PostTransform.POST_TRANSFORM_UNSPECIFIED, None
 
 
 def _gradient_boosting(estimator, task: TaskType, n_classes: int, builder: Builder):
@@ -298,6 +295,32 @@ def _hist_gradient_boosting(estimator, task: TaskType, n_classes: int, builder: 
 
 # ── DAG helpers for Voting/Stacking ──────────────────────────────────────────
 
+def soft_vote_with_label(input_names: list[str], prob_shape: list[int],
+                         attributes: list[omle.Attribute], builder: Builder,
+                         node_name: str = "y_prob") -> None:
+    """SoftVote's averaged probabilities as y_prob, and ArgMax of them as y_pred.
+
+    SoftVote is defined with one output, the probabilities. The label used to
+    be a second SoftVote output, which the runtimes computed but the operator
+    registry does not define, so the model failed validation. ArgMax gives the
+    same label: the first maximum, as np.argmax picks it.
+    """
+    builder.add_node(omle.Node(
+        name=node_name, domain="omle.core", op="SoftVote",
+        inputs=[omle.NodeInput(name=n) for n in input_names],
+        outputs=[omle.NodeOutput(name="y_prob", role=omle.OutputRole.PROBABILITY,
+                                 type=omle.TensorType(dtype=omle.DataType.FLOAT64,
+                                                      shape=prob_shape))],
+        attributes=attributes,
+    ))
+    builder.add_node(omle.Node(
+        name=builder.unique_name("y_pred_argmax"), domain="omle.core", op="ArgMax",
+        inputs=[omle.NodeInput(name="y_prob")],
+        outputs=[omle.NodeOutput(name="y_pred", role=omle.OutputRole.PREDICTION,
+                                 type=omle.TensorType(dtype=omle.DataType.INT64, shape=[-1]))],
+    ))
+
+
 def _agg_node(op: str, input_names: list[str], outputs: list[omle.NodeOutput],
               attributes: list[omle.Attribute], builder: Builder) -> None:
     builder.add_node(omle.Node(
@@ -388,12 +411,7 @@ def _convert_voting(
                   weights_attr, builder)
     elif voting == "soft":
         prob_shape = [-1, 2] if task == TaskType.BINARY else [-1, n_classes]
-        _agg_node("SoftVote", child_prob_names,
-                  [omle.NodeOutput(name="y_prob", role=omle.OutputRole.PROBABILITY,
-                                      type=omle.TensorType(dtype=omle.DataType.FLOAT64, shape=prob_shape)),
-                   omle.NodeOutput(name="y_pred", role=omle.OutputRole.PREDICTION,
-                                      type=omle.TensorType(dtype=omle.DataType.INT64, shape=[-1]))],
-                  weights_attr, builder)
+        soft_vote_with_label(child_prob_names, prob_shape, weights_attr, builder)
     else:
         op = "WeightedMajorityVote" if active_weights else "MajorityVote"
         _agg_node(op, child_pred_names,
@@ -443,12 +461,7 @@ def _convert_bagging(
                   [], builder)
     else:
         prob_shape = [-1, 2] if task == TaskType.BINARY else [-1, n_classes]
-        _agg_node("SoftVote", child_prob_names,
-                  [omle.NodeOutput(name="y_prob", role=omle.OutputRole.PROBABILITY,
-                                      type=omle.TensorType(dtype=omle.DataType.FLOAT64, shape=prob_shape)),
-                   omle.NodeOutput(name="y_pred", role=omle.OutputRole.PREDICTION,
-                                      type=omle.TensorType(dtype=omle.DataType.INT64, shape=[-1]))],
-                  [], builder)
+        soft_vote_with_label(child_prob_names, prob_shape, [], builder)
 
 
 def _convert_stacking(
@@ -539,16 +552,27 @@ def _convert_adaboost(
     elif child_pred_names:
         # sklearn 1.6+ always uses SAMME: weighted hard votes + softmax(decision/(K-1)).
         # SAMMEVote takes y_pred from each estimator and applies the SAMME formula.
-        samme_attrs = weights_attr + [omle.Attribute(name="n_classes", i=n_classes)]
+        # classes, as the registry defines SAMMEVote: the class positions the
+        # child estimators predict (the final label mapping turns them into
+        # labels). Its length is the class count. The converter used to write
+        # its own n_classes instead, which the registry does not define;
+        # runtimes still read it in models that lack classes.
+        samme_attrs = weights_attr + [
+            omle.Attribute(name="classes", tensor=omle.Tensor(
+                type=omle.TensorType(dtype=omle.DataType.INT64, shape=[n_classes]),
+                int64_data=list(range(n_classes)))),
+        ]
         prob_shape = [-1, 2] if task == TaskType.BINARY else [-1, n_classes]
         _agg_node(
             "SAMMEVote",
             child_pred_names,
+            # The registry's order: prediction, then probability. The
+            # probability came first until 0.6.1; runtimes place them by role.
             [
-                omle.NodeOutput(name="y_prob", role=omle.OutputRole.PROBABILITY,
-                                   type=omle.TensorType(dtype=omle.DataType.FLOAT64, shape=prob_shape)),
                 omle.NodeOutput(name="y_pred", role=omle.OutputRole.PREDICTION,
                                    type=omle.TensorType(dtype=omle.DataType.INT64, shape=[-1])),
+                omle.NodeOutput(name="y_prob", role=omle.OutputRole.PROBABILITY,
+                                   type=omle.TensorType(dtype=omle.DataType.FLOAT64, shape=prob_shape)),
             ],
             samme_attrs,
             builder,

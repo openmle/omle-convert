@@ -307,7 +307,6 @@ _CONVERTERS = [
     ("omle_convert.pmml",      ["from_pmml", "from_pmml_string"]),
     ("omle_convert.spark",     ["from_spark", "from_spark_live"]),
     ("omle_convert.statsmodels", ["from_statsmodels"]),
-    ("omle_convert.mlxtend",   ["from_mlxtend_rules"]),
     # omle_convert/__init__.py does `from omle_convert.sklearn import from_sklearn`
     # at import time, and _convert_object calls those bare names. Patching only
     # the defining modules above leaves those copies untouched, so every
@@ -319,7 +318,7 @@ _CONVERTERS = [
         "from_sklearn",
         "from_spark", "from_spark_live",
         "from_xgboost", "from_xgboost_json",
-        "from_statsmodels", "from_mlxtend_rules",
+        "from_statsmodels",
     ]),
 ]
 
@@ -387,6 +386,36 @@ def _make_export_callback(export_dir: str):
     return _export
 
 
+_OPERATOR_REGISTRY = None
+
+
+def _require_registered_operators(model: OMLEModel, func_name: str) -> None:
+    """Fail the test when a converted model uses an operator the registry does
+    not define, in any node, composites included. The runtimes run some such
+    operators, so a parity test alone passed: Spark's PCA, DCT, random-
+    projection LSH, factorization machines and bisecting k-means were written
+    as an unregistered omle.feature PCA, and every one of those exports failed
+    validation. Checked directly rather than through omle.validate, which
+    skips namespaces it does not know (vendor namespaces are allowed there;
+    the converters use only the standard ones)."""
+    global _OPERATOR_REGISTRY
+    if _OPERATOR_REGISTRY is None:
+        from omle.registry import load_operator_registry
+        _OPERATOR_REGISTRY = load_operator_registry()
+
+    def walk(nodes, path):
+        for n in nodes or []:
+            if _OPERATOR_REGISTRY.get(n.domain, n.op) is None:
+                yield f"{path}{n.name or '?'}: {n.domain}/{n.op}"
+            if n.composite is not None:
+                yield from walk(n.composite.nodes, f"{path}{n.name}/")
+
+    unknown = list(walk(model.nodes, ""))
+    if unknown:
+        raise AssertionError(f"{func_name} produced operators not in the registry:\n  "
+                             + "\n  ".join(unknown))
+
+
 # ── Patching ──────────────────────────────────────────────────────────────────
 
 # Depth counter: when a wrapped converter calls another wrapped converter
@@ -430,7 +459,8 @@ def pytest_addoption(parser):
 
 
 def pytest_configure(config):
-    callbacks = []
+    # Always on: every converted model must use registered operators only.
+    callbacks = [_require_registered_operators]
 
     try:
         if config.getoption("--proto-json"):

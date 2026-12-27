@@ -196,7 +196,9 @@ def convert_estimator_to_node(
 
     new_nodes = builder.nodes[n_nodes_before:]
     if new_nodes:
+        builder._added_node_names.discard(new_nodes[-1].name)
         new_nodes[-1].name = cls_snake(estimator)
+        builder._added_node_names.add(new_nodes[-1].name)
 
     if name_prefix:
         # Every tensor these nodes make is renamed, and so is every reference

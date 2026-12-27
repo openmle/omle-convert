@@ -59,11 +59,16 @@ _SVM_KERNELS = {
 def anomaly_outputs() -> list:
     """The omle.ml/AnomalyDetection contract, as scikit-learn's methods:
     anomaly_score (score_samples), decision_value (decision_function, the
-    score less offset_) and prediction (predict: +1 inlier, -1 outlier)."""
+    score less offset_) and prediction (predict: +1 inlier, -1 outlier).
+
+    decision_value is TRANSFORMED_VALUE, a value derived from the score: both
+    used to be SCORE, and a node may not have two outputs with the same role
+    and binding (validation rule 9.4), so every anomaly detector failed
+    validation. The runtimes tell the outputs apart by name, not role."""
     f64 = omle.TensorType(dtype=omle.DataType.FLOAT64, shape=[-1])
     return [
         omle.NodeOutput(name="anomaly_score", role=omle.OutputRole.SCORE, type=f64),
-        omle.NodeOutput(name="decision_value", role=omle.OutputRole.SCORE, type=f64),
+        omle.NodeOutput(name="decision_value", role=omle.OutputRole.TRANSFORMED_VALUE, type=f64),
         omle.NodeOutput(name="prediction", role=omle.OutputRole.PREDICTION,
                         type=omle.TensorType(dtype=omle.DataType.INT64, shape=[-1])),
     ]

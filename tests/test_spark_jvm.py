@@ -485,12 +485,12 @@ class TestTransformers:
         model = F.PCA(k=2, inputCol="features", outputCol="pca").fit(binary_df)
         # n_features inferred from df's feature vector
         m = from_spark_live(model, dataset=binary_df)
-        ops = [n.op for n in m.nodes]
-        assert "PCA" in ops
-        node = next(n for n in m.nodes if n.op == "PCA")
-        attr_names = {a.name for a in node.attributes}
-        assert "components" in attr_names
-        assert "n_components" in attr_names
+        # A Linear node with the components as coefficients (an unregistered
+        # omle.feature PCA operator before, which failed validation).
+        assert omle.validate(m).is_valid, str(omle.validate(m))
+        node = next(n for n in m.nodes if n.op == "Linear")
+        assert node.linear.coefficients is not None
+        assert node.linear.intercept is None  # Spark's PCA does not centre
         assert m.inputs[0].name == "features"
         assert m.outputs[0].name == "pca"
         assert m.inputs[0].type.dtype == omle.DataType.FLOAT64

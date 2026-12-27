@@ -332,7 +332,11 @@ def test_encoder_beside_other_columns_matches(enc_name, layout):
         ("enc", getattr(ce, enc_name)(cols=cols, **kwargs)),
         ("reg", GradientBoostingRegressor(n_estimators=20, random_state=0)),
     ]).fit(X, y)
-    rt = _load_runtime(from_sklearn(pipe, X=X))
+    m = from_sklearn(pipe, X=X)
+    # Every node named uniquely: a TargetEncoder beside other columns ended
+    # with two nodes called enc_target_encoder, which failed validation.
+    assert omle.validate(m).is_valid, str(omle.validate(m))
+    rt = _load_runtime(m)
     np.testing.assert_allclose(rt.predict(X), pipe.predict(X), rtol=1e-6, atol=1e-6)
 
 
@@ -353,5 +357,9 @@ def test_encoder_on_flat_tensor_matches(enc_name):
         ("enc", getattr(ce, enc_name)(cols=["code"])),
         ("reg", GradientBoostingRegressor(n_estimators=20, random_state=0)),
     ]).fit(X, y)
-    rt = _load_runtime(from_sklearn(pipe, X=X))
+    m = from_sklearn(pipe, X=X)
+    # Every node named uniquely: a TargetEncoder beside other columns ended
+    # with two nodes called enc_target_encoder, which failed validation.
+    assert omle.validate(m).is_valid, str(omle.validate(m))
+    rt = _load_runtime(m)
     np.testing.assert_allclose(rt.predict(X), pipe.predict(X), rtol=1e-6, atol=1e-6)

@@ -231,10 +231,16 @@ class TestFeatureTransformers:
         model = F.PCA(k=2, inputCol="features", outputCol="pca_out").fit(binary_df)
         model.save(str(tmp_path / "pca"))
         m = from_spark(str(tmp_path / "pca"))
-        assert any(n.op == "PCA" for n in m.nodes)
-        node = next(n for n in m.nodes if n.op == "PCA")
-        n_comp = next(a.i for a in node.attributes if a.name == "n_components")
-        assert n_comp == 2
+        # A Linear node, as scikit-learn's PCA converts: the registered form.
+        # It was an omle.feature PCA operator, which no registry defines, so
+        # every Spark PCA export failed validation.
+        assert omle.validate(m).is_valid, str(omle.validate(m))
+        node = next(n for n in m.nodes if n.op == "Linear")
+        assert node.domain == "omle.ml"
+        tv = node.linear.coefficients
+        coef = tv.tensor or next(e.dense for e in m.tensor_entries if e.id == tv.tensor_ref.id)
+        assert coef.type.shape == [2, 3]  # k=2 components over the 3 features
+        assert node.linear.intercept is None  # Spark's PCA does not centre
         # input: featuresCol, dtype FLOAT64
         assert m.inputs[0].name == "features"
         assert m.inputs[0].type.dtype == omle.DataType.FLOAT64
@@ -485,7 +491,10 @@ class TestEstimators:
         m = from_spark(str(tmp_path / "dt_clf_mc"))
         assert any(n.op == "TreeEnsemble" for n in m.nodes)
         node = next(n for n in m.nodes if n.op == "TreeEnsemble")
-        assert len(node.tree_ensemble.trees) == 3  # one tree per class
+        # One tree whose leaves hold the class distribution (vector leaves).
+        assert len(node.tree_ensemble.trees) == 1
+        assert node.tree_ensemble.trees[0].leaf_width == 3
+        assert not node.tree_ensemble.tree_group
         assert m.inputs[0].name == "features"
         assert m.inputs[0].type.dtype == omle.DataType.FLOAT64
         assert m.inputs[0].type.shape == [-1, 2]
@@ -533,7 +542,10 @@ class TestEstimators:
         model.save(str(tmp_path / "rf_clf_mc"))
         m = from_spark(str(tmp_path / "rf_clf_mc"))
         node = next(n for n in m.nodes if n.op == "TreeEnsemble")
-        assert len(node.tree_ensemble.trees) == 9  # 3 trees × 3 classes
+        # One tree per forest tree, vector leaves (it was 3 trees × 3 classes).
+        assert len(node.tree_ensemble.trees) == 3
+        assert all(t.leaf_width == 3 for t in node.tree_ensemble.trees)
+        assert node.tree_ensemble.aggregation == omle.TreeAggregation.AVERAGE
         assert m.inputs[0].name == "features"
         assert m.inputs[0].type.dtype == omle.DataType.FLOAT64
         assert m.inputs[0].type.shape == [-1, 2]
@@ -847,9 +859,8 @@ class TestIntegration:
         ]).fit(binary_df)
         fitted.save(str(tmp_path / "pca_lr"))
         m = from_spark(str(tmp_path / "pca_lr"))
-        ops = [n.op for n in m.nodes]
-        assert "PCA" in ops
-        assert "Linear" in ops
+        assert omle.validate(m).is_valid, str(omle.validate(m))
+        assert [n.op for n in m.nodes] == ["Linear", "Linear"]  # the PCA, then the LR
 
     def test_mixed_type_indexer_assembler_lr(self, spark_mixed_df, tmp_path):
         """StringIndexer + VectorAssembler (float index + numerics) + LR on raw mixed-type data."""
@@ -2207,6 +2218,70 @@ def test_fpgrowth_in_a_pipeline(spark, tmp_path):
     got = _predict_columns(_omle_runtime(tmp_path / "pipe"),
                            {"text": np.array(test, dtype=object)}, ["suggested"])
     assert _as_sets(got) == _as_sets(want)
+
+
+def _embedded_case(ir):
+    """The one verification case's input and expected output, as arrays."""
+    ents = {e.id: e.dense for e in ir.tensor_entries}
+    case = ir.verification.cases[0]
+    inp, out = ents[case.inputs[0].id], ents[case.expected_outputs[0].id]
+    as_array = lambda t: np.array(t.string_data, dtype=object).reshape(t.type.shape)  # noqa: E731
+    return inp.name, as_array(inp), as_array(out)
+
+
+@pytest.mark.parametrize("pipeline", [False, True])
+def test_fpgrowth_embedded_verification(spark, pipeline):
+    """Exported with a dataset, an FPGrowth model carries verification cases.
+    They used to be dropped with a warning: Spark's prediction arrays arrive
+    from toPandas as numpy arrays, which the exporter took for numbers. The
+    expected rows hold Spark's items in the spec's order (rule order), padded
+    to the declared width, so a runtime reproduces them exactly."""
+    import warnings
+
+    from pyspark.ml import Pipeline
+    from pyspark.ml.fpm import FPGrowth
+
+    from omle.proto.convert import ir_to_proto
+    from omle_convert.spark import from_spark_live
+    if not _runtime_returns_strings():
+        pytest.skip("needs omle-runtime 0.5.4 (string outputs)")
+    omr = pytest.importorskip("omle_runtime")
+    if pipeline:
+        df = spark.createDataFrame([(" ".join(r),) for r in _basket_rows()], ["text"])
+        model = Pipeline(stages=[F.Tokenizer(inputCol="text", outputCol="basket"),
+                                 FPGrowth(itemsCol="basket", minSupport=0.05,
+                                          minConfidence=0.4)]).fit(df)
+    else:
+        df = spark.createDataFrame([(r,) for r in _basket_rows()], ["items"])
+        model = FPGrowth(minSupport=0.05, minConfidence=0.4).fit(df)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        ir = from_spark_live(model, dataset=df, n_verify=40, random_state=0)
+    assert ir.warmup is not None and ir.sample_inputs is not None
+    name, x, want = _embedded_case(ir)
+    width = ir.outputs[0].type.shape[-1]
+    assert want.shape == (40, width)
+    rt = omr.load_bytes(ir_to_proto(ir).SerializeToString())
+    if pipeline:
+        got = _predict_columns(rt, {name: x.ravel()}, [ir.outputs[0].name])
+    else:
+        got = rt.predict(x)
+    np.testing.assert_array_equal(np.asarray(got).reshape(want.shape), want)
+    assert any(r[0] for r in want) and not all(r[0] for r in want)
+
+
+def test_fpgrowth_expected_rows_must_match_spark():
+    """A converted row with other items than Spark's is an error, not reordered."""
+    from omle_convert.spark import _in_rule_order
+    node = omle.Node(op="AssociationRules", attributes=[
+        omle.Attribute(name="antecedents", strings=["a", "b"]),
+        omle.Attribute(name="antecedent_offsets", ints=[0, 1, 2]),
+        omle.Attribute(name="consequents", strings=["c", "d"]),
+        omle.Attribute(name="consequent_offsets", ints=[0, 1, 2])])
+    # Rule order, not Spark's: b -> d fires after a -> c.
+    assert _in_rule_order(node, "p", [["b", "a"]], [["d", "c"]]) == [["c", "d"]]
+    with pytest.raises(ValueError, match="Spark"):
+        _in_rule_order(node, "p", [["a"]], [["d"]])
 
 
 # ── HashingTF ─────────────────────────────────────────────────────────────────

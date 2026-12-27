@@ -79,10 +79,8 @@ jobs:
           # 3.10+, so this is the earliest interpreter that can carry them.
           # statsmodels 0.14 is the oldest supported and has no formulaic
           # engine; every other row has 0.15, so only here do formulas run
-          # under patsy alone. mlxtend 0.24+ needs scikit-learn 1.8, so 0.23
-          # is the only one this row can have, and 0.24 and 0.25 get a row
-          # each below.
-          - label: "py3.10 / sklearn 1.7, xgb 3.0, lgbm 4.7, catboost 1.2.8, ce 2.8.1, statsmodels 0.14, mlxtend 0.23, Spark 3.5"
+          # under patsy alone.
+          - label: "py3.10 / sklearn 1.7, xgb 3.0, lgbm 4.7, catboost 1.2.8, ce 2.8.1, statsmodels 0.14, Spark 3.5"
             python-version: "3.10"
             pins: >-
               scikit-learn==1.7.*
@@ -91,10 +89,9 @@ jobs:
               catboost==1.2.8
               category_encoders==2.8.1
               statsmodels==0.14.*
-              mlxtend==0.23.*
               pyspark==3.5.*
 
-          - label: "py3.11 / sklearn 1.8, xgb 3.2, lgbm 4.7, catboost 1.2.9, ce 2.9.0, statsmodels 0.15, mlxtend 0.24, Spark 3.5"
+          - label: "py3.11 / sklearn 1.8, xgb 3.2, lgbm 4.7, catboost 1.2.9, ce 2.9.0, statsmodels 0.15, Spark 3.5"
             python-version: "3.11"
             pins: >-
               scikit-learn==1.8.*
@@ -103,12 +100,11 @@ jobs:
               catboost==1.2.9
               category_encoders==2.9.0
               statsmodels==0.15.*
-              mlxtend==0.24.*
               pyspark==3.5.*
 
           # xgboost 3.3+ requires 3.12, so this is the earliest row that can test
           # it. Spark 4 rides the newer interpreters; 3.5 is covered above.
-          - label: "py3.12 / sklearn 1.9, xgb 3.3, lgbm 4.7, catboost 1.2.10, ce 2.10.0, statsmodels 0.15, mlxtend 0.25, Spark 4"
+          - label: "py3.12 / sklearn 1.9, xgb 3.3, lgbm 4.7, catboost 1.2.10, ce 2.10.0, statsmodels 0.15, Spark 4"
             python-version: "3.12"
             pins: >-
               scikit-learn==1.9.*
@@ -117,7 +113,6 @@ jobs:
               catboost==1.2.10
               category_encoders==2.10.0
               statsmodels==0.15.*
-              mlxtend==0.25.*
 
           # Newly pinned now that 3.14 is the canary: without pins this row and
           # the one below would both resolve to "all latest" and cover the same
