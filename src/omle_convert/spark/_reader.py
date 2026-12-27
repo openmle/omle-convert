@@ -226,6 +226,16 @@ def _regression_leaf(row: dict) -> float:
     return float(row["prediction"])
 
 
+def _class_probs_leaf(num_classes: int):
+    """A leaf's whole class distribution, for vector leaves."""
+    def fn(row: dict) -> List[float]:
+        stats = [float(s) for s in (row.get("impurityStats") or [])][:num_classes]
+        stats += [0.0] * (num_classes - len(stats))
+        total = sum(stats)
+        return [s / total if total > 0 else 0.0 for s in stats]
+    return fn
+
+
 def _class_prob_leaf(k: int):
     def fn(row: dict) -> float:
         stats = row.get("impurityStats") or []
@@ -240,9 +250,13 @@ def _gbt_leaf(weight: float):
     return fn
 
 
-def _build_tree(node_rows: List[dict], leaf_fn, builder=None) -> Tree:
+def _build_tree(node_rows: List[dict], leaf_fn, builder=None, leaf_width: int = 1) -> Tree:
+    """A Spark tree. With leaf_width > 1, leaf_fn returns each leaf's vector
+    (a multiclass classifier's class distribution), stored as vector leaves."""
     rows     = sorted(node_rows, key=lambda r: int(r["id"]))
     n        = len(rows)
+    leaf_vector:       List[float] = []
+    leaf_vector_index: List[int]   = []
 
     node_kind:       List[TreeNodeKind] = []
     split_feature:   List[int]          = []
@@ -272,7 +286,12 @@ def _build_tree(node_rows: List[dict], leaf_fn, builder=None) -> Tree:
             split_op.append(TreeSplitOp.SPLIT_OP_UNSPECIFIED)
             children_count.append(0)
             default_child.append(0)
-            leaf_value.append(leaf_fn(row))
+            if leaf_width > 1:
+                leaf_vector_index.append(len(leaf_vector))
+                leaf_vector.extend(leaf_fn(row))
+                leaf_value.append(0.0)
+            else:
+                leaf_value.append(leaf_fn(row))
             cat_set_count.append(0)
         else:                                           # branch
             node_kind.append(TreeNodeKind.BRANCH)
@@ -282,6 +301,7 @@ def _build_tree(node_rows: List[dict], leaf_fn, builder=None) -> Tree:
             # the root: a missing value looped forever.)
             default_child.append(rc)
             leaf_value.append(float(row["prediction"]))
+            leaf_vector_index.append(0)
 
             split = row["split"]
             split_feature.append(int(split["featureIndex"]))
@@ -314,14 +334,19 @@ def _build_tree(node_rows: List[dict], leaf_fn, builder=None) -> Tree:
             children_index.extend([lc, rc])
             child_ptr += 2
 
+    vec_tv = None
     if builder is not None:
         st_tv = builder.body_tensor_value("split_threshold", np.array(split_threshold))
         lv_tv = builder.body_tensor_value("leaf_value", np.array(leaf_value))
+        if leaf_width > 1:
+            vec_tv = builder.body_tensor_value("leaf_vector", np.array(leaf_vector))
     else:
         from omle.ir.tensor import Tensor
         from omle.ir.types import TensorValue
         st_tv = TensorValue.of_tensor(Tensor(float64_data=split_threshold))
         lv_tv = TensorValue.of_tensor(Tensor(float64_data=leaf_value))
+        if leaf_width > 1:
+            vec_tv = TensorValue.of_tensor(Tensor(float64_data=leaf_vector))
 
     return Tree(
         num_nodes       = n,
@@ -334,6 +359,9 @@ def _build_tree(node_rows: List[dict], leaf_fn, builder=None) -> Tree:
         children_count  = children_count,
         default_child   = default_child,
         leaf_value      = lv_tv,
+        leaf_width      = leaf_width if leaf_width > 1 else 0,
+        leaf_vector     = vec_tv,
+        leaf_vector_index = leaf_vector_index if leaf_width > 1 else [],
         category_set         = category_set   if has_cat else [],
         category_set_offset  = cat_set_offset if has_cat else [],
         category_set_count   = cat_set_count  if has_cat else [],
@@ -859,11 +887,43 @@ def _load_index_to_string(path, input_name, prefix, builder, meta):
     return _index_to_string(input_name, out, labels, builder)
 
 
+def _projection(input_name, output_name, components, builder, *, tensor_name,
+                node_name, field_names=None, mean=None) -> str:
+    """y = (x - mean) · componentsᵀ as an omle.ml Linear node (components is k × d).
+
+    Spark's PCA, DCT, random-projection LSH, factorization machines and
+    bisecting k-means all project a vector this way. They used to be written as
+    an omle.feature PCA operator, which the runtime ran but the operator
+    registry has never defined, so every such export failed validation. A
+    Linear node with the components as coefficients is the registered form, as
+    the scikit-learn converter writes PCA.
+    """
+    comp = np.asarray(components, dtype=np.float64)
+    k = comp.shape[0]
+    intercept = None
+    if mean is not None:
+        intercept = builder.body_tensor_value(
+            f"{tensor_name}_intercept", -(np.asarray(mean, dtype=np.float64) @ comp.T))
+    builder.require_namespace("omle.ml")
+    builder.add_node(omle.Node(
+        name=node_name, domain="omle.ml", op="Linear",
+        inputs=[omle.NodeInput(name=input_name)],
+        outputs=[omle.NodeOutput(
+            name=output_name, role=omle.OutputRole.TRANSFORMED_VALUE,
+            field_names=field_names or [],
+            type=omle.TensorType(dtype=omle.DataType.FLOAT64, shape=[-1, k]))],
+        linear=Linear(task_type=TaskType.TASK_TYPE_UNSPECIFIED,
+                      coefficients=builder.body_tensor_value(tensor_name, comp),
+                      intercept=intercept),
+    ))
+    return output_name
+
+
 def _load_dct(path, input_name, prefix, builder, meta):
     """DCT: Spark's orthonormal DCT-II (inverse=True: its transpose, DCT-III).
 
-    A fixed linear map, so it runs as the PCA operator — (x − 0) · Mᵀ — with
-    the DCT matrix as its components.
+    A fixed linear map, x · Mᵀ, so it runs as a Linear node with the DCT
+    matrix as its coefficients.
     """
     n = _tensor_width(builder, input_name)
     if n <= 0:
@@ -878,11 +938,8 @@ def _load_dct(path, input_name, prefix, builder, meta):
     if _spark_param(meta, "inverse", False):
         m = m.T
     out = _spark_param(meta, "outputCol") or builder.unique_name(f"{prefix}_out")
-    return feature_node("PCA", input_name, out, [
-        builder.attr_i("n_components", n),
-        builder.tensor_attr("components", f"{prefix}_dct", m),
-    ], builder, node_name=builder.unique_name("dct"),
-       output_type=omle.TensorType(dtype=omle.DataType.FLOAT64, shape=[-1, n]))
+    return _projection(input_name, out, m, builder, tensor_name=f"{prefix}_dct",
+                       node_name=builder.unique_name("dct"))
 
 
 def _string_indexer_sizes(stage_path, meta) -> List[int]:
@@ -1036,11 +1093,9 @@ def _load_brp_lsh(path, input_name, prefix, builder, meta):
         builder.n_features = d
     length = float(_spark_param(meta, "bucketLength"))
     f64 = omle.DataType.FLOAT64
-    proj = feature_node("PCA", input_name, builder.unique_name(f"{prefix}_projection"), [
-        builder.attr_i("n_components", t),
-        builder.tensor_attr("components", f"{prefix}_unit_vectors", r),
-    ], builder, node_name=builder.unique_name("brp_projection"),
-       output_type=omle.TensorType(dtype=f64, shape=[-1, t]))
+    proj = _projection(input_name, builder.unique_name(f"{prefix}_projection"), r, builder,
+                       tensor_name=f"{prefix}_unit_vectors",
+                       node_name=builder.unique_name("brp_projection"))
     out = _spark_param(meta, "outputCol") or builder.unique_name(f"{prefix}_out")
     expr = Expression.from_apply("omle.functions.floor", Expression.from_apply(
         "omle.functions.div", Expression.from_ref(proj),
@@ -1134,19 +1189,15 @@ def _load_pca(path, input_name, prefix, builder, meta):
     pc   = _to_matrix(data["pc"][0])
     comp = pc.T
     builder.n_features = pc.shape[0]
-    attrs = [
-        builder.attr_i("n_components", k),
-        builder.tensor_attr("components", f"{prefix}_components", comp),
-    ]
+    mean = None
     if "mean" in data and data["mean"] and data["mean"][0] is not None:
         mean_arr = _to_array(data["mean"][0])
         if len(mean_arr) > 0:
-            attrs.append(builder.tensor_attr("mean", f"{prefix}_mean", mean_arr))
-    out      = meta.get("paramMap", {}).get("outputCol") or builder.unique_name(f"{prefix}_out")
-    fn       = [f"pca{i}" for i in range(k)]
-    out_type = omle.TensorType(dtype=omle.DataType.FLOAT64, shape=[-1, k])
-    return feature_node("PCA", input_name, out, attrs, builder, field_names=fn, output_type=out_type,
-                        node_name=builder.unique_name("pca_model"))
+            mean = mean_arr
+    out = meta.get("paramMap", {}).get("outputCol") or builder.unique_name(f"{prefix}_out")
+    return _projection(input_name, out, comp[:k], builder, tensor_name=f"{prefix}_components",
+                       node_name=builder.unique_name("pca_model"),
+                       field_names=[f"pca{i}" for i in range(k)], mean=mean)
 
 
 # The seed Spark's LocalLDAModel starts every document's inference from. The ml
@@ -1341,14 +1392,9 @@ def _load_dt_classifier(path, input_name, builder, meta):
         tree     = _build_tree(rows, _class_prob_leaf(1), builder)
         ensemble = TreeEnsemble(task_type=task, trees=[tree], aggregation=TreeAggregation.AVERAGE)
     else:
-        trees, tree_group = [], []
-        for k in range(num_classes):
-            trees.append(_build_tree(rows, _class_prob_leaf(k), builder))
-            tree_group.append(k)
-        # Per-class leaf fractions already sum to 1; SOFT_VOTE without SOFTMAX is correct.
-        ensemble = TreeEnsemble(
-            task_type=task, trees=trees, aggregation=TreeAggregation.SOFT_VOTE, tree_group=tree_group,
-        )
+        # One tree whose leaves hold the class distribution (vector leaves).
+        tree     = _build_tree(rows, _class_probs_leaf(num_classes), builder, num_classes)
+        ensemble = TreeEnsemble(task_type=task, trees=[tree], aggregation=TreeAggregation.AVERAGE)
     return _tree_ensemble_node(input_name, task, ensemble, builder, "decision_tree_classification_model")
 
 
@@ -1373,15 +1419,12 @@ def _load_rf_classifier(path, input_name, builder, meta):
         trees    = [_build_tree(tree_dict[i], _class_prob_leaf(1), builder) for i in sorted(tree_dict)]
         ensemble = TreeEnsemble(task_type=task, trees=trees, aggregation=TreeAggregation.AVERAGE)
     else:
-        trees, tree_group = [], []
-        for i in sorted(tree_dict):
-            for k in range(num_classes):
-                trees.append(_build_tree(tree_dict[i], _class_prob_leaf(k), builder))
-                tree_group.append(k)
-        # Per-class leaf fractions already sum to 1; SOFT_VOTE without SOFTMAX is correct.
-        ensemble = TreeEnsemble(
-            task_type=task, trees=trees, aggregation=TreeAggregation.SOFT_VOTE, tree_group=tree_group,
-        )
+        # One tree per forest tree, each leaf holding the class distribution
+        # (vector leaves), averaged. It used to be one copy of every tree per
+        # class, SOFT_VOTE over tree_group: n_classes times the size and walks.
+        trees    = [_build_tree(tree_dict[i], _class_probs_leaf(num_classes), builder, num_classes)
+                    for i in sorted(tree_dict)]
+        ensemble = TreeEnsemble(task_type=task, trees=trees, aggregation=TreeAggregation.AVERAGE)
     return _tree_ensemble_node(input_name, task, ensemble, builder, "random_forest_classification_model")
 
 
@@ -1761,7 +1804,7 @@ def _fm_terms(path, input_name, builder):
         b + w·x + ½ Σ_f [(Σ_i v_if x_i)² − Σ_i v_if² x_i²]
       = b + [w, ½·1_k, −½·Σ_f v_if²] · [x, (xV)², x²]
 
-    xV runs as a PCA operator with Vᵀ as its components, the squares as
+    xV runs as a Linear node with Vᵀ as its coefficients, the squares as
     PolynomialFeatures; the result is linear in the number of features.
     """
     data = _read_parquet_dict(path)
@@ -1772,11 +1815,9 @@ def _fm_terms(path, input_name, builder):
     if builder.n_features < 0:
         builder.n_features = d
     f64 = omle.DataType.FLOAT64
-    z = feature_node("PCA", input_name, builder.unique_name("fm_projection"), [
-        builder.attr_i("n_components", k),
-        builder.tensor_attr("components", builder.unique_name("fm_factors"), v.T),
-    ], builder, node_name=builder.unique_name("fm_projection"),
-       output_type=omle.TensorType(dtype=f64, shape=[-1, k]))
+    z = _projection(input_name, builder.unique_name("fm_projection"), v.T, builder,
+                    tensor_name=builder.unique_name("fm_factors"),
+                    node_name=builder.unique_name("fm_projection"))
     z2 = feature_node("PolynomialFeatures", z, builder.unique_name("fm_projection_sq"), [
         builder.int_tensor_attr("powers", builder.unique_name("fm_powers_k"),
                                 2 * np.eye(k, dtype=np.int64)),
@@ -1875,11 +1916,9 @@ def _load_bisecting_kmeans(path, input_name, builder, meta):
         proj.append(np.zeros(d))
     m = np.vstack(proj)
     f64 = omle.DataType.FLOAT64
-    projected = feature_node("PCA", input_name, builder.unique_name("bkm_projection"), [
-        builder.attr_i("n_components", len(m)),
-        builder.tensor_attr("components", builder.unique_name("bkm_directions"), m),
-    ], builder, node_name=builder.unique_name("bkm_projection"),
-       output_type=omle.TensorType(dtype=f64, shape=[-1, len(m)]))
+    projected = _projection(input_name, builder.unique_name("bkm_projection"), m, builder,
+                            tensor_name=builder.unique_name("bkm_directions"),
+                            node_name=builder.unique_name("bkm_projection"))
     tree = Tree(
         num_nodes=len(order), node_kind=kind, split_feature=feat,
         split_threshold=builder.body_tensor_value("bkm_thresholds", np.array(thr)),
@@ -2274,7 +2313,7 @@ def _load_word2vec(path, input_name, prefix, builder, meta):
     return _text_node("Word2Vec", input_name, out, [
         builder.string_tensor_attr("vocabulary", f"{prefix}_vocab", vocab),
         builder.tensor_attr("embeddings", f"{prefix}_embeddings", embeddings),
-        omle.Attribute(name="pooling", s="average"),
+        omle.Attribute(name="pooling", s="mean"),
     ], builder, node_name=builder.unique_name("word2_vec_model"))
 
 

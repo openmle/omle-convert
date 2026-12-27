@@ -33,8 +33,6 @@ discovered.
   inputs and optional prediction intervals, and where the converted model's
   handling of missing values, unseen categories and out-of-range splines
   differs.
-- [`mlxtend.md`](mlxtend.md) — association rules from `association_rules`,
-  scored the way Spark's FPGrowth scores, and how to feed baskets.
 
 ## Encoders
 
@@ -56,7 +54,6 @@ inferred from its absence:
 | XGBoost | Available | sklearn wrappers, native `Booster`, `.json` |
 | LightGBM | Available | sklearn wrappers, native `Booster`, `.txt` |
 | CatBoost | Available | sklearn wrappers, `.cbm` / `.json` |
-| mlxtend | Available | `association_rules` output → `AssociationRules` |
 | PMML | Planned | Round-trip fidelity for the compliance audience |
 
 Per-framework counts and entry points are in the repository README's

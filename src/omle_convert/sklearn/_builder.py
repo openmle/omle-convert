@@ -17,6 +17,12 @@ class Builder:
         self.tensor_entries: list[omle.TensorEntry] = []
         self._used_names: set[str] = set()
         self._used_node_names: set[str] = set()
+        # Every node's name as added, however it was chosen. A node named from
+        # the tensor-name pool (unique_name) was not in _used_node_names, so
+        # unique_node_name could hand a later node the same name: a
+        # TargetEncoder beside other columns ended with two nodes called
+        # enc_target_encoder, and the model failed validation.
+        self._added_node_names: set[str] = set()
         self._namespaces: set[str] = set()
         self.str_columns: set[str] = set()
 
@@ -32,11 +38,19 @@ class Builder:
     def unique_node_name(self, base: str) -> str:
         """Return a node label derived from *base* that has not been used yet."""
         name, i = base, 0
-        while name in self._used_node_names:
+        while name in self._used_node_names or name in self._added_node_names:
             i += 1
             name = f"{base}_{i}"
         self._used_node_names.add(name)
         return name
+
+    def rename_node(self, node: omle.Node, base: str) -> str:
+        """Give an added node a unique name derived from *base*. Its old name is
+        freed first, so a node may keep the name it already has."""
+        self._added_node_names.discard(node.name)
+        node.name = self.unique_node_name(base)
+        self._added_node_names.add(node.name)
+        return node.name
 
     def add_tensor(self, base_name: str, data: np.ndarray,
                    dtype: omle.DataType = omle.DataType.FLOAT64) -> str:
@@ -179,6 +193,7 @@ class Builder:
 
     def add_node(self, node: omle.Node) -> None:
         self._namespaces.add(node.domain)
+        self._added_node_names.add(node.name)
         self.nodes.append(node)
 
     def namespace_imports(self) -> list[omle.NamespaceImport]:

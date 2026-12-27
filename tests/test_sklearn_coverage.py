@@ -702,7 +702,10 @@ def test_anomaly_outputs(name):
            "SGDOneClassSVM": lambda: SGDOneClassSVM(random_state=0),
            "LocalOutlierFactor": lambda: LocalOutlierFactor(novelty=True)}[name]().fit(X)
     xt = np.vstack([XT, rng.normal(size=(10, D)) * 4])
-    out = _outputs(from_sklearn(est, X=xt[:20]), xt)
+    m = from_sklearn(est, X=xt[:20])
+    # decision_value is TRANSFORMED_VALUE: two SCORE outputs broke rule 9.4.
+    assert omle.validate(m).is_valid, str(omle.validate(m))
+    out = _outputs(m, xt)
     np.testing.assert_allclose(out["anomaly_score"].ravel(), est.score_samples(xt), rtol=1e-9, atol=1e-12)
     np.testing.assert_allclose(out["decision_value"].ravel(), est.decision_function(xt), rtol=1e-9,
                                atol=1e-12)

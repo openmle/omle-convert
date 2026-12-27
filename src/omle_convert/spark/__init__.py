@@ -25,6 +25,7 @@ from typing import Optional, Union
 
 import omle
 
+from .._common import _token_row
 from ._reader import (
     _read_metadata,
     _short_class,
@@ -219,6 +220,39 @@ def from_spark_live(
     return omle_model
 
 
+def _association_rules_node(omle_model: omle.OMLEModel, output: str):
+    """The AssociationRules node producing ``output``, if any (top level)."""
+    return next((n for n in omle_model.nodes if n.op == "AssociationRules"
+                 and any(o.name == output for o in n.outputs)), None)
+
+
+def _in_rule_order(node, output: str, baskets, spark_rows) -> list:
+    """Spark's prediction rows in the order the AssociationRules spec defines.
+
+    Spark's order within a row comes out of a distributed join and depends on
+    partitioning; the spec's is rule order, each consequent item once. Each
+    row must hold exactly Spark's items: a difference is a conversion error,
+    not an ordering one, and is raised.
+    """
+    attrs = {a.name: a for a in node.attributes}
+    ante, ao = attrs["antecedents"].strings, attrs["antecedent_offsets"].ints
+    cons, co = attrs["consequents"].strings, attrs["consequent_offsets"].ints
+    rules = [(set(ante[ao[r]:ao[r + 1]]), cons[co[r]:co[r + 1]]) for r in range(len(ao) - 1)]
+    out = []
+    for basket, want in zip(baskets, spark_rows, strict=True):
+        have = {i for i in (_token_row(basket) or []) if i}
+        row: dict = {}
+        for antecedent, consequent in rules:
+            if antecedent <= have:
+                row.update((c, None) for c in consequent if c not in have)
+        if set(row) != set(want):
+            raise ValueError(
+                f"{output!r}: the converted rules give {sorted(row)} for {sorted(have)}, "
+                f"Spark {sorted(want)}")
+        out.append(list(row))
+    return out
+
+
 def _attach_auxiliary(
     spark_model,
     omle_model: omle.OMLEModel,
@@ -381,10 +415,16 @@ def _attach_auxiliary(
                     output_map[spec.name] = np.stack(
                         col_data.apply(lambda v: v.toArray())
                     ).astype(np.float64)
-                elif isinstance(first_val, list):
-                    # Token sequence (list of strings) → keep as Python list for
-                    # _make_output_entries to serialize as space-joined STRING tensor.
-                    output_map[spec.name] = col_data.tolist()
+                elif _token_row(first_val) is not None:
+                    # An array column (tokens, FPGrowth's prediction): toPandas
+                    # gives each row as a numpy array; _make_output_entries pads
+                    # the lists into a 2-D STRING tensor.
+                    rows = [_token_row(v) or [] for v in col_data]
+                    node = _association_rules_node(omle_model, spec.name)
+                    if node is not None:
+                        rows = _in_rule_order(node, spec.name,
+                                              transformed_pd[node.inputs[0].name.value], rows)
+                    output_map[spec.name] = rows
                 elif isinstance(first_val, str):
                     output_map[spec.name] = col_data.tolist()
                 else:

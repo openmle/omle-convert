@@ -210,8 +210,11 @@ def _normalizer(t, input_name, prefix, builder):
 
 def _binarizer(t, input_name, prefix, builder):
     out = builder.unique_name(f"{prefix}_binarizer")
+    # One threshold for every column: `thresholds` of shape [1], as the
+    # registry defines it (a scalar `threshold` is not an attribute of it).
     return _feature_node("Binarizer", input_name, out, [
-        _attr("threshold", f64=float(t.threshold)),
+        builder.tensor_attr("thresholds", f"{prefix}_thresholds",
+                            np.array([float(t.threshold)], dtype=np.float64)),
     ], builder, output_type=out_type(t.n_features_in_))
 
 

@@ -67,8 +67,6 @@ dev = [
     # which pyarrow 21+ (a core dependency) refuses to import with.
     "catboost>=1.2.8; python_version < '3.15'",
     "category_encoders>=2.6.4",
-    # Association rules for from_mlxtend_rules; its tests importorskip it.
-    "mlxtend>=0.23",
     # from_statsmodels; its tests importorskip it, and run each formula under
     # patsy and, from statsmodels 0.15, formulaic.
     "statsmodels>=0.14",
@@ -81,8 +79,11 @@ dev = [
     # assertions never execute — which is how XGBoost models missing their
     # base_score shipped. omle-runtime only reached PyPI recently; before that
     # the gate could not be satisfied in CI at all.
-    # >=0.6.0: format 0.6, the one this package writes.
-    "omle-runtime>=0.6.0",
+    # >=0.6.1: SAMMEVote reads classes and places its outputs by role, as
+    # AdaBoost models written by this release need. On 0.6.0 the AdaBoost
+    # runtime tests fail: it reads only n_classes and takes the outputs by
+    # position, probability first.
+    "omle-runtime>=0.6.1",
     # The JVM Spark tests drive the transformer from omle-spark.
     "omle-spark>=0.6.0",
 ]

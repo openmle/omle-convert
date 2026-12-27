@@ -3,7 +3,7 @@
 [![PyPI](https://img.shields.io/pypi/v/omle-convert.svg)](https://pypi.org/project/omle-convert/)
 [![Tests](https://github.com/openmle/omle-convert/actions/workflows/test.yml/badge.svg)](https://github.com/openmle/omle-convert/actions/workflows/test.yml)
 
-Convert trained ML models and pipelines from scikit-learn, Spark ML, statsmodels, XGBoost, LightGBM and CatBoost, and mlxtend association rules, into the OMLE interchange format (`.omle`).
+Convert trained ML models and pipelines from scikit-learn, Spark ML, statsmodels, XGBoost, LightGBM and CatBoost into the OMLE interchange format (`.omle`).
 
 ```text
 scikit-learn ─┐
@@ -12,7 +12,6 @@ statsmodels ──┤
 XGBoost ──────┤
 LightGBM ─────┼──► omle-convert ──► OMLE (.omle)
 CatBoost ─────┤
-mlxtend ──────┤
 ... ──────────┘
 ```
 
@@ -133,7 +132,6 @@ supported.
 | XGBoost | `from_xgboost`, `from_xgboost_json` | **5** sklearn wrappers (incl. `XGBRF*`, `XGBRanker`), plus `xgb.Booster` and `.json` | categorical columns only — a `LabelEncoder` or `OrdinalEncoder` node per column | [docs/xgboost.md](https://github.com/openmle/omle-convert/blob/main/docs/xgboost.md) |
 | LightGBM | `from_lightgbm`, `from_lightgbm_text` | **3** sklearn wrappers (incl. `LGBMRanker`), plus `lgb.Booster` and `.txt` | categorical columns only — a `LabelEncoder` node per column | [docs/lightgbm.md](https://github.com/openmle/omle-convert/blob/main/docs/lightgbm.md) |
 | CatBoost | `from_catboost`, `from_catboost_file` | **3** — `CatBoostClassifier`, `CatBoostRegressor`, bare `CatBoost`, plus `.cbm` and `.json` | `cat_features`: one-hot splits and CTRs, single-feature and over combinations of categorical, numeric and one-hot conditions, as `OrdinalEncoder` value tables; needs the training categories (`X` or `categories=`) | [docs/catboost.md](https://github.com/openmle/omle-convert/blob/main/docs/catboost.md) |
-| mlxtend | `from_mlxtend_rules` | association rules (`association_rules` output from `apriori`/`fpgrowth`/`fpmax`) → `AssociationRules` | — | [docs/mlxtend.md](https://github.com/openmle/omle-convert/blob/main/docs/mlxtend.md) |
 | category_encoders | via `from_sklearn` | not applicable — encoders only | **9** target-statistic and lookup encoders; 8 lower to `OrdinalEncoder` with an explicit value table, `TargetEncoder` to its own op | [docs/category_encoders.md](https://github.com/openmle/omle-convert/blob/main/docs/category_encoders.md) |
 
 XGBoost, LightGBM and CatBoost have no general preprocessing of their own (beyond

@@ -69,6 +69,14 @@ from ._common import (
     str_or_null,
 )
 
+
+def _thresholds(value: float) -> "omle.Attribute":
+    """Binarizer's one threshold for every column: `thresholds` of shape [1],
+    as the operator registry defines it (it has no scalar `threshold`)."""
+    return omle.Attribute(name="thresholds", tensor=omle.Tensor(
+        type=omle.TensorType(dtype=omle.DataType.FLOAT64, shape=[1]),
+        float64_data=[float(value)]))
+
 # ── Public API ────────────────────────────────────────────────────────────────
 
 def from_catboost_file(
@@ -262,7 +270,7 @@ def from_catboost(
             inputs=[omle.NodeInput(name="y_prob")],
             outputs=[omle.NodeOutput(name="y_pred", type=omle.TensorType(
                 dtype=omle.DataType.FLOAT64, shape=[-1, n_targets]))],
-            attributes=[omle.Attribute(name="threshold", f64=0.5)],
+            attributes=[_thresholds(0.5)],
         ))
 
     cb_version = _catboost_version()
@@ -1080,7 +1088,7 @@ def _categorical_graph(model_json: dict, feat_names: list[str], df, categories):
             name=out, domain="omle.feature", op="Binarizer",
             inputs=[omle.NodeInput(name=source)],
             outputs=[omle.NodeOutput(name=out)],
-            attributes=[omle.Attribute(name="threshold", f64=border)],
+            attributes=[_thresholds(border)],
         ))
         tensor_of[("bit", f_index, border)] = out
 

@@ -1125,8 +1125,17 @@ def _make_output_entries(
             rows = [raw[i] for i in indices]
             n_r = len(rows)
             if rows and isinstance(rows[0], list):
-                # Array output (e.g. Tokenizer tokens): pad to max length → 2-D STRING tensor.
+                # Array output (e.g. Tokenizer tokens): pad with "" to the
+                # declared width (AssociationRules' [N, K]), or else to the
+                # longest row → 2-D STRING tensor.
                 max_len = max((len(r) for r in rows), default=0)
+                declared = spec.type.shape[-1] if spec.type and len(spec.type.shape) == 2 else -1
+                if declared > 0:
+                    if max_len > declared:
+                        raise ValueError(
+                            f"expected output {name!r} has a row of {max_len} values, "
+                            f"wider than its declared {declared}")
+                    max_len = declared
                 flat = [str(t) for row in rows for t in (row + [""] * (max_len - len(row)))]
                 shape = [n_r, max_len]
             else:

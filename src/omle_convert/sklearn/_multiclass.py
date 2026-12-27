@@ -5,6 +5,7 @@ import omle
 
 from .._common import TaskType
 from ._builder import Builder, out_type
+from ._ensemble import soft_vote_with_label
 
 _MULTICLASS_CLASSES: frozenset[str] = frozenset({
     "OneVsRestClassifier",
@@ -58,8 +59,8 @@ def _convert_ovr(
             ))
             prob_col_names.append(pos_name)
 
-    # SoftVote row-normalizes the per-class probabilities and produces y_pred
-    # via argmax. For multiclass OVR, multiple (n,1) column inputs are stacked
+    # SoftVote row-normalizes the per-class probabilities, and an ArgMax of them
+    # gives y_pred. For multiclass OVR, multiple (n,1) column inputs are stacked
     # into (n, n_classes) by the column-stacking mode in op_soft_vote, so no
     # explicit Concat node is needed. normalize_rows=true matches sklearn's L1
     # normalization: Y /= Y.sum(axis=1, keepdims=True). Binary OVR skips this
@@ -67,19 +68,8 @@ def _convert_ovr(
     softvote_attrs = ([] if is_binary_ovr else
                       [omle.Attribute(name="normalize_rows", b=True)])
     prob_shape = [-1, 2] if is_binary_ovr else [-1, n_classes]
-    builder.add_node(omle.Node(
-        name="ovr_vote",
-        domain="omle.core",
-        op="SoftVote",
-        inputs=[omle.NodeInput(name=n) for n in prob_col_names],
-        outputs=[
-            omle.NodeOutput(name="y_prob", role=omle.OutputRole.PROBABILITY,
-                               type=omle.TensorType(dtype=omle.DataType.FLOAT64, shape=prob_shape)),
-            omle.NodeOutput(name="y_pred", role=omle.OutputRole.PREDICTION,
-                               type=omle.TensorType(dtype=omle.DataType.INT64, shape=[-1])),
-        ],
-        attributes=softvote_attrs,
-    ))
+    soft_vote_with_label(prob_col_names, prob_shape, softvote_attrs, builder,
+                         node_name="ovr_vote")
 
 
 def _convert_multiclass(

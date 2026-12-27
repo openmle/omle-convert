@@ -539,15 +539,21 @@ class TestRandomForestBinary:
 
 
 class TestRandomForestMulticlass:
-    def test_total_trees(self, rf_multiclass):
+    # One tree per estimator, each leaf holding the whole class distribution
+    # (leaf_width = n_classes), averaged as vectors. It used to be one copy of
+    # every tree per class, SOFT_VOTE over a round-robin tree_group: the same
+    # output at n_classes times the size and work.
+    def test_one_tree_per_estimator(self, rf_multiclass):
         m = from_sklearn(rf_multiclass)
         _assert_std_io(m, task="multiclass", n_classes=3)
-        assert len(m.nodes[0].tree_ensemble.trees) == N_ESTIMATORS * 3
+        te = m.nodes[0].tree_ensemble
+        assert len(te.trees) == N_ESTIMATORS
+        assert not te.tree_group
 
-    def test_soft_vote_aggregation(self, rf_multiclass):
+    def test_average_aggregation(self, rf_multiclass):
         m = from_sklearn(rf_multiclass)
         _assert_std_io(m, task="multiclass", n_classes=3)
-        assert m.nodes[0].tree_ensemble.aggregation == TreeAggregation.SOFT_VOTE
+        assert m.nodes[0].tree_ensemble.aggregation == TreeAggregation.AVERAGE
 
     def test_no_post_transform(self, rf_multiclass):
         # Leaf values are already normalized class probabilities; no post-transform needed
@@ -555,22 +561,17 @@ class TestRandomForestMulticlass:
         _assert_std_io(m, task="multiclass", n_classes=3)
         assert m.nodes[0].tree_ensemble.post_transform == PostTransform.POST_TRANSFORM_UNSPECIFIED
 
-    def test_tree_group_round_robin(self, rf_multiclass):
-        m = from_sklearn(rf_multiclass)
-        _assert_std_io(m, task="multiclass", n_classes=3)
-        tg = m.nodes[0].tree_ensemble.tree_group
-        assert len(tg) == N_ESTIMATORS * 3
-        for i, g in enumerate(tg):
-            assert g == i % 3
-
-    def test_leaf_values_in_01(self, rf_multiclass):
+    def test_leaves_are_class_distributions(self, rf_multiclass):
         m = from_sklearn(rf_multiclass)
         _assert_std_io(m, task="multiclass", n_classes=3)
         for tree in m.nodes[0].tree_ensemble.trees:
-            data = _tv_float64(tree.leaf_value, m)
+            assert tree.leaf_width == 3
+            data = _tv_float64(tree.leaf_vector, m)
             for i, kind in enumerate(tree.node_kind):
                 if kind == TreeNodeKind.LEAF:
-                    assert 0.0 <= data[i] <= 1.0
+                    probs = data[tree.leaf_vector_index[i]:tree.leaf_vector_index[i] + 3]
+                    assert all(0.0 <= p <= 1.0 for p in probs)
+                    assert abs(sum(probs) - 1.0) < 1e-12
 
     def test_runtime_matches_native(self, rf_multiclass, multiclass_data):
         X, _ = multiclass_data
@@ -1132,8 +1133,11 @@ class TestPipelinePreprocessing:
         ops = [n.op for n in m.nodes]
         assert "Binarizer" in ops
         bin_node = next(n for n in m.nodes if n.op == "Binarizer")
-        thresh_attr = next(a for a in bin_node.attributes if a.name == "threshold")
-        assert abs(thresh_attr.f64 - 0.5) < 1e-6
+        # `thresholds` of shape [1], one threshold for every column, as the
+        # registry defines Binarizer (a scalar `threshold` failed validation).
+        thresh_attr = next(a for a in bin_node.attributes if a.name == "thresholds")
+        assert _tv_float64(thresh_attr, m) == [0.5]
+        assert omle.validate(m).is_valid, str(omle.validate(m))
 
     def test_pca(self, binary_data):
         from sklearn.decomposition import PCA
@@ -2453,9 +2457,12 @@ class TestAdaBoost:
         assert len(sv_node.inputs) == 5
         w_attr = next(a for a in sv_node.attributes if a.name == "weights")
         assert len(w_attr.float64s) == 5
-        out_roles = {o.name for o in sv_node.outputs}
-        assert "y_prob" in out_roles
-        assert "y_pred" in out_roles
+        # classes as the registry defines it, and no n_classes of our own.
+        attr_names = {a.name for a in sv_node.attributes}
+        assert "classes" in attr_names and "n_classes" not in attr_names
+        # Both outputs, each with its role; runtimes place them by role.
+        assert {(o.name, o.role) for o in sv_node.outputs} == {
+            ("y_pred", omle.OutputRole.PREDICTION), ("y_prob", omle.OutputRole.PROBABILITY)}
 
     def test_adaboost_samme_multiclass(self, multiclass_data):
         from sklearn.ensemble import AdaBoostClassifier
@@ -2520,6 +2527,8 @@ class TestAdaBoost:
                 n_estimators=5, random_state=0,
             ).fit(X, y)
         _ir = from_sklearn(est)
+        # SAMMEVote carries the registry's required classes.
+        assert omle.validate(_ir).is_valid, str(omle.validate(_ir))
         _assert_std_io(_ir, task="binary")
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(est, X=X)
@@ -2542,6 +2551,8 @@ class TestAdaBoost:
                 n_estimators=4, random_state=0,
             ).fit(X, y)
         _ir = from_sklearn(est)
+        # SAMMEVote carries the registry's required classes.
+        assert omle.validate(_ir).is_valid, str(omle.validate(_ir))
         _assert_std_io(_ir, task="multiclass", n_classes=3)
         m = _load_runtime(_ir)
         _ir_x = from_sklearn(est, X=X)

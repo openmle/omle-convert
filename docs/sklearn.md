@@ -4,12 +4,12 @@
 
 | Class | Task | OMLE Op | Notes |
 |---|---|---|---|
-| `DecisionTreeClassifier` | Binary, Multiclass | `Tree` | Single tree; multiclass emits one tree per class |
+| `DecisionTreeClassifier` | Binary, Multiclass | `Tree` | Single tree; each leaf holds the class distribution (vector leaves) |
 | `DecisionTreeRegressor` | Regression | `Tree` | Single tree; several targets as vector leaves, one output column each |
 | `ExtraTreeClassifier` / `ExtraTreeRegressor` | as the decision trees | `Tree` | |
-| `RandomForestClassifier` | Binary, Multiclass | `TreeEnsemble` | One tree per estimator; multiclass expands to n_classes sub-trees |
+| `RandomForestClassifier` | Binary, Multiclass | `TreeEnsemble` | One tree per estimator, each leaf holding the class distribution (vector leaves), averaged |
 | `RandomForestRegressor` | Regression | `TreeEnsemble` | Several targets: vector leaves, averaged |
-| `ExtraTreesClassifier` | Binary, Multiclass | `TreeEnsemble` | Same expansion as RandomForest |
+| `ExtraTreesClassifier` | Binary, Multiclass | `TreeEnsemble` | As RandomForest: one tree per estimator, vector leaves, averaged |
 | `ExtraTreesRegressor` | Regression | `TreeEnsemble` | |
 | `GradientBoostingClassifier` | Binary, Multiclass | `TreeEnsemble` | Leaf values scaled by `learning_rate`; base score inferred from init; multiclass per-class base scores embedded as single-leaf bias trees. An `init` estimator other than the default (any convertible classifier, a Pipeline included), or `loss='exponential'`: the trees' raw sums (`TreeEnsemble` per class) plus the link of `init_.predict_proba` (log-odds, half of it for the exponential loss; per-class log), then the sigmoid (of twice the score, exponential) or softmax, as `Derive` nodes |
 | `GradientBoostingRegressor` | Regression | `TreeEnsemble` | An `init` estimator other than the default: its prediction plus the trees' sum. scikit-learn fits and runs `init_` on float32 X; the model casts X to float32 for it too, but an init whose own arithmetic is float32 (a linear model's float32 coefficients) agrees to float32 precision only |
@@ -72,7 +72,7 @@
 | `StackingRegressor` | Regression | child nodes + final estimator | Each member's `predict`, then the raw `X` with `passthrough=True` |
 | `BaggingClassifier` | Binary, Multiclass | child classifier nodes + `SoftVote` | Each estimator's `y_prob` averaged; optional `TakeSlots` per estimator when `max_features < 1.0` |
 | `BaggingRegressor` | Regression | child regressor nodes + `Average` | Each estimator's `y_pred` averaged; optional `TakeSlots` per estimator when `max_features < 1.0` |
-| `AdaBoostClassifier` | Binary, Multiclass | child classifier nodes + `SAMMEVote` / `WeightedMajorityVote` | When base estimators support `predict_proba`: `SAMMEVote` aggregates `y_pred` hard votes using the SAMME decision function (weighted sum + softmax) to match sklearn 1.6+ exactly; otherwise: `WeightedMajorityVote` on `y_pred`. `estimator_weights_` stored as `weights` attr; `n_classes` stored as int attr |
+| `AdaBoostClassifier` | Binary, Multiclass | child classifier nodes + `SAMMEVote` / `WeightedMajorityVote` | When base estimators support `predict_proba`: `SAMMEVote` aggregates `y_pred` hard votes using the SAMME decision function (weighted sum + softmax) to match sklearn 1.6+ exactly; otherwise: `WeightedMajorityVote` on `y_pred`. `estimator_weights_` stored as `weights` attr; the class positions `[0 … K−1]` as `classes` (INT64 tensor) |
 | `AdaBoostRegressor` | Regression | child regressor nodes + `WeightedMedian` | Each weak learner's `y_pred` aggregated via `WeightedMedian`; `estimator_weights_` stored as `weights` attr |
 | `XGBClassifier` | Binary, Multiclass | `TreeEnsemble` | Delegates to the XGBoost converter; works anywhere a sklearn estimator can (Pipeline, Stacking, etc.); emits two `SourceFramework` entries (sklearn + xgboost) |
 | `XGBRegressor` | Regression | `TreeEnsemble` | Same dispatch as `XGBClassifier` |
@@ -85,7 +85,7 @@
 | `MultiOutputRegressor` | Regression | child regressor nodes + `Concat` | One regressor node per output; `y_pred` outputs concatenated |
 | `ClassifierChain` | Binary, Multiclass | sequential child nodes + `Concat` | Each link receives `Concat(X, prior predictions)`, the predicted labels (not their class indices) as scikit-learn appends them; final outputs re-ordered to original column order. `chain_method='predict'` only: the probability and decision-function chains raise |
 | `RegressorChain` | Regression | sequential child nodes + `Concat` | Same chaining pattern as `ClassifierChain` |
-| (all anomaly detectors) | | | Three outputs: `anomaly_score` (`score_samples`), `decision_value` (`decision_function`, the score less `offset_`) and `prediction` (`predict`: +1 inlier, −1 outlier), which `predict()` returns |
+| (all anomaly detectors) | | | Three outputs: `anomaly_score` (`score_samples`, role `SCORE`), `decision_value` (`decision_function`, the score less `offset_`, role `TRANSFORMED_VALUE`) and `prediction` (`predict`: +1 inlier, −1 outlier, role `PREDICTION`), which `predict()` returns |
 | `IsolationForest` | Anomaly detection | `AnomalyDetection` (IsolationForest) | Each `ExtraTreeRegressor` converted to a `Tree`; leaf values precomputed as `depth + c(n_samples)` so the runtime averages path lengths directly; `max_samples_` and `offset_` stored |
 | `LocalOutlierFactor` (`novelty=True`) | Anomaly detection | `AnomalyDetection` (LocalOutlierFactor) | Training data stored as `reference_samples`; `n_neighbors`, the effective metric (euclidean, manhattan or minkowski with its `p`) and `offset_` stored; `seuclidean`, `mahalanobis` and a weighted minkowski as for KNN, the samples and the input mapped; chebyshev and cosine raise; requires `novelty=True` |
 | `EllipticEnvelope` | Anomaly detection | `AnomalyDetection` (EllipticEnvelope) | `location_`, `covariance_`, `precision_`, and `offset_` stored |
@@ -164,7 +164,7 @@ These match the model-level `OutputSpec` types. The test suite verifies the cont
 | `MaxAbsScaler` | `MaxAbsScaler` | |
 | `Normalizer` | `Normalizer` | `norm` (`l1`, `l2`, `max`); `zero_threshold` = 10·eps, below which scikit-learn leaves a row unchanged |
 | `SimpleImputer` | the inputs' missing policy, or (`Derive` →) `Imputer` (→ `TakeSlots`) (→ `MissingIndicator` + `Concat`) | On raw input columns that nothing else reads, with no `add_indicator`, the imputer becomes those columns' `MISSING_AS_VALUE` policy, each fill its feature's `missing_replacement_value`, and no node (an integer column, which holds no missing value, takes only an integral fill). Otherwise an `Imputer` node: `statistics_` stored as `fill_tensor`. String columns (`most_frequent` or `constant`) get a STRING `fill_tensor` and a STRING output: a missing value, a null string at run time, takes its column's fill, and `""` is an ordinary value. scikit-learn's default `missing_values=np.nan` treats only NaN as missing and passes `None` through as a value, where OMLE has one null, so a `None` is imputed. Needs omle-runtime 0.6.0. A numeric `missing_values` other than NaN is read as missing by a `Derive` first (here, in `KNNImputer`, whose training rows have it replaced too, `MissingIndicator` and `IterativeImputer`); a string marker raises. A column with no value at fit time is dropped, as scikit-learn drops it, unless `keep_empty_features` or the constant strategy; `add_indicator=True` appends the fitted `indicator_`'s columns |
-| `Binarizer` | `Binarizer` | `threshold` stored as float attr |
+| `Binarizer` | `Binarizer` | `threshold` as `thresholds` of shape [1], one threshold for every column |
 | `PCA` | `Linear` | `components_` as `(n_components, n_features)` coefficient tensor, divided by `sqrt(explained_variance_)` when `whiten=True`; intercept `= −mean_ @ components.T` |
 | `OneHotEncoder` | `OneHotEncoder` + `Concat` | One node per feature column when `n_features > 1` |
 | `OrdinalEncoder` | `OrdinalEncoder` + `Concat` | One node per feature column when `n_features > 1`; categories stored as tensor entries (string + INT64 offsets) |
