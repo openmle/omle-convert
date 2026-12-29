@@ -458,9 +458,24 @@ def pytest_addoption(parser):
     )
 
 
+def _require_function_imports(model: OMLEModel, func_name: str) -> None:
+    """Fail the test when a converted model calls functions from a namespace it
+    does not declare in function_imports (validation rule 2.2), composites
+    included. The Spark converter declared none, and the scikit-learn and
+    statsmodels converters looked only for a top-level Derive; omle.validate
+    let qualified names through without the import."""
+    from omle_convert._common import make_function_imports
+    needed = {i.namespace for i in make_function_imports(model.nodes, model.functions)}
+    missing = needed - {i.namespace for i in model.function_imports}
+    if missing:
+        raise AssertionError(f"{func_name} calls functions in {sorted(missing)} without "
+                             "declaring them in function_imports")
+
+
 def pytest_configure(config):
-    # Always on: every converted model must use registered operators only.
-    callbacks = [_require_registered_operators]
+    # Always on: every converted model must use registered operators only, and
+    # import the function namespaces its expressions call.
+    callbacks = [_require_registered_operators, _require_function_imports]
 
     try:
         if config.getoption("--proto-json"):

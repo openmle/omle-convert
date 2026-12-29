@@ -588,7 +588,7 @@ def make_input_specs(
     dtype, as the sample *df* or *input_dtype* (the sample array's dtype) shows
     it. A consumer converts supplied data to it. Without sample data the
     framework's own precision, *feature_dtype*, stands in. The precision the
-    model computes in is the graph's (see widen_inputs).
+    model computes in is the graph's: its constants carry it (format 0.6.2).
     """
     if df is not None:
         uniform = _df_uniform_dtype(df)
@@ -889,25 +889,82 @@ def _namespace_version(ns: str) -> str:
     return ".".join(omle.FORMAT_VERSION.split(".")[:2])
 
 
+def _all_nodes(nodes):
+    """Every node, those inside composites included, parents first."""
+    for node in nodes or []:
+        yield node
+        if node.composite is not None:
+            yield from _all_nodes(node.composite.nodes)
+
+
 def make_operator_imports(nodes: list[omle.Node]) -> list[omle.NamespaceImport]:
-    """Return one NamespaceImport per distinct node domain, in stable order."""
+    """Return one NamespaceImport per distinct node domain, in stable order.
+    Nodes inside composites count: an operator used only there is imported."""
     seen: dict[str, str] = {}
-    for node in nodes:
+    for node in _all_nodes(nodes):
         ns = node.domain
         if ns and ns not in seen:
             seen[ns] = _namespace_version(ns)
     return [omle.NamespaceImport(namespace=ns, version=ver) for ns, ver in seen.items()]
 
 
+def make_function_imports(nodes: list[omle.Node],
+                          functions=()) -> list[omle.NamespaceImport]:
+    """One NamespaceImport per function namespace the model's expressions call,
+    in sorted order (validation rule 2.2): Derive's expr and every other
+    expression attribute, in composites too, and the bodies of the model's own
+    functions. A call to one of those functions needs no import. The Spark
+    converter used to declare none, and the scikit-learn and statsmodels ones
+    looked only for a top-level Derive."""
+    from omle.registry import get_function_registry
+    reg = get_function_registry()
+    local = {f.name for f in functions or []}
+    found: set[str] = set()
+
+    def namespace(name: str):
+        if name in local:
+            return None
+        for sep in (".", "/"):
+            if sep in name:
+                ns = name.rsplit(sep, 1)[0]
+                return ns if ns in reg.namespaces else None
+        return next((ns for ns in sorted(reg.namespaces) if reg.resolve(name, [ns])), None)
+
+    def visit(expr):
+        if expr is None or expr.apply is None:
+            return
+        ns = namespace(expr.apply.function)
+        if ns:
+            found.add(ns)
+        for arg in expr.apply.arguments:
+            visit(arg)
+
+    for node in _all_nodes(nodes):
+        for attr in node.attributes:
+            visit(attr.expr)
+    for fn in functions or []:
+        visit(fn.body)
+    return [omle.NamespaceImport(namespace=ns, version=_namespace_version(ns))
+            for ns in sorted(found)]
+
+
 def make_node_outputs(
     task: TaskType,
     n_classes: int = 0,
     dtype: omle.DataType = omle.DataType.FLOAT64,
+    *,
+    probabilities: bool = True,
 ) -> list[omle.NodeOutput]:
     """Return typed NodeOutput list for an estimator node.
 
     ``n_classes=0`` means unknown; the probability shape dimension is set to
     ``-1`` (dynamic).  Pass the actual class count for a precise annotation.
+
+    ``probabilities=False`` is a classifier that has none (an SVM without
+    Platt parameters): its second output is its decision function,
+    ``decision_value``, role SCORE, one column for two classes and one per
+    class otherwise. It used to be declared PROBABILITY regardless, so a
+    LinearSVC claimed probabilities that were unbounded margins.
     """
     if task == TaskType.REGRESSION:
         return [omle.NodeOutput(
@@ -926,12 +983,19 @@ def make_node_outputs(
         )]
     # Classification (binary or multiclass)
     n = n_classes if n_classes > 0 else -1
+    label = omle.NodeOutput(
+        name="y_pred", role=omle.OutputRole.PREDICTION,
+        type=omle.TensorType(dtype=omle.DataType.INT64, shape=[-1]),
+    )
+    if not probabilities:
+        return [label, omle.NodeOutput(
+            name="decision_value", role=omle.OutputRole.SCORE,
+            type=omle.TensorType(dtype=omle.DataType.FLOAT64,
+                                 shape=[-1] if task == TaskType.BINARY else [-1, n]),
+        )]
     prob_shape = [-1, 2] if task == TaskType.BINARY else [-1, n]
     return [
-        omle.NodeOutput(
-            name="y_pred", role=omle.OutputRole.PREDICTION,
-            type=omle.TensorType(dtype=omle.DataType.INT64, shape=[-1]),
-        ),
+        label,
         omle.NodeOutput(
             name="y_prob", role=omle.OutputRole.PROBABILITY,
             type=omle.TensorType(dtype=dtype, shape=prob_shape),
@@ -1538,95 +1602,6 @@ def name_outputs_after_target(model: omle.OMLEModel, target_name: Optional[str])
     for spec in model.outputs:
         spec.name = names.get(spec.name, spec.name)
     return names
-
-
-def widen_inputs(model: omle.OMLEModel, precision: omle.DataType) -> omle.OMLEModel:
-    """Compute a FLOAT32 input at FLOAT64 where the framework does.
-
-    An input declares the training data's dtype. A framework that computes in
-    float64 (scikit-learn's linear models and preprocessing, LightGBM,
-    statsmodels) reads float32 data widened: a Cast to FLOAT64 after each
-    FLOAT32 input, the graph reading it instead. Widening is exact. A
-    framework computing in float32 needs nothing here: its trees round their
-    inputs to their FLOAT32 thresholds.
-    """
-    if precision != omle.DataType.FLOAT64:
-        return model
-    import dataclasses
-    taken = {i.name for i in model.inputs} | {o.name for n in model.nodes for o in n.outputs}
-    renames = {}
-    for spec in model.inputs:
-        if spec.type is None or spec.type.dtype != omle.DataType.FLOAT32:
-            continue
-        name = f"{spec.name}_f64"
-        while name in taken:
-            name += "_"
-        taken.add(name)
-        renames[spec.name] = name
-
-    if not renames:
-        return model
-
-    def rename(obj):
-        if isinstance(obj, list):
-            for x in obj:
-                rename(x)
-            return
-        if not dataclasses.is_dataclass(obj) or isinstance(obj, type):
-            return
-        if isinstance(obj, omle.NameRef):
-            obj.value = renames.get(obj.value, obj.value)
-            return
-        if isinstance(obj, omle.Node) and obj.composite is not None:
-            # Keep the local namespace unchanged when the outer input is
-            # widened. An unaliased input inherited its original name.
-            aliases = obj.composite.input_aliases
-            by_source = {a.from_name: a for a in aliases}
-            for inp in obj.inputs:
-                if inp.name is None or inp.name.value not in renames:
-                    continue
-                old = inp.name.value
-                if old in by_source:
-                    by_source[old].from_name = renames[old]
-                else:
-                    aliases.append(omle.NameAlias(from_name=renames[old], to_name=old))
-            rename(obj.inputs)
-            return
-        if isinstance(obj, omle.Node):
-            rename(obj.inputs)
-            for a in obj.attributes:
-                if a.expr is not None:
-                    _rename_expr_refs(a.expr, renames)
-            return
-        for f in dataclasses.fields(obj):
-            rename(getattr(obj, f.name))
-
-    rename(model.nodes)
-    for spec in model.outputs:
-        spec.name = renames.get(spec.name, spec.name)
-    casts = [omle.Node(
-        name=new, domain="omle.core", op="Cast",
-        inputs=[omle.NodeInput(name=old)],
-        outputs=[omle.NodeOutput(name=new, type=omle.TensorType(
-            dtype=omle.DataType.FLOAT64,
-            shape=list(next(i for i in model.inputs if i.name == old).type.shape)))],
-        attributes=[omle.Attribute(name="output_dtype", s="FLOAT64")]) for old, new in renames.items()]
-    model.nodes[:0] = casts
-    if not any(i.namespace == "omle.core" for i in model.operator_imports):
-        model.operator_imports.append(omle.NamespaceImport(
-            namespace="omle.core", version=_namespace_version("omle.core")))
-    return model
-
-
-def _rename_expr_refs(expr, renames: dict) -> None:
-    if expr is None:
-        return
-    if getattr(expr, "ref", None) in renames:
-        expr.ref = renames[expr.ref]
-    apply = getattr(expr, "apply", None)
-    if apply is not None:
-        for arg in getattr(apply, "arguments", []) or []:
-            _rename_expr_refs(arg, renames)
 
 
 # ── Imputers folded into the inputs' features ────────────────────────────────

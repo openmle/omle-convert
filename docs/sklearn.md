@@ -15,11 +15,11 @@
 | `GradientBoostingRegressor` | Regression | `TreeEnsemble` | An `init` estimator other than the default: its prediction plus the trees' sum. scikit-learn fits and runs `init_` on float32 X; the model casts X to float32 for it too, but an init whose own arithmetic is float32 (a linear model's float32 coefficients) agrees to float32 precision only |
 | `HistGradientBoostingClassifier` | Binary, Multiclass | `TreeEnsemble` | Uses `_predictors` / `_baseline_prediction` internals; multiclass per-class baselines embedded as single-leaf bias trees |
 | `HistGradientBoostingRegressor` | Regression | `TreeEnsemble` | |
-| `SVC` | Binary, Multiclass | `SVM` (KernelSVM) | One-vs-one for multiclass: the label is libsvm's pairwise vote, as `predict` gives it; the second output is `predict_proba` with `probability=True` (Platt parameters, pairwise coupling), else `decision_function` (one-vs-rest shape); binary without Platt: label `d >= 0`, second output `d`. Fitted on sparse data, its support vectors are stored dense |
+| `SVC` | Binary, Multiclass | `SVM` (KernelSVM) | One-vs-one for multiclass: the label is libsvm's pairwise vote, as `predict` gives it; the second output is `predict_proba` with `probability=True` (Platt parameters, pairwise coupling), else `decision_function` (one-vs-rest shape); binary without Platt: label `d >= 0`, second output `d`. Without Platt parameters the second output is `decision_value`, role `SCORE`, and is verified against `decision_function`; with them it is `y_prob`, role `PROBABILITY`. Fitted on sparse data, its support vectors are stored dense |
 | `SVR` | Regression | `SVM` (KernelSVM) | |
 | `NuSVC` | Binary, Multiclass | `SVM` (KernelSVM) | As `SVC` |
 | `NuSVR` | Regression | `SVM` (KernelSVM) | |
-| `LinearSVC` | Binary, Multiclass | `SVM` (LinearSVM) | |
+| `LinearSVC` | Binary, Multiclass | `SVM` (LinearSVM) | No probabilities: `y_pred` and `decision_value` (`decision_function`, role `SCORE`), one column for two classes and one per class otherwise (one-vs-rest, the largest wins) |
 | `LinearSVR` | Regression | `SVM` (LinearSVM) | |
 | `MLPClassifier` | Binary, Multiclass | `NeuralNetwork` | Each layer → `DenseLayer`; weights transposed to `[out, in]`; activation inferred per layer; `y_pred`=class label, `y_prob`=full probability matrix |
 | `MLPRegressor` | Regression | `NeuralNetwork` | Weights transposed to `[out, in]` |
@@ -51,8 +51,8 @@
 | `GaussianProcessClassifier` | Binary, Multiclass | `StandardScaler` + `SVM` + `Linear` + `Derive` | The Laplace approximation as scikit-learn computes it: the latent mean `K* (y − π)` and variance `k(x, x) − ‖L⁻¹ W^½ K*‖²` over the kernel's terms (the kernels of `GaussianProcessRegressor`; `k(x, x)` grows with ‖x‖² for a `DotProduct` term), then its five-term `erf` approximation of the expected sigmoid; `predict` is the latent mean's sign. One-vs-rest (probabilities normalised, as scikit-learn) and one-vs-one (`predict` only, as scikit-learn) through the wrapper converters. Probabilities agree to about 1e-12 |
 | `SGDRegressor` / `PassiveAggressiveRegressor` | Regression | `Linear` | `PassiveAggressive*` up to scikit-learn 1.9; 1.10 removed them |
 | `LogisticRegression` / `LogisticRegressionCV` | Binary, Multiclass | `Linear` | Binary → SIGMOID post-transform; multiclass → SOFTMAX |
-| `RidgeClassifier` / `RidgeClassifierCV` | Binary, Multiclass | `Linear` | |
-| `SGDClassifier` / `PassiveAggressiveClassifier` / `Perceptron` | Binary, Multiclass | `Linear` | `PassiveAggressive*` up to scikit-learn 1.9; 1.10 removed them |
+| `RidgeClassifier` / `RidgeClassifierCV` | Binary, Multiclass | `Linear` | No probabilities: `y_pred` and `decision_value` (`decision_function`, role `SCORE`), one column for two classes and one per class otherwise |
+| `SGDClassifier` / `PassiveAggressiveClassifier` / `Perceptron` | Binary, Multiclass | `Linear` | `y_pred` and `decision_value` (`decision_function`, role `SCORE`), as for `RidgeClassifier`, except an `SGDClassifier` whose loss gives `predict_proba`: `y_pred` and `y_prob`, computed as scikit-learn does, with `post_transform` `MODIFIED_HUBER` for `modified_huber`, and for `log_loss` `SIGMOID` with two classes and `SIGMOID_NORMALIZED` (one-vs-rest, normalized) with more. `PassiveAggressive*` up to scikit-learn 1.9; 1.10 removed them |
 | `KMeans` | Clustering | `Clustering` (prototype) | `cluster_centers_`; Euclidean distance |
 | `MeanShift`, `AffinityPropagation` | Clustering | `Clustering` (prototype) | The nearest of `cluster_centers_` |
 | `Birch` | Clustering | `Clustering` (prototype) + `Derive` | The nearest subcluster, mapped to its `subcluster_labels_` |
@@ -80,7 +80,7 @@
 | `LGBMRegressor` | Regression | `TreeEnsemble` | Same dispatch as `LGBMClassifier` |
 | `CatBoostClassifier` | Binary, Multiclass | `TreeEnsemble` | Delegates to the CatBoost converter; works in any sklearn Pipeline or meta-estimator; emits two `SourceFramework` entries (sklearn + catboost). Encode categorical columns in an earlier pipeline stage: models trained with `cat_features` raise `NotImplementedError` |
 | `CatBoostRegressor` | Regression | `TreeEnsemble` | Same dispatch as `CatBoostClassifier` |
-| `OneVsRestClassifier` | Binary, Multiclass | child binary nodes + `TakeSlots` + `SoftVote` | Each binary child's single positive-class probability column is extracted via `TakeSlots`; `SoftVote` stacks the columns and normalises to sum-1 per row, so no `Concat` is needed. Multiclass probabilities are close but not bit-exact to sklearn due to L1 vs softmax normalisation differences |
+| `OneVsRestClassifier` | Binary, Multiclass | child binary nodes + `TakeSlots` + `SoftVote`; or `Concat` + `ArgMax` | Children without `predict_proba` (`LinearSVC`, `SVC` without Platt parameters): no probabilities, as in scikit-learn; `decision_value` is the children's decision values, one column each, and `y_pred` is the largest (the one child's label for two classes). Otherwise each binary child's single positive-class probability column is extracted via `TakeSlots`; `SoftVote` stacks the columns and normalises to sum-1 per row, so no `Concat` is needed. Multiclass probabilities are close but not bit-exact to sklearn due to L1 vs softmax normalisation differences |
 | `MultiOutputClassifier` | Binary, Multiclass | child classifier nodes + `Concat` | One classifier node per output; `y_pred` outputs concatenated, each output's class index |
 | `MultiOutputRegressor` | Regression | child regressor nodes + `Concat` | One regressor node per output; `y_pred` outputs concatenated |
 | `ClassifierChain` | Binary, Multiclass | sequential child nodes + `Concat` | Each link receives `Concat(X, prior predictions)`, the predicted labels (not their class indices) as scikit-learn appends them; final outputs re-ordered to original column order. `chain_method='predict'` only: the probability and decision-function chains raise |
@@ -105,11 +105,11 @@
 
 `InputSpec.type.dtype` is the data the model takes: the training data's dtype, from the sample `X` (a runtime converts supplied data to it). Without `X`, a float input is declared at the estimator's own precision: `FLOAT32` for a bare XGBoost, CatBoost or scikit-learn tree estimator (DecisionTree, ExtraTree, RandomForest, ExtraTrees, GradientBoosting, IsolationForest, RandomTreesEmbedding), else `FLOAT64`. A feature has its input's type.
 
-The precision the model computes in is its graph's:
+The precision the model computes in is the one scikit-learn used, step by step (format 0.6.2: each step's constants carry it; see [precision.md](precision.md)):
 
-- A model computing in float64 (linear models, SVM, KNN, naive Bayes, preprocessing, HistGradientBoosting, …) fed float32 data reads it through a `Cast` to `FLOAT64`, which is exact.
+- With a sample `X`, the converter runs the fitted model on it and reads the dtype each step returns. A step scikit-learn computes in float32 (it keeps float32 data: the scalers, PCA, linear models, naive Bayes, MLP, KMeans, GaussianMixture) gets `FLOAT32` constants, rounded as scikit-learn rounds them; one it computes in float64 (liblinear, libsvm, HistGradientBoosting, integer or mixed float32/int64 data) gets `FLOAT64` ones, which widen float32 data. No `Cast` is written for either.
 - scikit-learn's own trees cast X to float32 before comparing. Their thresholds are stored as `FLOAT32`, each rounded down, which makes the comparison exact, and a tree with `FLOAT32` thresholds rounds its inputs to float32 (omle.proto, `split_threshold`). The same holds for XGBoost and CatBoost, also behind preprocessing.
-- Behind preprocessing, scikit-learn keeps float32 data float32 through some transformers (StandardScaler, for one) where the converted model widens it at the input; the two agree to about 1e-7 relative.
+- Within float32 the order of operations still shows in the last bit: scikit-learn's float32 BLAS sums against the runtime's.
 
 ## Per-column inputs (DataFrame)
 
@@ -148,6 +148,7 @@ Every node output — preprocessing, estimator, and aggregation nodes such as `M
 | Clustering `cluster_id` | `INT32` | `[-1]` |
 | Anomaly `anomaly_score` | `FLOAT64` | `[-1]` |
 | Anomaly `decision_value` | `FLOAT64` | `[-1]` |
+| Classifier `decision_value` (no probabilities) | `FLOAT64` | `[-1]` for two classes, else `[-1, n_classes]` |
 | Anomaly `prediction` | `INT64` | `[-1]` |
 | Multi-target regressor `y_pred` | `FLOAT64` | `[-1, n_targets]` |
 | Transformer-only model `transformed` | `FLOAT64` | `[-1, n_features_out]` |

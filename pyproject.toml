@@ -30,8 +30,9 @@ classifiers = [
 # and pinning it here would only invite version conflicts. A missing framework
 # raises a clear ImportError naming the package to install.
 dependencies = [
-    # >=0.6.0: InputSpec.features and OMLEModel.targets, format 0.6.
-    "omle>=0.6.0",
+    # >=0.6.2: the typed literals (float_value, double_value) and format
+    # 0.6.2's precision rule, which every model this release writes relies on.
+    "omle>=0.6.2",
     "numpy>=1.23",
     "pandas>=1.5",
     "pyarrow>=12.0",
@@ -83,7 +84,10 @@ dev = [
     # AdaBoost models written by this release need. On 0.6.0 the AdaBoost
     # runtime tests fail: it reads only n_classes and takes the outputs by
     # position, probability first.
-    "omle-runtime>=0.6.1",
+    # >=0.6.2: format 0.6.2's precision rule. 0.6.1 loads a 0.6.2 file but
+    # computes under the old rule, so the tests expecting scikit-learn's
+    # float32 results exactly (tests/test_precision.py) fail on it.
+    "omle-runtime>=0.6.2",
     # The JVM Spark tests drive the transformer from omle-spark.
     "omle-spark>=0.6.0",
 ]

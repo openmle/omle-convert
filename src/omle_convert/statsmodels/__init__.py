@@ -31,11 +31,11 @@ from omle.ir.types import Scalar
 
 from .._common import (
     ConverterSchema,
-    _namespace_version,
     _scalar_for_value,
     attach_schema,
     make_auxiliary_data,
     make_body_tensor_value,
+    make_function_imports,
     make_metadata,
     make_operator_imports,
     propagate_field_names,
@@ -569,9 +569,7 @@ def from_statsmodels(
                                model_name or f"statsmodels_{type(model).__name__.lower()}",
                                version=model_version, copyright=copyright),
         operator_imports=make_operator_imports(graph.nodes),
-        function_imports=[omle.NamespaceImport(
-            namespace="omle.functions", version=_namespace_version("omle.functions"))]
-        if any(n.op == "Derive" for n in graph.nodes) else [],
+        function_imports=make_function_imports(graph.nodes),
         inputs=graph.inputs,
         outputs=outputs,
         nodes=graph.nodes,

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+
 import numpy as np
 
 import omle
@@ -25,6 +27,38 @@ class Builder:
         self._added_node_names: set[str] = set()
         self._namespaces: set[str] = set()
         self.str_columns: set[str] = set()
+        # The precision of the step being converted (format 0.6.2: a step's
+        # constants carry it). FLOAT32 where scikit-learn computes the step in
+        # float32 (it was given float32 data and keeps it), FLOAT64 otherwise.
+        # The helpers below write floating-point constants at it unless told
+        # a dtype; step_precision holds what _precision.record found, by the
+        # id() of each fitted step.
+        self.precision: omle.DataType = omle.DataType.FLOAT64
+        self.step_precision: dict[int, omle.DataType] = {}
+
+    @contextmanager
+    def at_precision_of(self, estimator):
+        """Convert *estimator* at the precision scikit-learn computes it in."""
+        from ._precision import precision_of
+        saved = self.precision
+        self.precision = precision_of(estimator, self.step_precision)
+        try:
+            yield self.precision
+        finally:
+            self.precision = saved
+
+    def attr_float(self, name: str, value: float) -> omle.Attribute:
+        """A floating-point scalar attribute at the current precision."""
+        if self.precision == omle.DataType.FLOAT32:
+            return omle.Attribute(name=name, f32=float(np.float32(value)))
+        return omle.Attribute(name=name, f64=float(value))
+
+    def float_literal(self, value: float):
+        """A floating-point expression literal at the current precision."""
+        from omle import Expression, Scalar
+        if self.precision == omle.DataType.FLOAT32:
+            return Expression.from_literal(Scalar(float_value=float(np.float32(value))))
+        return Expression.from_literal(Scalar(double_value=float(value)))
 
     def unique_name(self, base: str) -> str:
         """Return a tensor/data-flow name derived from *base* that has not been used yet."""
@@ -53,8 +87,10 @@ class Builder:
         return node.name
 
     def add_tensor(self, base_name: str, data: np.ndarray,
-                   dtype: omle.DataType = omle.DataType.FLOAT64) -> str:
-        """Store a FLOAT64 (or FLOAT32) constant tensor and return its unique name."""
+                   dtype: "omle.DataType | None" = None) -> str:
+        """Store a floating-point constant tensor, at *dtype* or the current
+        precision, and return its unique name."""
+        dtype = self.precision if dtype is None else dtype
         name = self.unique_name(base_name)
         flat = data.ravel()
         shape = list(data.shape) if data.ndim > 1 else [len(flat)]
@@ -132,13 +168,15 @@ class Builder:
         self,
         base_name: str,
         data: np.ndarray,
-        dtype: omle.DataType = omle.DataType.FLOAT64,
+        dtype: "omle.DataType | None" = None,
     ) -> omle.TensorValue:
-        """TensorValue for model-body parameter, following OMLE_INLINE_TENSOR_LIMIT.
+        """TensorValue for model-body parameter, following OMLE_INLINE_TENSOR_LIMIT,
+        at *dtype* or the current precision.
 
         Small tensors (≤ threshold) are stored inline; large ones go to
         tensor_entries and are referenced via TensorRef.
         """
+        dtype = self.precision if dtype is None else dtype
         flat  = data.ravel()
         n     = len(flat)
         shape = list(data.shape) if data.ndim > 1 else [n]
@@ -155,14 +193,17 @@ class Builder:
         return omle.TensorValue(tensor_ref=omle.TensorRef(id=name))
 
     def tensor_attr(self, attr_name: str, base_name: str, data: np.ndarray) -> omle.Attribute:
-        """FLOAT64 Attribute: inline if ≤ threshold elements, tensor_ref otherwise."""
+        """Floating-point Attribute at the current precision: inline if ≤
+        threshold elements, tensor_ref otherwise."""
         flat = data.ravel()
         shape = list(data.shape) if data.ndim > 1 else [len(flat)]
         if flat.size <= _inline_threshold():
+            f32 = self.precision == omle.DataType.FLOAT32
             return omle.Attribute(name=attr_name, tensor=omle.Tensor(
                 name=attr_name,
-                type=omle.TensorType(dtype=omle.DataType.FLOAT64, shape=shape),
-                float64_data=flat.tolist(),
+                type=omle.TensorType(dtype=self.precision, shape=shape),
+                **({"float32_data": flat.astype(np.float32).tolist()} if f32
+                   else {"float64_data": flat.astype(np.float64).tolist()}),
             ))
         name = self.add_tensor(base_name, data)
         return omle.Attribute(name=attr_name, tensor_ref=omle.TensorRef(id=name))

@@ -29,6 +29,8 @@ def _convert_svm(estimator, input_name, task: TaskType, n_classes: int, builder:
     """Convert an sklearn SVM estimator to an SVM node."""
     cls_name = type(estimator).__name__
     ir_task = task
+    # Probabilities only with Platt parameters (SVC(probability=True)).
+    platt = False
 
     if cls_name in ("LinearSVC", "LinearSVR"):
         coef = np.asarray(estimator.coef_, dtype=np.float64)
@@ -78,6 +80,7 @@ def _convert_svm(estimator, input_name, task: TaskType, n_classes: int, builder:
         prob_a_raw = getattr(estimator, "probA_", None)
         prob_b_raw = getattr(estimator, "probB_", None)
         if prob_a_raw is not None and len(prob_a_raw) > 0:
+            platt = True
             prob_a = builder.body_tensor_value("svm_prob_a",
                                                np.asarray(prob_a_raw, dtype=np.float64))
             prob_b = builder.body_tensor_value("svm_prob_b",
@@ -104,6 +107,6 @@ def _convert_svm(estimator, input_name, task: TaskType, n_classes: int, builder:
         domain="omle.ml",
         op="SVM",
         inputs=_node_inputs(input_name),
-        outputs=make_node_outputs(task, n_classes),
+        outputs=make_node_outputs(task, n_classes, probabilities=platt),
         svm=body,
     ))

@@ -164,6 +164,22 @@ _MULTI_INPUT_TRANSFORMERS = {
 } | _CE_CLASSES
 
 
+# Transformers made of other transformers: each member has a precision of its own.
+_CONTAINERS = {"ColumnTransformer", "FeatureUnion", "Pipeline"}
+
+
+def label_outputs(nodes, precision) -> None:
+    """Declare float32 outputs for nodes converted at FLOAT32 precision: a
+    step whose constants are FLOAT32 computes in float32 (format 0.6.2), so
+    its floating-point outputs are FLOAT32."""
+    if precision != omle.DataType.FLOAT32:
+        return
+    for node in nodes:
+        for out in node.outputs:
+            if out.type is not None and out.type.dtype == omle.DataType.FLOAT64:
+                out.type.dtype = omle.DataType.FLOAT32
+
+
 def _merge_columns(cols: list, prefix: str, builder: Builder) -> str:
     """Merge a list of numeric per-column tensor names into one tensor via Concat."""
     merged = builder.unique_name(f"{prefix}_merged")
@@ -226,7 +242,14 @@ def convert_transformer(transformer, input_name, prefix: str, builder: Builder) 
                 "TargetEncoder (CE), MEstimateEncoder, WOEEncoder, JamesSteinEncoder, "
                 "QuantileEncoder, SummaryEncoder, CountEncoder, CatBoostEncoder, LeaveOneOutEncoder."
             )
-    old_out = fn(transformer, input_name, prefix, builder)
+    if cls_name in _CONTAINERS:
+        # Its members are converted, each at its own precision, by the calls
+        # it makes back into convert_transformer.
+        old_out = fn(transformer, input_name, prefix, builder)
+    else:
+        with builder.at_precision_of(transformer):
+            old_out = fn(transformer, input_name, prefix, builder)
+            label_outputs(builder.nodes[n_before:], builder.precision)
 
     new_nodes = builder.nodes[n_before:]
     if not new_nodes:

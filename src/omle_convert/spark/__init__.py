@@ -390,9 +390,18 @@ def _attach_auxiliary(
         elif spec.role == omle.OutputRole.SCORE:
             for col in (raw_col, pred_col):
                 if col in transformed_pd.columns:
-                    output_map[spec.name] = np.asarray(
-                        transformed_pd[col], dtype=np.float64
-                    )
+                    values = transformed_pd[col]
+                    first = values.iloc[0] if len(values) > 0 else None
+                    if first is not None and hasattr(first, "toArray"):
+                        # rawPrediction, a vector per row. A binary margin
+                        # declared as one column is Spark's [-d, d]: its d.
+                        mat = np.stack(values.apply(lambda v: v.toArray())).astype(np.float64)
+                        shape = list(spec.type.shape) if spec.type else []
+                        if len(shape) == 1 and mat.shape[1] == 2:
+                            mat = mat[:, 1]
+                        output_map[spec.name] = mat
+                    else:
+                        output_map[spec.name] = np.asarray(values, dtype=np.float64)
                     break
         elif spec.role == omle.OutputRole.TRANSFORMED_VALUE:
             out_cols = _get_stage_cols(spark_model, "getOutputCols")

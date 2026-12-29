@@ -34,13 +34,13 @@ An `InputSpec`'s dtype is the data the model takes: the training data's dtype, f
 
 | Scenario | `InputSpec.type.dtype` |
 |---|---|
-| numpy `float32` array | `FLOAT32`, widened by a `Cast` to `FLOAT64` |
+| numpy `float32` array | `FLOAT32` |
 | numpy `float64` array | `FLOAT64` |
-| DataFrame with mixed column dtypes | each column its own dtype (a `FLOAT32` one widened) |
+| DataFrame with mixed column dtypes | each column its own dtype |
 | no `X` — model has pandas categoricals | per-column specs; categorical → `STRING` |
 | no `X` — pure-numeric model | single `X` matrix at `FLOAT64` |
 
-LightGBM computes in float64: a `FLOAT32` input is read through a `Cast` to `FLOAT64` (exact), so the model computes as LightGBM does.
+LightGBM computes in float64, and the ensemble's `FLOAT64` thresholds say so: a `FLOAT32` input is widened by them (exact, format 0.6.2), so the model computes as LightGBM does, with no `Cast`.
 
 **Without X (CLI / model-file-only path):**
 - *Model was trained with pandas `CategoricalDtype` columns*: LightGBM stores the full category labels in `pandas_categorical` and the feature indices in `[categorical_feature: …]` within the model text. The converter recovers this automatically — emitting per-column `InputSpec`s with `STRING` type for the categorical columns, and `LabelEncoder` nodes with the **exact category labels**. Non-categorical columns fall back to `FLOAT64` for the `InputSpec` (actual input dtype not stored in the model).

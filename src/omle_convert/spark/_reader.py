@@ -1550,7 +1550,8 @@ def _load_linear_svc(path, input_name, builder, meta):
     if builder.n_features < 0:
         builder.n_features = len(_to_array(data["coefficients"][0]))
     builder.require_namespace("omle.ml")
-    outputs = make_node_outputs(TaskType.BINARY)
+    # No probabilities: the second output is the margin, a SCORE.
+    outputs = make_node_outputs(TaskType.BINARY, probabilities=False)
     builder.add_node(omle.Node(
         name="linear_svc_model", domain="omle.ml", op="SVM",
         inputs=[omle.NodeInput(name=input_name)],

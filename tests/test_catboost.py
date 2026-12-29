@@ -30,15 +30,17 @@ def _ensemble_node(m):
 def _expected_input_dtype(m, framework):
     """The training data's dtype when sample data was given (it adds
     verification cases), else the framework's precision. Float32 data into a
-    model computing in float64 is read widened by a Cast."""
+    model computing in float64 is widened by its FLOAT64 constants, with no
+    Cast (format 0.6.2)."""
     sampled = m.verification is not None or m.sample_inputs is not None
     if not sampled:
         return framework
     actual = m.inputs[0].type.dtype
     assert actual in (omle.DataType.FLOAT32, omle.DataType.FLOAT64)
     if actual == omle.DataType.FLOAT32 and framework == omle.DataType.FLOAT64:
-        assert any(n.op == "Cast" and n.inputs[0].name.value == m.inputs[0].name
-                   for n in m.nodes), "float32 data must be widened for a float64 model"
+        assert not any(n.op == "Cast" and n.inputs[0].name.value == m.inputs[0].name
+                   and any(a.s == "FLOAT64" for a in n.attributes)
+                   for n in m.nodes), "the constants carry the precision: no Cast widens the input"
     return actual
 
 
@@ -1386,10 +1388,11 @@ class TestCatBoostHomogeneousDataFrame:
     def test_estimator_node_input_is_X(self, cb_homogeneous_f32):
         model, df = cb_homogeneous_f32
         m = from_catboost(model, X=df)
-        # X is rounded to float32, as CatBoost does, before the ensemble.
-        cast, ensemble = m.nodes
-        assert (cast.op, cast.inputs[0].name.value) == ("Cast", "X")
-        assert ensemble.inputs[0].name.value == cast.outputs[0].name
+        # The ensemble reads X itself: its FLOAT32 thresholds round X to
+        # float32, as CatBoost does (format 0.6.2), with no Cast.
+        (ensemble,) = m.nodes
+        assert ensemble.inputs[0].name.value == "X"
+        assert ensemble.tree_ensemble.trees[0].split_threshold.tensor.float32_data
 
 
 # ── Delegation from from_sklearn ──────────────────────────────────────────────
