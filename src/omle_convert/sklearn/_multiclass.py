@@ -31,6 +31,10 @@ def _convert_ovr(
         convert_estimator_to_node,  # lazy: avoids circular import
     )
 
+    if not all(hasattr(e, "predict_proba") for e in estimator.estimators_):
+        _ovr_decision(estimator, input_name, builder)
+        return
+
     is_binary_ovr = len(estimator.estimators_) == 1
     prob_col_names: list[str] = []
     for k, est in enumerate(estimator.estimators_):
@@ -70,6 +74,45 @@ def _convert_ovr(
     prob_shape = [-1, 2] if is_binary_ovr else [-1, n_classes]
     soft_vote_with_label(prob_col_names, prob_shape, softvote_attrs, builder,
                          node_name="ovr_vote")
+
+
+def _ovr_decision(estimator, input_name, builder: Builder) -> None:
+    """One-vs-rest over estimators without probabilities (LinearSVC, an SVC
+    without Platt parameters), as scikit-learn computes it: no predict_proba;
+    decision_function is the estimators' decision values, one column each;
+    predict is the one estimator's for two classes, and otherwise the class
+    with the largest decision value, a tie going to the smaller class. These
+    were averaged as if probabilities, which got most binary labels wrong."""
+    from ._estimators import convert_estimator_to_node  # lazy: circular import
+
+    labels, scores = [], []
+    for k, est in enumerate(estimator.estimators_):
+        out = convert_estimator_to_node(est, input_name, TaskType.BINARY, 2, builder,
+                                        name_prefix=f"ovr{k}_")
+        if len(out) < 2 or not out[1].endswith("decision_value"):
+            raise NotImplementedError(
+                f"OneVsRestClassifier over {type(est).__name__}: an estimator without "
+                "predict_proba converts only when its decision function does")
+        labels.append(out[0])
+        scores.append(out[1])
+
+    def node(op, inputs, name, role, dtype, shape):
+        builder.add_node(omle.Node(
+            name=builder.unique_name(f"ovr_{name}"), domain="omle.core", op=op,
+            inputs=[omle.NodeInput(name=n) for n in inputs],
+            outputs=[omle.NodeOutput(name=name, role=role,
+                                     type=omle.TensorType(dtype=dtype, shape=shape))]))
+
+    if len(scores) == 1:
+        node("Identity", scores, "decision_value", omle.OutputRole.SCORE,
+             omle.DataType.FLOAT64, [-1])
+        node("Identity", labels, "y_pred", omle.OutputRole.PREDICTION,
+             omle.DataType.INT64, [-1])
+        return
+    node("Concat", scores, "decision_value", omle.OutputRole.SCORE,
+         omle.DataType.FLOAT64, [-1, len(scores)])
+    node("ArgMax", ["decision_value"], "y_pred", omle.OutputRole.PREDICTION,
+         omle.DataType.INT64, [-1])
 
 
 def _convert_multiclass(

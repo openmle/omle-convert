@@ -1119,3 +1119,46 @@ def test_gaussian_process_exp_sine_squared():
            XT[:, :1], tol=1e-9)
     _check(_fit(lambda: GaussianProcessClassifier(kernel, random_state=0).fit(X[:, :1], Y2)),
            XT[:, :1], tol=1e-9)
+
+
+@pytest.mark.parametrize("y", [Y2, Y3], ids=["binary", "3 classes"])
+@pytest.mark.parametrize("name", ["RidgeClassifier", "RidgeClassifierCV", "Perceptron",
+                                  "SGDClassifier", "PassiveAggressiveClassifier"])
+def test_classifier_without_probabilities(name, y):
+    """No predict_proba, so no probability output: the label and the decision
+    function (decision_value, a SCORE), both checked by the embedded cases.
+    A sigmoid or softmax of the decision values used to be declared as y_prob."""
+    import sklearn.linear_model as lm
+    est = getattr(lm, name)(**({} if name.startswith("Ridge") else {"random_state": 0})).fit(X, y)
+    assert not hasattr(est, "predict_proba")
+    ir = from_sklearn(est, X=XT)
+    assert [(o.name, o.role) for o in ir.outputs] == [
+        ("y_pred", omle.OutputRole.PREDICTION), ("decision_value", omle.OutputRole.SCORE)]
+    assert omle.validate(ir).is_valid, str(omle.validate(ir))
+    case = ir.verification.cases[0]
+    assert {r.id.split("_", 1)[1] for r in case.expected_outputs} == {"y_pred", "decision_value"}
+    out = _outputs(ir, XT)                       # loading runs the embedded cases
+    np.testing.assert_array_equal(out["y_pred"].ravel(), est.predict(XT))
+    want = est.decision_function(XT)
+    np.testing.assert_allclose(out["decision_value"].reshape(want.shape), want,
+                               rtol=1e-9, atol=1e-12)
+
+
+@pytest.mark.parametrize("y", [Y2, Y3], ids=["binary", "3 classes"])
+@pytest.mark.parametrize("loss", ["log_loss", "modified_huber"])
+def test_sgd_classifier_probabilities(loss, y):
+    """predict_proba as scikit-learn computes it: modified_huber is (clip(d, -1,
+    1) + 1) / 2 normalized (MODIFIED_HUBER), and log_loss over more than two
+    classes a sigmoid per class normalized (SIGMOID_NORMALIZED). Both were a
+    sigmoid or a softmax; the binary modified_huber failed its own embedded
+    verification. The label is predict's (the largest decision value)."""
+    from sklearn.linear_model import SGDClassifier
+    est = SGDClassifier(loss=loss, random_state=0).fit(X, y)
+    ir = from_sklearn(est, X=XT)
+    pt = next(n.linear.post_transform for n in ir.nodes if n.op == "Linear")
+    want_pt = ("MODIFIED_HUBER" if loss == "modified_huber" else
+               "SIGMOID" if len(est.classes_) == 2 else "SIGMOID_NORMALIZED")
+    assert pt.name == want_pt
+    out = _outputs(ir, XT)                       # loading runs the embedded cases
+    np.testing.assert_array_equal(out["y_pred"].ravel(), est.predict(XT))
+    np.testing.assert_allclose(out["y_prob"], est.predict_proba(XT), rtol=1e-9, atol=1e-12)

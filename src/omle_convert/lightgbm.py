@@ -48,6 +48,7 @@ from ._common import (
     make_auxiliary_data,
     make_body_tensor_value,
     make_feature_index,
+    make_function_imports,
     make_input_specs,
     make_label_encode_nodes,
     make_label_encode_nodes_from_ct,
@@ -61,7 +62,6 @@ from ._common import (
     numpy_input_dtype,
     propagate_field_names,
     str_or_null,
-    widen_inputs,
 )
 
 # ── Public API ────────────────────────────────────────────────────────────────
@@ -251,6 +251,7 @@ def from_lightgbm(
     omle_model = omle.OMLEModel(
         metadata=metadata,
         operator_imports=make_operator_imports(nodes),
+        function_imports=make_function_imports(nodes),
         inputs=make_input_specs(feat_names, _df, feature_dtype=omle.DataType.FLOAT64,
                                input_dtype=numpy_input_dtype(X)),
         outputs=make_output_specs(task, n_classes),
@@ -260,8 +261,8 @@ def from_lightgbm(
     attach_schema(omle_model, make_model_schema(feat_names, task, target_name, class_labels, _df,
                                        feature_dtype=omle.DataType.FLOAT64))
     propagate_field_names(omle_model)
-    # LightGBM computes in float64: float32 training data is read widened.
-    widen_inputs(omle_model, omle.DataType.FLOAT64)
+    # LightGBM computes in float64: its FLOAT64 thresholds widen float32
+    # training data (format 0.6.2), with no Cast.
     # The prediction is what predict gives: the model's own class label (not
     # its position) when its classes are not 0..K-1.
     if task in (TaskType.BINARY, TaskType.MULTICLASS):

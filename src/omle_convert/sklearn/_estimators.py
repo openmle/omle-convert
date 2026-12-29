@@ -97,7 +97,27 @@ def convert_estimator_to_node(
     *,
     name_prefix: str = "",
 ) -> list[str]:
-    """Dispatch estimator to per-package converter; return output names."""
+    """Dispatch estimator to per-package converter, at the precision
+    scikit-learn computes it in; return output names."""
+    from ._more import unwrap
+    from ._transformers import label_outputs
+    n_before = len(builder.nodes)
+    with builder.at_precision_of(unwrap(estimator)):
+        names = _convert_estimator_to_node(estimator, input_name, task, n_classes, builder,
+                                           name_prefix=name_prefix)
+        label_outputs(builder.nodes[n_before:], builder.precision)
+    return names
+
+
+def _convert_estimator_to_node(
+    estimator,
+    input_name,
+    task: TaskType,
+    n_classes: int,
+    builder: Builder,
+    *,
+    name_prefix: str = "",
+) -> list[str]:
     from ._more import MORE_ESTIMATORS, unwrap
     estimator = unwrap(estimator)
     cls_name = type(estimator).__name__
@@ -217,10 +237,11 @@ def convert_estimator_to_node(
                 if attr.expr is not None:
                     _rename_refs(attr.expr, renamed)
 
-    # The prediction (and probabilities) wherever among the new nodes they
-    # are; the last node's outputs otherwise.
+    # The prediction, then the probabilities, or for a classifier without
+    # them (an SVM without Platt parameters) its decision function, wherever
+    # among the new nodes they are; the last node's outputs otherwise.
     produced = {o.name for node in new_nodes for o in node.outputs}
-    named = [f"{name_prefix}{n}" for n in ("y_pred", "y_prob")
+    named = [f"{name_prefix}{n}" for n in ("y_pred", "y_prob", "decision_value")
              if f"{name_prefix}{n}" in produced]
     return named if named else [o.name for o in builder.nodes[-1].outputs]
 

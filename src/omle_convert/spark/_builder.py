@@ -7,7 +7,11 @@ import numpy as np
 
 import omle
 
-from .._common import _inline_threshold, propagate_field_names
+from .._common import (
+    _inline_threshold,
+    make_function_imports,
+    propagate_field_names,
+)
 
 if TYPE_CHECKING:
     from .._common import ConverterSchema
@@ -224,6 +228,7 @@ class Builder:
         return fold_input_imputers(propagate_field_names(attach_schema(omle.OMLEModel(
             metadata=make_metadata("spark", framework_version, model_name, version=version, timestamp=timestamp, copyright=copyright),
             operator_imports=operator_imports,
+            function_imports=make_function_imports(self.nodes),
             inputs=inputs,
             outputs=outputs or [],
             nodes=list(self.nodes),

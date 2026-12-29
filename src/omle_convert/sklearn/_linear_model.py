@@ -76,12 +76,26 @@ def _convert_linear(estimator, input_name, task: TaskType, n_classes: int, build
             noise_precision_tensor = builder.body_tensor_value("linear_noise_precision",
                                                                 np.array([float(alpha)]))
 
+    # A classifier without predict_proba (RidgeClassifier, Perceptron,
+    # PassiveAggressiveClassifier, SGDClassifier with a hinge-type loss) gives
+    # its decision function, a SCORE, and no probabilities. A sigmoid or
+    # softmax of its decision values used to be declared as probabilities
+    # that scikit-learn does not define.
+    probabilities = task == TaskType.REGRESSION or hasattr(estimator, "predict_proba")
     if task == TaskType.REGRESSION and _glm_log_link(estimator):
         post_transform = PostTransform.EXP
-    elif task == TaskType.REGRESSION:
+    elif task == TaskType.REGRESSION or not probabilities:
         post_transform = PostTransform.POST_TRANSFORM_UNSPECIFIED
+    elif cls_name == "SGDClassifier" and estimator.loss == "modified_huber":
+        # (clip(d, -1, 1) + 1) / 2, normalized over classes: neither a sigmoid
+        # nor a softmax, which the probabilities used to be computed with.
+        post_transform = PostTransform.MODIFIED_HUBER
     elif task == TaskType.BINARY:
         post_transform = PostTransform.SIGMOID
+    elif cls_name == "SGDClassifier":
+        # log_loss over K > 2 classes is one-vs-rest: a sigmoid per class,
+        # normalized (scikit-learn's _predict_proba_lr), not a softmax.
+        post_transform = PostTransform.SIGMOID_NORMALIZED
     else:
         post_transform = PostTransform.SOFTMAX
 
@@ -90,7 +104,7 @@ def _convert_linear(estimator, input_name, task: TaskType, n_classes: int, build
         domain="omle.ml",
         op="Linear",
         inputs=_node_inputs(input_name),
-        outputs=make_node_outputs(task, n_classes),
+        outputs=make_node_outputs(task, n_classes, probabilities=probabilities),
         linear=Linear(
             task_type=task,
             coefficients=builder.body_tensor_value("linear_coef", coef),

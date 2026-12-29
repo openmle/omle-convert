@@ -46,6 +46,7 @@ from ._common import (
     make_auxiliary_data,
     make_body_tensor_value,
     make_feature_index,
+    make_function_imports,
     make_input_specs,
     make_label_encode_nodes,
     make_label_encode_nodes_from_ct,
@@ -258,6 +259,7 @@ def from_xgboost(
     omle_model = omle.OMLEModel(
         metadata=metadata,
         operator_imports=make_operator_imports(nodes),
+        function_imports=make_function_imports(nodes),
         inputs=make_input_specs(feat_names, _df, feature_dtype=omle.DataType.FLOAT32,
                                input_dtype=numpy_input_dtype(X)),
         outputs=make_output_specs(task, n_classes, dtype=omle.DataType.FLOAT32),

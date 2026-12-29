@@ -117,7 +117,7 @@ output.
 |---|---|---|
 | `LogisticRegressionModel` | `Linear` | SIGMOID (binary) / SOFTMAX (multiclass); `numClasses` read from parquet data |
 | `LinearRegressionModel` | `Linear` | |
-| `LinearSVCModel` | `SVM` | linear kernel |
+| `LinearSVCModel` | `SVM` | linear kernel. No probabilities: `prediction` and `rawPrediction`, role `SCORE`, the margin `d` in one column (Spark's own `rawPrediction` column is `[-d, d]`); verified against Spark's |
 | `GeneralizedLinearRegressionModel` | `Linear` + `Derive` | Every family and link. Spark's family default link is used when `link` is unset (log for poisson, logit for binomial, inverse for gamma), and tweedie's `linkPower` (default 1 − `variancePower`). Identity, log, logit, probit and cloglog are the Linear node's post_transform; inverse, sqrt and power links are in the Derive, which also clamps the mean to the family's range as Spark does. `offsetCol` becomes a model input added to the linear predictor. `linkPredictionCol` is not output. Probit is the normal CDF to full precision, where Spark's has none left below about 1e-8 (the absolute difference stays under 1e-16) |
 | `DecisionTreeClassificationModel` | `TreeEnsemble` | binary: single tree; multiclass: one tree whose leaves hold the class distribution (vector leaves; no post-transform, the fractions already sum to 1) |
 | `DecisionTreeRegressionModel` | `TreeEnsemble` | |

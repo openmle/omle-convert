@@ -39,6 +39,8 @@ import re as _re
 import tempfile
 from typing import Optional, Union
 
+import numpy as np
+
 import omle
 from omle.ir.bodies import Tree, TreeEnsemble
 from omle.ir.enums import (
@@ -56,6 +58,7 @@ from ._common import (
     label_predictions,
     labels_are_indices,
     make_auxiliary_data,
+    make_function_imports,
     make_input_specs,
     make_metadata,
     make_model_schema,
@@ -72,10 +75,14 @@ from ._common import (
 
 def _thresholds(value: float) -> "omle.Attribute":
     """Binarizer's one threshold for every column: `thresholds` of shape [1],
-    as the operator registry defines it (it has no scalar `threshold`)."""
+    as the operator registry defines it (it has no scalar `threshold`).
+
+    FLOAT32, as CatBoost's borders are: the threshold sets the precision of
+    the comparison (format 0.6.2), so a float64 input is rounded to float32
+    first, as CatBoost rounds it, with no Cast."""
     return omle.Attribute(name="thresholds", tensor=omle.Tensor(
-        type=omle.TensorType(dtype=omle.DataType.FLOAT64, shape=[1]),
-        float64_data=[float(value)]))
+        type=omle.TensorType(dtype=omle.DataType.FLOAT32, shape=[1]),
+        float32_data=[float(np.float32(value))]))
 
 # ── Public API ────────────────────────────────────────────────────────────────
 
@@ -234,10 +241,8 @@ def from_catboost(
     )
     tensor_entries = cat_entries + tensor_entries
     # resolve_split has now completed ensemble_inputs (see _categorical_graph).
-    cast_nodes, ensemble_inputs = _float32_inputs(
-        ensemble_inputs, {o.name for nd in encoder_nodes for o in nd.outputs},
-        encoder_nodes)
-    encoder_nodes = encoder_nodes + cast_nodes
+    # The ensemble's FLOAT32 thresholds round its float inputs to float32, as
+    # CatBoost does, with no Cast (format 0.6.2).
 
     ensemble = TreeEnsemble(
         task_type=task,
@@ -277,6 +282,7 @@ def from_catboost(
     omle_model = omle.OMLEModel(
         metadata=make_metadata("catboost", cb_version, model_name, version=model_version, copyright=copyright),
         operator_imports=make_operator_imports(nodes),
+        function_imports=make_function_imports(nodes),
         inputs=make_input_specs(feat_names, schema_df, feature_dtype=omle.DataType.FLOAT32,
                                 input_dtype=numpy_input_dtype(X)),
         # Multi-target and multi-label: one column per target or label, as
@@ -1058,21 +1064,14 @@ def _categorical_graph(model_json: dict, feat_names: list[str], df, categories):
     # ── Numeric-condition bits ───────────────────────────────────────────────
     # bit = x > border, compared in float32: CatBoost rounds the feature to
     # float32 before binarizing, and a float64 value just above a border can
-    # round onto it. NaN compares false (bit 0) except under AsTrue
-    # (nan_mode=Max), where CatBoost puts NaN above every border: impute +inf
-    # first so the comparison yields 1.
+    # round onto it. The FLOAT32 border says so (see _thresholds). NaN
+    # compares false (bit 0) except under AsTrue (nan_mode=Max), where
+    # CatBoost puts NaN above every border: impute +inf first so the
+    # comparison yields 1.
     for f_index, border in float_bits:
         ff = float_by_index[f_index]
         col = name_of(ff["flat_feature_index"])
-        source = f"{col}_catboost_f32"
-        if not any(nd.name == source for nd in nodes):
-            nodes.append(omle.Node(
-                name=source, domain="omle.core", op="Cast",
-                inputs=[omle.NodeInput(name=col)],
-                outputs=[omle.NodeOutput(name=source, type=omle.TensorType(
-                    dtype=omle.DataType.FLOAT32, shape=[-1, 1]))],
-                attributes=[omle.Attribute(name="output_dtype", s="FLOAT32")],
-            ))
+        source = col
         if ff.get("nan_value_treatment") == "AsTrue":
             imputed = f"{col}_catboost_nan_high"
             if not any(nd.name == imputed for nd in nodes):
@@ -1209,38 +1208,6 @@ def _categorical_graph(model_json: dict, feat_names: list[str], df, categories):
         return {"_position": pos, "border": sp["border"]}
 
     return nodes, entries, ensemble_inputs, resolve_split
-
-
-def _float32_inputs(ensemble_inputs, derived: set, existing: list):
-    """Round the raw float inputs to float32 before the ensemble.
-
-    CatBoost converts every float feature to float32 before comparing it with
-    its (float32) borders. The runtime compares a float64 input as given, so a
-    value just above a border in float64 that rounds onto it in float32 went
-    the other way from CatBoost. Derived categorical columns hold exact small
-    integers or CTR values computed in float32 already, and are left alone.
-
-    Returns (new cast nodes, rewritten ensemble inputs). A cast the categorical
-    graph already made for a column (``<col>_catboost_f32``) is reused.
-    """
-    have = {nd.name for nd in existing}
-    nodes, inputs = [], []
-    for inp in ensemble_inputs:
-        name = inp.name.value if hasattr(inp.name, "value") else str(inp.name)
-        if name in derived:
-            inputs.append(inp)
-            continue
-        cast = f"{name}_catboost_f32"
-        if cast not in have:
-            nodes.append(omle.Node(
-                name=cast, domain="omle.core", op="Cast",
-                inputs=[omle.NodeInput(name=name)],
-                outputs=[omle.NodeOutput(name=cast)],
-                attributes=[omle.Attribute(name="output_dtype", s="FLOAT32")],
-            ))
-            have.add(cast)
-        inputs.append(omle.NodeInput(name=cast))
-    return nodes, inputs
 
 
 def _categorical_schema_df(model_json: dict, feat_names: list[str], df):

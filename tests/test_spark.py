@@ -426,15 +426,15 @@ class TestEstimators:
         assert m.inputs[0].name == "features"
         assert m.inputs[0].type.dtype == omle.DataType.FLOAT64
         assert m.inputs[0].type.shape == [-1, 3]
-        pred_out = next(o for o in m.outputs if o.name == "prediction")
-        prob_out = next(o for o in m.outputs if o.name == "probability")
+        # A LinearSVC has no probabilities: the label and the margin d, a
+        # SCORE in one column (Spark's rawPrediction is [-d, d]).
+        assert [(o.name, o.role) for o in m.outputs] == [
+            ("prediction", omle.OutputRole.PREDICTION), ("rawPrediction", omle.OutputRole.SCORE)]
+        pred_out, score_out = m.outputs
         assert pred_out.type.dtype == omle.DataType.INT64   and pred_out.type.shape == [-1]
-        assert prob_out.type.dtype == omle.DataType.FLOAT64 and prob_out.type.shape == [-1, 2]
+        assert score_out.type.dtype == omle.DataType.FLOAT64 and score_out.type.shape == [-1]
         nd = next(n for n in m.nodes if n.op == "SVM")
-        nd_pred = next(o for o in nd.outputs if o.name == "prediction")
-        nd_prob = next(o for o in nd.outputs if o.name == "probability")
-        assert nd_pred.type.dtype == omle.DataType.INT64   and nd_pred.type.shape == [-1]
-        assert nd_prob.type.dtype == omle.DataType.FLOAT64 and nd_prob.type.shape == [-1, 2]
+        assert [(o.name, o.role) for o in nd.outputs] == [(o.name, o.role) for o in m.outputs]
 
     def test_generalized_linear_regression_identity(self, regression_df, tmp_path):
         model = R.GeneralizedLinearRegression(family="gaussian", link="identity", maxIter=5).fit(regression_df)

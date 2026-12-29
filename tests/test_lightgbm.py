@@ -36,15 +36,17 @@ def _tv_float64(tv, model):
 def _expected_input_dtype(m, framework):
     """The training data's dtype when sample data was given (it adds
     verification cases), else the framework's precision. Float32 data into a
-    model computing in float64 is read widened by a Cast."""
+    model computing in float64 is widened by its FLOAT64 constants, with no
+    Cast (format 0.6.2)."""
     sampled = m.verification is not None or m.sample_inputs is not None
     if not sampled:
         return framework
     actual = m.inputs[0].type.dtype
     assert actual in (omle.DataType.FLOAT32, omle.DataType.FLOAT64)
     if actual == omle.DataType.FLOAT32 and framework == omle.DataType.FLOAT64:
-        assert any(n.op == "Cast" and n.inputs[0].name.value == m.inputs[0].name
-                   for n in m.nodes), "float32 data must be widened for a float64 model"
+        assert not any(n.op == "Cast" and n.inputs[0].name.value == m.inputs[0].name
+                   and any(a.s == "FLOAT64" for a in n.attributes)
+                   for n in m.nodes), "the constants carry the precision: no Cast widens the input"
     return actual
 
 
@@ -584,7 +586,7 @@ class TestLGBMixedData:
         df, _, _, _ = mixed_df
         m = from_lightgbm(pipeline, X=df[cols])
         # OrdinalEncoder + TreeEnsemble = 2 nodes (no TakeSlots)
-        assert len(m.nodes) == 3  # + the Cast widening float32 data
+        assert len(m.nodes) == 2  # no Cast: the ensemble's FLOAT64 thresholds widen float32 data
         oe_nodes = [n for n in m.nodes if n.op == "OrdinalEncoder"]
         assert len(oe_nodes) == 1
         oe = oe_nodes[0]
@@ -1585,8 +1587,9 @@ class TestLGBHomogeneousDataFrame:
     def test_estimator_node_input_is_X(self, lgb_homogeneous_f32):
         model, df = lgb_homogeneous_f32
         m = from_lightgbm(model, X=df)
-        assert len(m.nodes) == 2  # Cast, then the ensemble
-        assert m.nodes[0].op == "Cast" and m.nodes[0].inputs[0].name.value == "X"
+        # The ensemble reads X itself: its FLOAT64 thresholds widen float32 data.
+        assert len(m.nodes) == 1
+        assert m.nodes[0].inputs[0].name.value == "X"
 
 
 # ── Numpy input dtype ─────────────────────────────────────────────────────────

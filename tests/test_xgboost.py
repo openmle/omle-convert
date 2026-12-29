@@ -37,15 +37,17 @@ def _tv_float(tv, model):
 def _expected_input_dtype(m, framework):
     """The training data's dtype when sample data was given (it adds
     verification cases), else the framework's precision. Float32 data into a
-    model computing in float64 is read widened by a Cast."""
+    model computing in float64 is widened by its FLOAT64 constants, with no
+    Cast (format 0.6.2)."""
     sampled = m.verification is not None or m.sample_inputs is not None
     if not sampled:
         return framework
     actual = m.inputs[0].type.dtype
     assert actual in (omle.DataType.FLOAT32, omle.DataType.FLOAT64)
     if actual == omle.DataType.FLOAT32 and framework == omle.DataType.FLOAT64:
-        assert any(n.op == "Cast" and n.inputs[0].name.value == m.inputs[0].name
-                   for n in m.nodes), "float32 data must be widened for a float64 model"
+        assert not any(n.op == "Cast" and n.inputs[0].name.value == m.inputs[0].name
+                   and any(a.s == "FLOAT64" for a in n.attributes)
+                   for n in m.nodes), "the constants carry the precision: no Cast widens the input"
     return actual
 
 

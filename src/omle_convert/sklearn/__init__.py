@@ -65,11 +65,11 @@ from .._common import (
     TaskType,
     _df_uniform_dtype,
     _is_str_dtype,
-    _namespace_version,
     attach_schema,
     fold_input_imputers,
     label_predictions,
     make_auxiliary_data,
+    make_function_imports,
     make_input_spec,
     make_input_specs,
     make_metadata,
@@ -79,7 +79,6 @@ from .._common import (
     numpy_input_dtype,
     propagate_field_names,
     str_or_null,
-    widen_inputs,
 )
 from ._builder import Builder
 from ._estimators import (
@@ -201,6 +200,7 @@ def from_sklearn(
 
     from ._more import unwrap
     model = unwrap(model)
+    _record_precisions(model, X, builder)
     raw_feat_names = feature_names or _infer_input_feature_names(model)
     estimator, pre_steps = _decompose_model(model)
     if _is_transformer(estimator):
@@ -278,8 +278,8 @@ def from_sklearn(
         # The input's dtype is the training data's (X's); without X, the
         # framework's own precision (float32 for a bare tree estimator, XGBoost
         # or CatBoost; float64 behind preprocessing). The precision the model
-        # computes in is the graph's: see widen_inputs below, and the float32
-        # thresholds of trees that compare in float32.
+        # computes in is the graph's: each step's constants carry the
+        # precision scikit-learn computed it in (format 0.6.2, _precision).
         input_specs = make_input_specs(raw_feat_names, df=_df,
                                        feature_dtype=feat_dtype if not pre_steps
                                        else omle.DataType.FLOAT64,
@@ -353,12 +353,20 @@ def from_sklearn(
     # nearest centroid with a manhattan metric, one-vs-one voting) has none.
     produced = {o.name for n in builder.nodes for o in n.outputs}
     output_specs = [o for o in output_specs if o.name in produced] or output_specs
+    # A classifier without probabilities (an SVM without Platt parameters)
+    # exposes its decision function instead, as scikit-learn's
+    # decision_function does.
+    if task in (TaskType.BINARY, TaskType.MULTICLASS) and \
+            "decision_value" not in {o.name for o in output_specs}:
+        score = next((o for n in builder.nodes for o in n.outputs
+                      if o.name == "decision_value" and o.role == omle.OutputRole.SCORE), None)
+        if score is not None:
+            output_specs.append(omle.OutputSpec(name=score.name, role=score.role,
+                                                type=score.type))
     omle_model = omle.OMLEModel(
         metadata=metadata,
         operator_imports=builder.namespace_imports(),
-        function_imports=[omle.NamespaceImport(
-            namespace="omle.functions", version=_namespace_version("omle.functions"))]
-        if any(n.op == "Derive" for n in builder.nodes) else [],
+        function_imports=make_function_imports(builder.nodes),
         inputs=input_specs,
         outputs=output_specs,
         nodes=builder.nodes,
@@ -372,9 +380,6 @@ def from_sklearn(
                                        else feat_dtype if not pre_steps
                                        else omle.DataType.FLOAT64))
     propagate_field_names(omle_model)
-    # The input is the training data; the model computes at its framework's
-    # precision (scikit-learn preprocessing and linear models in float64).
-    widen_inputs(omle_model, feat_dtype if not pre_steps else omle.DataType.FLOAT64)
     # An imputer on raw input columns becomes their missing policy.
     fold_input_imputers(omle_model)
     # The prediction is what predict gives: the model's own class label (not
@@ -430,6 +435,7 @@ def _transformer_model(model, steps, X, raw_feat_names, model_name, model_versio
     """A Pipeline of transformers, or one transformer: its transform, as the
     model's one output, ``transformed``, [N, n_features_out]."""
     builder = Builder()
+    _record_precisions(model, X, builder)
     text_input = _is_text_pipeline(steps)
     if text_input and raw_feat_names is None:
         raw_feat_names = ["text"]
@@ -491,9 +497,7 @@ def _transformer_model(model, steps, X, raw_feat_names, model_name, model_versio
         metadata=make_metadata("sklearn", _sk_version(), model_name, version=model_version,
                                copyright=copyright),
         operator_imports=builder.namespace_imports(),
-        function_imports=[omle.NamespaceImport(
-            namespace="omle.functions", version=_namespace_version("omle.functions"))]
-        if any(n.op == "Derive" for n in builder.nodes) else [],
+        function_imports=make_function_imports(builder.nodes),
         inputs=input_specs,
         outputs=[omle.OutputSpec(name=out, role=omle.OutputRole.TRANSFORMED_VALUE,
                                  field_names=field_names,
@@ -502,7 +506,6 @@ def _transformer_model(model, steps, X, raw_feat_names, model_name, model_versio
         nodes=builder.nodes,
         tensor_entries=builder.tensor_entries,
     )
-    widen_inputs(omle_model, omle.DataType.FLOAT64)
     propagate_field_names(omle_model)
     if X is not None:
         output_map = None
@@ -696,6 +699,19 @@ def _class_labels(estimator, n_classes: int) -> list:
     return list(classes)
 
 
+def _record_precisions(model, X, builder: Builder) -> None:
+    """Record the precision scikit-learn computes each step in, by running
+    the fitted model on (a slice of) the caller's sample: see _precision."""
+    if X is None:
+        return
+    from ._precision import record
+    try:
+        sample = X.iloc[:256] if hasattr(X, "iloc") else X[:256]
+    except TypeError:
+        sample = X
+    record(model, sample, builder.step_precision)
+
+
 def _is_text_pipeline(pre_steps: list) -> bool:
     """Return True if the first preprocessing step is a text vectorizer."""
     if not pre_steps:
@@ -781,7 +797,15 @@ def _get_sklearn_outputs(model, X, task: TaskType) -> dict:
     if task == TaskType.REGRESSION:
         return {"y_pred": np.asarray(model.predict(X), dtype=np.float32)}
     if task == TaskType.CLUSTERING:
-        return {"cluster_id": np.asarray(model.predict(X), dtype=np.int32)}
+        out = {"cluster_id": np.asarray(model.predict(X), dtype=np.int32)}
+        # A mixture's memberships (its "probability" output) are checked too:
+        # verification used to hold the cluster ids alone.
+        if hasattr(model, "predict_proba"):
+            try:
+                out["probability"] = np.asarray(model.predict_proba(X), dtype=np.float64)
+            except Exception:
+                pass
+        return out
 
     predict_proba = getattr(model, "predict_proba", None)
     raw = None
@@ -803,8 +827,29 @@ def _get_sklearn_outputs(model, X, task: TaskType) -> dict:
         # one-vs-one vote, which its probabilities need not agree with.
         return {"y_pred": _predicted_labels(model, model.predict(X)), "y_prob": raw}
 
-    # Models without predict_proba (e.g. LinearSVC)
-    return {"y_pred": _predicted_labels(model, model.predict(X))}
+    # Models without predict_proba (e.g. LinearSVC): the label, and the
+    # decision function when the model declares it (decision_value).
+    out = {"y_pred": _predicted_labels(model, model.predict(X))}
+    scores = _decision_values(model, X)
+    if scores is not None:
+        out["decision_value"] = scores
+    return out
+
+
+def _decision_values(model, X):
+    """decision_function's values, when they are what an OMLE runtime gives:
+    not for an SVC with decision_function_shape='ovo' over more than two
+    classes, whose pairwise columns the runtimes give one-vs-rest."""
+    import numpy as np
+    fn = getattr(model, "decision_function", None)
+    final = model.steps[-1][1] if hasattr(model, "steps") else model
+    if fn is None or (getattr(final, "decision_function_shape", "ovr") == "ovo"
+                      and len(getattr(final, "classes_", ())) > 2):
+        return None
+    try:
+        return np.asarray(fn(X), dtype=np.float64)
+    except Exception:
+        return None
 
 
 def _predicted_labels(model, labels) -> np.ndarray:
