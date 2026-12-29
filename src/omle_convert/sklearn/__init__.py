@@ -477,6 +477,11 @@ def _transformer_model(model, steps, X, raw_feat_names, model_name, model_versio
     field_names = (names if len(names) == width
                    else list(src.field_names) if src is not None
                    and len(src.field_names) == width else [])
+    # The dtype the last step computes in (format 0.6.2: a float32 step's
+    # result is FLOAT32); FLOAT64 when the graph does not declare one.
+    out_dtype = (src.type.dtype if src is not None and src.type is not None
+                 and src.type.dtype in (omle.DataType.FLOAT32, omle.DataType.FLOAT64)
+                 else omle.DataType.FLOAT64)
     out = "transformed"
     final_op = "SparseToDense" if producer is not None and producer.op == "DenseToSparse" \
         else "Identity"
@@ -485,7 +490,7 @@ def _transformer_model(model, steps, X, raw_feat_names, model_name, model_versio
         inputs=[omle.NodeInput(name=current)],
         outputs=[omle.NodeOutput(name=out, role=omle.OutputRole.TRANSFORMED_VALUE,
                                  field_names=field_names,
-                                 type=omle.TensorType(dtype=omle.DataType.FLOAT64,
+                                 type=omle.TensorType(dtype=out_dtype,
                                                       shape=[-1, width]))]))
     if text_input:
         input_specs = [omle.InputSpec(name="X", type=omle.TensorType(
@@ -501,7 +506,7 @@ def _transformer_model(model, steps, X, raw_feat_names, model_name, model_versio
         inputs=input_specs,
         outputs=[omle.OutputSpec(name=out, role=omle.OutputRole.TRANSFORMED_VALUE,
                                  field_names=field_names,
-                                 type=omle.TensorType(dtype=omle.DataType.FLOAT64,
+                                 type=omle.TensorType(dtype=out_dtype,
                                                       shape=[-1, width]))],
         nodes=builder.nodes,
         tensor_entries=builder.tensor_entries,

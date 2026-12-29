@@ -1129,6 +1129,8 @@ def test_classifier_without_probabilities(name, y):
     function (decision_value, a SCORE), both checked by the embedded cases.
     A sigmoid or softmax of the decision values used to be declared as y_prob."""
     import sklearn.linear_model as lm
+    if not hasattr(lm, name):  # PassiveAggressiveClassifier: removed in 1.10
+        pytest.skip(f"this scikit-learn has no {name}")
     est = getattr(lm, name)(**({} if name.startswith("Ridge") else {"random_state": 0})).fit(X, y)
     assert not hasattr(est, "predict_proba")
     ir = from_sklearn(est, X=XT)

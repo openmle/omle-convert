@@ -121,9 +121,9 @@ def _kernel_pca(t, input_name: str, prefix: str, builder: Builder) -> str:
     if gamma is None:
         gamma = t.gamma
     if isinstance(gamma, float):
-        attrs.append(_attr("gamma", f64=gamma))
+        attrs.append(builder.attr_float("gamma", gamma))
     if kernel in ("poly", "sigmoid"):
-        attrs.append(_attr("coef0", f64=float(t.coef0)))
+        attrs.append(builder.attr_float("coef0", t.coef0))
     if kernel == "poly":
         attrs.append(_attr("degree", i=int(t.degree)))
     centerer = getattr(t, "_centerer", None)
@@ -190,8 +190,8 @@ def _nmf(t, input_name: str, prefix: str, builder: Builder) -> str:
     out = builder.unique_name(f"{prefix}_nmf")
     return _feature_node("NMF", input_name, out, [
         builder.tensor_attr("components", f"{prefix}_components", np.asarray(t.components_)),
-        _attr("l1_reg", f64=n_features * alpha_w * l1_ratio),
-        _attr("l2_reg", f64=n_features * alpha_w * (1.0 - l1_ratio)),
+        builder.attr_float("l1_reg", n_features * alpha_w * l1_ratio),
+        builder.attr_float("l2_reg", n_features * alpha_w * (1.0 - l1_ratio)),
     ], builder, output_type=out_type(t.components_.shape[0]))
 
 
@@ -199,13 +199,13 @@ def _lda(t, input_name: str, prefix: str, builder: Builder) -> str:
     attrs = [builder.tensor_attr("components", f"{prefix}_components", np.asarray(t.components_))]
     doc_prior = getattr(t, "doc_topic_prior_", None) or getattr(t, "doc_topic_prior", None)
     if doc_prior is not None:
-        attrs.append(_attr("doc_topic_prior", f64=float(doc_prior)))
+        attrs.append(builder.attr_float("doc_topic_prior", doc_prior))
     word_prior = getattr(t, "topic_word_prior_", None) or getattr(t, "topic_word_prior", None)
     if word_prior is not None:
-        attrs.append(_attr("topic_word_prior", f64=float(word_prior)))
+        attrs.append(builder.attr_float("topic_word_prior", word_prior))
     # transform() iterates with the estimator's own settings, not fixed ones.
     attrs.append(_attr("max_doc_update_iter", i=int(t.max_doc_update_iter)))
-    attrs.append(_attr("mean_change_tol", f64=float(t.mean_change_tol)))
+    attrs.append(builder.attr_float("mean_change_tol", t.mean_change_tol))
     attrs.append(_attr("digamma", s="scikit-learn"))     # its Cython psi
     out = builder.unique_name(f"{prefix}_lda")
     return _feature_node("LatentDirichletAllocation", input_name, out, attrs, builder,

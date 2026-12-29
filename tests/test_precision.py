@@ -61,7 +61,11 @@ def test_float32_pipeline_has_float32_constants_and_no_cast():
     pipe = make_pipeline(StandardScaler(), LogisticRegression(max_iter=2000)).fit(X32, y)
     m = to_omle(pipe, X=X32)
     assert m.inputs[0].type.dtype == F32
-    assert _constant_dtypes(m) == {F32}
+    # The scaler computes in float32 on every version. LogisticRegression keeps
+    # float32 from scikit-learn 1.9; before that it fits float64 coef_ even on
+    # float32 data and scores in float64, which the converter must follow.
+    lr = F32 if pipe[-1].coef_.dtype == np.float32 else F64
+    assert _constant_dtypes(m) == {F32, lr}
     assert _no_cast(m)
 
 
@@ -117,3 +121,57 @@ def test_without_a_sample_a_step_fitted_on_float32_is_float32():
     X, y = _data()
     est = LinearRegression().fit(X.astype(np.float32), y.astype(np.float32))
     assert _constant_dtypes(to_omle(est)) == {F32}
+
+
+def _float_attr_dtypes(m):
+    """Precision of the scalar floating-point attributes (f32 / f64)."""
+    out = set()
+    for n in m.nodes:
+        for a in n.attributes:
+            if a.f32 is not None:
+                out.add(F32)
+            if a.f64 is not None:
+                out.add(F64)
+    return out
+
+
+@pytest.mark.parametrize("name", ["MinMaxScaler", "Normalizer", "KernelPCA"])
+def test_float32_step_writes_float32_scalar_attributes(name):
+    """A FLOAT64 feature_range, zero_threshold or gamma would set the whole
+    node's precision to float64 on float32 data, and its output with it."""
+    from sklearn.decomposition import KernelPCA
+    from sklearn.preprocessing import MinMaxScaler, Normalizer
+    est = {"MinMaxScaler": MinMaxScaler((-3, 7)), "Normalizer": Normalizer(),
+           "KernelPCA": KernelPCA(2, kernel="poly")}[name]
+    X, _ = _data()
+    X32 = ((X - X.mean(0)) / X.std(0)).astype(np.float32)[:200]
+    est.fit(X32)
+    assert est.transform(X32).dtype == np.float32
+    m = to_omle(est, X=X32)
+    assert _float_attr_dtypes(m) == {F32}
+    assert _constant_dtypes(m) <= {F32}
+    assert _run_transform(m, X32).dtype == np.float32
+
+
+def _run_transform(m, X):
+    import tempfile
+    with tempfile.NamedTemporaryFile(suffix=".omle") as f:
+        omle.save(m, f.name)
+        res = omr.load(f.name).create_session().run(X)
+    return (list(res.values())[0] if isinstance(res, dict) else res).numpy()
+
+
+@pytest.mark.parametrize("kw, dropped", [({"with_mean": False}, "mean"),
+                                         ({"with_std": False}, "scale")])
+def test_standard_scaler_omits_the_step_it_skips(kw, dropped):
+    """with_mean=False still fits mean_, and with_std=False leaves scale_
+    None: neither may reach the node (the operator skips what is omitted)."""
+    from sklearn.preprocessing import StandardScaler
+    X, _ = _data()
+    for dt in (np.float32, np.float64):
+        Xd = X.astype(dt)
+        est = StandardScaler(**kw).fit(Xd)
+        m = to_omle(est, X=Xd)
+        (node,) = [n for n in m.nodes if n.op == "StandardScaler"]
+        assert dropped not in {a.name for a in node.attributes}
+        np.testing.assert_allclose(_run_transform(m, Xd), est.transform(Xd), rtol=1e-6)

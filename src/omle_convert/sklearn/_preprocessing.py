@@ -160,10 +160,15 @@ def _function_transformer(t, input_name: str, prefix: str, builder: Builder) -> 
 
 def _standard_scaler(t, input_name, prefix, builder):
     out = builder.unique_name(f"{prefix}_standard_scaler")
-    return _feature_node("StandardScaler", input_name, out, [
-        builder.tensor_attr("mean",  f"{prefix}_mean",  np.asarray(t.mean_)),
-        builder.tensor_attr("scale", f"{prefix}_scale", np.asarray(t.scale_)),
-    ], builder, output_type=out_type(t.n_features_in_))
+    # with_mean=False still fits mean_ (it is reported, not subtracted) and
+    # with_std=False leaves scale_ None: the operator omits what is skipped.
+    attrs = []
+    if t.with_mean and t.mean_ is not None:
+        attrs.append(builder.tensor_attr("mean", f"{prefix}_mean", np.asarray(t.mean_)))
+    if t.with_std and t.scale_ is not None:
+        attrs.append(builder.tensor_attr("scale", f"{prefix}_scale", np.asarray(t.scale_)))
+    return _feature_node("StandardScaler", input_name, out, attrs, builder,
+                         output_type=out_type(t.n_features_in_))
 
 
 def _minmax_scaler(t, input_name, prefix, builder):
@@ -173,8 +178,8 @@ def _minmax_scaler(t, input_name, prefix, builder):
         builder.tensor_attr("data_min", f"{prefix}_data_min", np.asarray(t.data_min_)),
         # Runtime interprets data_max as the per-feature scale (max - min), not the absolute maximum.
         builder.tensor_attr("data_max", f"{prefix}_data_max", np.asarray(t.data_range_)),
-        _attr("feature_range_min", f64=float(fr_min)),
-        _attr("feature_range_max", f64=float(fr_max)),
+        builder.attr_float("feature_range_min", fr_min),
+        builder.attr_float("feature_range_max", fr_max),
     ], builder, output_type=out_type(t.n_features_in_))
 
 
@@ -204,7 +209,9 @@ def _normalizer(t, input_name, prefix, builder):
     # (_handle_zeros_in_scale).
     return _feature_node("Normalizer", input_name, out, [
         _attr("norm", s=str(t.norm)),
-        _attr("zero_threshold", f64=SKLEARN_ZERO_NORM),
+        # scikit-learn's threshold is 10 eps of the norms' own dtype.
+        builder.attr_float("zero_threshold", 10 * np.finfo(
+            np.float32 if builder.precision == omle.DataType.FLOAT32 else np.float64).eps),
     ], builder, output_type=out_type(t.n_features_in_))
 
 
