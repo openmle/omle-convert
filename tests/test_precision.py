@@ -174,4 +174,9 @@ def test_standard_scaler_omits_the_step_it_skips(kw, dropped):
         m = to_omle(est, X=Xd)
         (node,) = [n for n in m.nodes if n.op == "StandardScaler"]
         assert dropped not in {a.name for a in node.attributes}
-        np.testing.assert_allclose(_run_transform(m, Xd), est.transform(Xd), rtol=1e-6)
+        # Scaled to each column: scikit-learn before 1.8 subtracts a float64
+        # mean_ from float32 data, a rounding away from float32 arithmetic
+        # where the result nearly cancels. A leaked step is off by the mean.
+        want = est.transform(Xd)
+        err = np.abs(_run_transform(m, Xd) - want) / np.abs(want).max(axis=0)
+        assert err.max() < 1e-6, err.max()
