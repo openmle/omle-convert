@@ -6075,7 +6075,11 @@ def test_nmf_verification_holds_the_exact_codes(dtype):
     want = np.asarray(dense.float64_data or dense.float32_data, np.float64)
     exact = _exact_codes(nmf, X)[:len(want) // 2].ravel()
     scale = np.abs(exact).max()
-    assert np.abs(want - exact).max() / scale < (1e-6 if dtype == np.float32 else 1e-9)
+    # The converter solves through the normal equations (a Cholesky factor of
+    # H H^T, cond ~1e9 here) and this reference on H^T itself, so the two
+    # agree to about cond(H H^T) * eps, not to the last digits: 1.04e-9 on
+    # Linux CI. Either is still 0.1 and more from scikit-learn's codes.
+    assert np.abs(want - exact).max() / scale < (1e-6 if dtype == np.float32 else 1e-7)
     assert np.abs(sk[:len(want) // 2].ravel() - exact).max() / scale > 0.1
 
 

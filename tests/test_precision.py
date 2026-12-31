@@ -61,10 +61,12 @@ def test_float32_pipeline_has_float32_constants_and_no_cast():
     pipe = make_pipeline(StandardScaler(), LogisticRegression(max_iter=2000)).fit(X32, y)
     m = to_omle(pipe, X=X32)
     assert m.inputs[0].type.dtype == F32
-    # The scaler computes in float32 on every version. LogisticRegression keeps
-    # float32 from scikit-learn 1.9; before that it fits float64 coef_ even on
-    # float32 data and scores in float64, which the converter must follow.
-    lr = F32 if pipe[-1].coef_.dtype == np.float32 else F64
+    # The scaler computes in float32 on every version. LogisticRegression
+    # scores float32 data in float32 from scikit-learn 1.9 and in float64
+    # before, which the converter must follow. What it scores in is the dtype
+    # of predict_proba, as the converter reads it: coef_ can be float32 while
+    # scoring is still float64 (scikit-learn 1.8 on CI's Python 3.11).
+    lr = F32 if pipe.predict_proba(X32).dtype == np.float32 else F64
     assert _constant_dtypes(m) == {F32, lr}
     assert _no_cast(m)
 
