@@ -200,7 +200,11 @@ class TestExportOmle:
         model = to_omle(LogisticRegression(max_iter=300).fit(X, y), X=X)
         out = tmp_path / "passthrough.omle"
         export_omle(model, str(out))
-        assert omle.to_proto_bytes(omle.load(str(out))) == omle.to_proto_bytes(model)
+        # Compared as messages, not bytes: protobuf does not fix the order of a
+        # map's entries on the wire, and some protobuf versions write a parsed
+        # model's metadata in another order than the one it was built in.
+        from omle.proto.convert import ir_to_proto
+        assert ir_to_proto(omle.load(str(out))) == ir_to_proto(model)
 
     def test_roundtrip_preserves_predictions_shape(self, tmp_path, binary_data):
         from sklearn.ensemble import RandomForestClassifier

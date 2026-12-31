@@ -1,6 +1,8 @@
 """Preprocessing transformer dispatcher."""
 from __future__ import annotations
 
+import re
+
 import omle
 
 from ._builder import Builder, out_type
@@ -193,6 +195,11 @@ def _merge_columns(cols: list, prefix: str, builder: Builder) -> str:
 
 def convert_transformer(transformer, input_name, prefix: str, builder: Builder) -> str:
     """Convert one fitted sklearn transformer to OMLE nodes. Returns output tensor name."""
+    with builder.source_step(transformer):
+        return _convert_transformer(transformer, input_name, prefix, builder)
+
+
+def _convert_transformer(transformer, input_name, prefix: str, builder: Builder) -> str:
     cls_name = type(transformer).__name__
 
     # Per-column mode: input_name is a list of named column tensors.
@@ -329,6 +336,16 @@ def _names_fit(output: omle.NodeOutput, names: list) -> bool:
     return True
 
 
+_PLACEHOLDER_TERM = re.compile(r"x\d+(\^\d+)?")
+
+
 def _placeholder_names(names: list) -> bool:
-    """Whether names are the x0, x1, … scikit-learn makes up for unnamed columns."""
-    return bool(names) and names == [f"x{i}" for i in range(len(names))]
+    """Whether names are the ones scikit-learn makes up for unnamed columns:
+    x0, x1, …, and terms built from them, as PolynomialFeatures writes them
+    ("x0 x1", "x0^2", "1" for the bias)."""
+    if not names:
+        return False
+    if names == [f"x{i}" for i in range(len(names))]:
+        return True
+    return any(n != "1" for n in names) and all(
+        n == "1" or all(_PLACEHOLDER_TERM.fullmatch(t) for t in n.split(" ")) for n in names)

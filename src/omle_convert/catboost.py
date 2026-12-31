@@ -69,6 +69,7 @@ from ._common import (
     name_outputs_after_target,
     numpy_input_dtype,
     propagate_field_names,
+    stamp_source,
     str_or_null,
 )
 
@@ -267,6 +268,7 @@ def from_catboost(
         tree_ensemble=ensemble,
     )
     nodes = encoder_nodes + [ensemble_node]
+    stamp_source(nodes, model)
     if multilabel:
         # CatBoost predicts a label when its probability exceeds 0.5 (raw
         # score > 0).

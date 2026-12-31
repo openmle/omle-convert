@@ -8,6 +8,7 @@ import numpy as np
 import omle
 
 from .._common import (
+    SourceStamps,
     _inline_threshold,
     make_function_imports,
     propagate_field_names,
@@ -17,7 +18,7 @@ if TYPE_CHECKING:
     from .._common import ConverterSchema
 
 
-class Builder:
+class Builder(SourceStamps):
     """Accumulates graph nodes and tensor entries, then assembles an OMLEModel."""
 
     def __init__(self) -> None:
@@ -39,6 +40,10 @@ class Builder:
         # Spark column → the labels its values index (a StringIndexer's), so
         # a one-hot encoding of it can name its columns <outputCol>_<label>.
         self.column_labels: dict = {}
+        # A matrix input the raw columns form (see _matrix_input_name): its
+        # name → the columns it holds, in order, for the stages that need a
+        # width or a name for each column.
+        self.matrix_inputs: dict = {}
 
     def unique_name(self, base: str) -> str:
         name, i = base, 0
@@ -107,6 +112,7 @@ class Builder:
         return name
 
     def add_node(self, node: omle.Node) -> None:
+        self.stamp(node)
         self.nodes.append(node)
 
     @staticmethod
@@ -214,8 +220,8 @@ class Builder:
         from .._common import (
             _namespace_version,
             attach_schema,
-            fold_input_imputers,
             make_metadata,
+            read_columns_by_field,
         )
         operator_imports = [
             omle.NamespaceImport(namespace=ns, version=_namespace_version(ns))
@@ -225,7 +231,9 @@ class Builder:
         inputs += [i for i in self.extra_inputs if all(j.name != i.name for j in inputs)]
         for node in self.nodes:
             _unrole_variadic_outputs(node)
-        return fold_input_imputers(propagate_field_names(attach_schema(omle.OMLEModel(
+        # A Spark Imputer stays a node: its outputCols are columns of its own,
+        # read by field.
+        return read_columns_by_field(propagate_field_names(attach_schema(omle.OMLEModel(
             metadata=make_metadata("spark", framework_version, model_name, version=version, timestamp=timestamp, copyright=copyright),
             operator_imports=operator_imports,
             function_imports=make_function_imports(self.nodes),

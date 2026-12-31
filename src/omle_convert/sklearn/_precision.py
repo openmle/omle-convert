@@ -60,7 +60,9 @@ def _run(est, X):
             break
     # KNN: its scores are counts or averages of float64 targets, and the
     # training data it stores is compared exactly either way; keep FLOAT64.
-    if getattr(est, "_fit_X", None) is not None:
+    # Not KNNImputer: on float32 data it computes and returns float32, which
+    # the operator's float32 rule follows.
+    if getattr(est, "_fit_X", None) is not None and type(est).__name__ != "KNNImputer":
         precision = F64
     return out, precision
 

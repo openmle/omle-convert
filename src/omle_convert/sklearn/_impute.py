@@ -1,6 +1,8 @@
 """sklearn.impute → OMLE: SimpleImputer, MissingIndicator, KNNImputer."""
 from __future__ import annotations
 
+import contextlib
+
 import numpy as np
 
 import omle
@@ -161,3 +163,54 @@ def _knn_imputer(t, input_name: str, prefix: str, builder: Builder) -> str:
     if empty.any() and not getattr(t, "keep_empty_features", False):
         out, width = _take(out, np.flatnonzero(~empty).tolist(), prefix, builder)
     return _with_indicator(t, raw, out, width, prefix, builder)
+
+
+def _knn_calc_impute(self, dist_pot_donors, n_neighbors, fit_X_col, mask_fit_X_col):
+    """scikit-learn's KNNImputer._calc_impute with the operator's donor order:
+    nearest first, ties by training-row index, NaN distances last, and the
+    weighted mean summed in that order, in the distances' dtype. (scikit-learn
+    selects with np.argpartition, whose choice among ties is numpy's.)"""
+    d = np.asarray(dist_pot_donors)
+    order = np.argsort(np.where(np.isnan(d), np.inf, d), axis=1, kind="stable")[:, :n_neighbors]
+    dd = np.take_along_axis(d, order, axis=1)
+    if self.weights == "distance":
+        with np.errstate(divide="ignore"):
+            w = (1.0 / dd).astype(d.dtype)
+        inf = np.isinf(w)
+        rows = inf.any(axis=1)
+        w[rows] = inf[rows]
+        w[np.isnan(w)] = 0
+    else:
+        w = np.ones_like(dd)
+        w[np.isnan(dd)] = 0
+    v = np.asarray(fit_X_col)[order]
+    num = np.zeros(len(d), dtype=d.dtype)
+    den = np.zeros(len(d), dtype=d.dtype)
+    for j in range(order.shape[1]):
+        num = num + w[:, j] * v[:, j]
+        den = den + w[:, j]
+    return num / den
+
+
+@contextlib.contextmanager
+def knn_imputer_references():
+    """Within this block KNNImputer picks its donors as the operator does
+    (see _knn_calc_impute), on scikit-learn's own distances. Where ties
+    straddle the n-th donor, as float32 cancellation makes common on large
+    values, scikit-learn's own choice is numpy's and no consumer reproduces
+    it: the verification case failed at load. Callable weights keep
+    scikit-learn's code. (A class-level patch, so not for concurrent
+    conversions.)"""
+    from sklearn.impute import KNNImputer
+    original = KNNImputer._calc_impute
+
+    def _calc_impute(self, dist_pot_donors, n_neighbors, fit_X_col, mask_fit_X_col):
+        if self.weights not in ("uniform", "distance"):
+            return original(self, dist_pot_donors, n_neighbors, fit_X_col, mask_fit_X_col)
+        return _knn_calc_impute(self, dist_pot_donors, n_neighbors, fit_X_col, mask_fit_X_col)
+
+    KNNImputer._calc_impute = _calc_impute
+    try:
+        yield
+    finally:
+        KNNImputer._calc_impute = original

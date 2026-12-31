@@ -733,7 +733,10 @@ def _impute_value(missing, cols, fills, outs, builder):
 
 
 def _tensor_width(builder, name) -> int:
-    """Columns of a tensor an earlier node produced, or -1 if not declared."""
+    """Columns of a tensor an earlier node produced, or of the matrix input,
+    or -1 if not declared."""
+    if name in builder.matrix_inputs:
+        return len(builder.matrix_inputs[name])
     for nd in builder.nodes:
         for o in nd.outputs:
             if o.name == name and o.type is not None and o.type.shape:
@@ -912,7 +915,7 @@ def _projection(input_name, output_name, components, builder, *, tensor_name,
             name=output_name, role=omle.OutputRole.TRANSFORMED_VALUE,
             field_names=field_names or [],
             type=omle.TensorType(dtype=omle.DataType.FLOAT64, shape=[-1, k]))],
-        linear=Linear(task_type=TaskType.TASK_TYPE_UNSPECIFIED,
+        linear=Linear(task_type=TaskType.TRANSFORM,
                       coefficients=builder.body_tensor_value(tensor_name, comp),
                       intercept=intercept),
     ))
@@ -2518,15 +2521,23 @@ _ALL_SUPPORTED = sorted({*_TRANSFORMER_LOADERS, *_ESTIMATOR_LOADERS, "VectorAsse
 
 # ── Single model / pipeline loaders ───────────────────────────────────────────
 
+def _stage_source(builder: Builder, meta: dict):
+    """Stamp the nodes a stage converts to with where they came from: its JVM
+    class (org.apache.spark.ml.feature.PCAModel) and uid (format 0.7,
+    Node.metadata omle.source.*)."""
+    return builder.source("spark", meta.get("class", ""), meta.get("uid", ""))
+
+
 def _load_model(path: str, input_name: str, builder: Builder) -> List[str]:
     meta = _read_metadata(path)
     cls  = _short_class(meta.get("class", ""))
-    if cls in _ESTIMATOR_LOADERS:
-        return _ESTIMATOR_LOADERS[cls](path, input_name, builder, meta)
-    if cls in _TRANSFORMER_LOADERS:
-        prefix = builder.unique_name(cls.lower()[:8])
-        out    = _TRANSFORMER_LOADERS[cls](path, input_name, prefix, builder, meta)
-        return [out]
+    with _stage_source(builder, meta):
+        if cls in _ESTIMATOR_LOADERS:
+            return _ESTIMATOR_LOADERS[cls](path, input_name, builder, meta)
+        if cls in _TRANSFORMER_LOADERS:
+            prefix = builder.unique_name(cls.lower()[:8])
+            out    = _TRANSFORMER_LOADERS[cls](path, input_name, prefix, builder, meta)
+            return [out]
     raise NotImplementedError(
         f"No-Spark loader not implemented for: '{cls}'. "
         f"Supported: {_ALL_SUPPORTED}"
@@ -2659,6 +2670,11 @@ def _assembled_fields(runs, raw_cols, builder):
     outs = {o.name: o for nd in builder.nodes for o in nd.outputs}
     width, names, named = 0, [], True
     for run_cols, tensor in runs:
+        if tensor in builder.matrix_inputs:
+            # The matrix input's columns, each named after its Spark column.
+            width += len(run_cols)
+            names += run_cols
+            continue
         o = outs.get(tensor)
         shape = o.type.shape if o is not None and o.type is not None else None
         if shape and len(shape) >= 2:
@@ -2682,6 +2698,7 @@ def _load_pipeline(
     path: str,
     feature_cols: List[str],
     builder: Builder,
+    matrix_input: Optional[str] = None,
 ) -> List[str]:
     stages_dir = os.path.join(path, "stages")
     stage_dirs = _pipeline_stage_dirs(path)
@@ -2691,121 +2708,131 @@ def _load_pipeline(
             "Is this a PipelineModel save directory?"
         )
 
-    # All feature_cols are raw pipeline inputs; each maps to itself as a tensor name.
-    col_to_tensor = ColumnMap(builder, {col: col for col in feature_cols})
-    current = feature_cols[0] if feature_cols else "features"
+    if matrix_input:
+        # The raw columns are the columns of one matrix input, in order: a stage
+        # reading them all reads it, one reading a column alone reads its field.
+        col_to_tensor = ColumnMap(builder)
+        col_to_tensor.add_columns(list(feature_cols), matrix_input)
+        builder.matrix_inputs[matrix_input] = list(feature_cols)
+        builder._used_names.add(matrix_input)
+        current = matrix_input
+    else:
+        # All feature_cols are raw pipeline inputs; each maps to itself as a tensor name.
+        col_to_tensor = ColumnMap(builder, {col: col for col in feature_cols})
+        current = feature_cols[0] if feature_cols else "features"
 
     for idx, stage_path in enumerate(stage_dirs):
         stage_meta = _read_metadata(stage_path)
         cls        = _short_class(stage_meta.get("class", ""))
         pm         = stage_meta.get("paramMap", {})
         prefix     = builder.unique_name(f"s{idx}_{cls[:8].lower()}")
+        with _stage_source(builder, stage_meta):
 
-        if cls == "VectorAssembler":
-            input_cols = pm.get("inputCols", [])
-            output_col = pm.get("outputCol", "features")
-            # A multi-column stage's columns, in its order, are read as its one
-            # tensor; anything else column by column.
-            runs = col_to_tensor.runs(input_cols)
-            input_tensors = [t for _, t in runs]
-            width, names = _assembled_fields(runs, feature_cols, builder)
-            unique = list(dict.fromkeys(input_tensors))
-            if len(unique) == 1:
-                # Every input is one tensor (a multi-column Imputer's, say):
-                # nothing to concatenate.
-                out = unique[0]
+            if cls == "VectorAssembler":
+                input_cols = pm.get("inputCols", [])
+                output_col = pm.get("outputCol", "features")
+                # A multi-column stage's columns, in its order, are read as its one
+                # tensor; anything else column by column.
+                runs = col_to_tensor.runs(input_cols)
+                input_tensors = [t for _, t in runs]
+                width, names = _assembled_fields(runs, feature_cols, builder)
+                unique = list(dict.fromkeys(input_tensors))
+                if len(unique) == 1:
+                    # Every input is one tensor (a multi-column Imputer's, say):
+                    # nothing to concatenate.
+                    out = unique[0]
+                else:
+                    out = _load_vector_assembler(input_tensors, prefix, builder)
+                    # snake_case node name, outputCol tensor name, the assembled
+                    # width, and a name for each of its columns.
+                    last = builder.nodes[-1]
+                    last.name = builder.unique_name(_cls_to_snake(cls))
+                    for o in last.outputs:
+                        if o.name == out:
+                            o.field_names = names
+                            o.type = omle.TensorType(
+                                dtype=omle.DataType.FLOAT64,
+                                shape=[-1, width] if width > 0 else [-1, -1],
+                            )
+                            if output_col != out:
+                                o.name = output_col
+                                builder._used_names.add(output_col)
+                                out = output_col
+                col_to_tensor[output_col] = out
+                current = out
+            elif cls == "SQLTransformer":
+                stmt = pm.get("statement", "")
+                if not stmt:
+                    raise ValueError(f"SQLTransformer at stage {idx} has no 'statement' in paramMap")
+                # Reading col_to_tensor makes a TakeSlots for each slot column the
+                # statement uses; the rest stay slots of their tensors.
+                mapped = ColumnMap(builder, apply_sql_transformer(stmt, col_to_tensor, prefix,
+                                                                 builder))
+                mapped.carry_slots(col_to_tensor)
+                col_to_tensor = mapped
+                # After SQL transform, 'current' is the last known column (unchanged for SELECT *)
+            elif cls in _MULTI_COLUMN_STAGES and len(pm.get("inputCols") or []) > 1:
+                # Several columns, one node, one [n, width] output (see ColumnMap).
+                current = _MULTI_COLUMN_STAGES[cls](stage_path, stage_meta, col_to_tensor,
+                                                    prefix, builder)
+            elif cls == "FeatureHasher":
+                in_cols = pm.get("inputCols", [])
+                out_col = pm.get("outputCol") or builder.unique_name(f"{prefix}_out")
+                out = _feature_hasher(stage_meta, [col_to_tensor.get(c, c) for c in in_cols],
+                                      in_cols, builder.unique_name(out_col), builder)
+                col_to_tensor[out_col] = out
+                current = out
+            elif cls == "Interaction":
+                in_cols = pm.get("inputCols", [])
+                out_col = pm.get("outputCol") or builder.unique_name(f"{prefix}_out")
+                out = _interaction([col_to_tensor.get(c, c) for c in in_cols],
+                                   builder.unique_name(out_col), prefix, builder)
+                col_to_tensor[out_col] = out
+                current = out
+            elif cls == "VectorSizeHint":
+                # Declares a vector column's size for downstream stages; it adds no
+                # column and changes no values.
+                continue
+            elif cls in _TRANSFORMER_LOADERS:
+                if cls in ("LocalLDAModel", "DistributedLDAModel"):
+                    in_col     = _spark_param(stage_meta, "featuresCol", "features")
+                    output_col = _spark_param(stage_meta, "topicDistributionCol", "topicDistribution")
+                elif cls == "FPGrowthModel":
+                    in_col     = _spark_param(stage_meta, "itemsCol", "items")
+                    output_col = _spark_param(stage_meta, "predictionCol", "prediction")
+                else:
+                    in_col     = pm.get("inputCol") or (pm.get("inputCols") or [current])[0]
+                    output_col = pm.get("outputCol") or (pm.get("outputCols") or [in_col])[0]
+                in_tensor  = col_to_tensor.get(in_col, current)
+                out        = _TRANSFORMER_LOADERS[cls](stage_path, in_tensor, prefix, builder, stage_meta)
+                col_to_tensor[output_col] = out
+                current = out
+                if cls == "StringIndexerModel":
+                    builder.nominal_sizes[out] = _string_indexer_sizes(stage_path, stage_meta)[0]
+            elif cls in _ESTIMATOR_LOADERS:
+                if cls == "ALSModel":
+                    ucol = _spark_param(stage_meta, "userCol", "user")
+                    icol = _spark_param(stage_meta, "itemCol", "item")
+                    in_tensor = (col_to_tensor.get(ucol, ucol), col_to_tensor.get(icol, icol))
+                else:
+                    feat_col  = pm.get("featuresCol", "features")
+                    in_tensor = col_to_tensor.get(feat_col, current)
+                est_outs  = _ESTIMATOR_LOADERS[cls](stage_path, in_tensor, builder, stage_meta)
+                # Name the outputs after Spark's columns now, so stages after the
+                # estimator can find "prediction" by name, and remember the node:
+                # those stages add nodes after it.
+                builder.estimator_node = builder.nodes[-1]
+                _rename_ml_outputs(builder, {**stage_meta.get("defaultParamMap", {}), **pm})
+                for o in builder.estimator_node.outputs:
+                    col_to_tensor[o.name] = o.name
+                post = stage_dirs[idx + 1:]
+                _load_post_estimator_stages(post, col_to_tensor, builder)
+                return [o.name for o in builder.estimator_node.outputs] if est_outs else est_outs
             else:
-                out = _load_vector_assembler(input_tensors, prefix, builder)
-                # snake_case node name, outputCol tensor name, the assembled
-                # width, and a name for each of its columns.
-                last = builder.nodes[-1]
-                last.name = builder.unique_name(_cls_to_snake(cls))
-                for o in last.outputs:
-                    if o.name == out:
-                        o.field_names = names
-                        o.type = omle.TensorType(
-                            dtype=omle.DataType.FLOAT64,
-                            shape=[-1, width] if width > 0 else [-1, -1],
-                        )
-                        if output_col != out:
-                            o.name = output_col
-                            builder._used_names.add(output_col)
-                            out = output_col
-            col_to_tensor[output_col] = out
-            current = out
-        elif cls == "SQLTransformer":
-            stmt = pm.get("statement", "")
-            if not stmt:
-                raise ValueError(f"SQLTransformer at stage {idx} has no 'statement' in paramMap")
-            # Reading col_to_tensor makes a TakeSlots for each slot column the
-            # statement uses; the rest stay slots of their tensors.
-            mapped = ColumnMap(builder, apply_sql_transformer(stmt, col_to_tensor, prefix,
-                                                             builder))
-            mapped.carry_slots(col_to_tensor)
-            col_to_tensor = mapped
-            # After SQL transform, 'current' is the last known column (unchanged for SELECT *)
-        elif cls in _MULTI_COLUMN_STAGES and len(pm.get("inputCols") or []) > 1:
-            # Several columns, one node, one [n, width] output (see ColumnMap).
-            current = _MULTI_COLUMN_STAGES[cls](stage_path, stage_meta, col_to_tensor,
-                                                prefix, builder)
-        elif cls == "FeatureHasher":
-            in_cols = pm.get("inputCols", [])
-            out_col = pm.get("outputCol") or builder.unique_name(f"{prefix}_out")
-            out = _feature_hasher(stage_meta, [col_to_tensor.get(c, c) for c in in_cols],
-                                  in_cols, builder.unique_name(out_col), builder)
-            col_to_tensor[out_col] = out
-            current = out
-        elif cls == "Interaction":
-            in_cols = pm.get("inputCols", [])
-            out_col = pm.get("outputCol") or builder.unique_name(f"{prefix}_out")
-            out = _interaction([col_to_tensor.get(c, c) for c in in_cols],
-                               builder.unique_name(out_col), prefix, builder)
-            col_to_tensor[out_col] = out
-            current = out
-        elif cls == "VectorSizeHint":
-            # Declares a vector column's size for downstream stages; it adds no
-            # column and changes no values.
-            continue
-        elif cls in _TRANSFORMER_LOADERS:
-            if cls in ("LocalLDAModel", "DistributedLDAModel"):
-                in_col     = _spark_param(stage_meta, "featuresCol", "features")
-                output_col = _spark_param(stage_meta, "topicDistributionCol", "topicDistribution")
-            elif cls == "FPGrowthModel":
-                in_col     = _spark_param(stage_meta, "itemsCol", "items")
-                output_col = _spark_param(stage_meta, "predictionCol", "prediction")
-            else:
-                in_col     = pm.get("inputCol") or (pm.get("inputCols") or [current])[0]
-                output_col = pm.get("outputCol") or (pm.get("outputCols") or [in_col])[0]
-            in_tensor  = col_to_tensor.get(in_col, current)
-            out        = _TRANSFORMER_LOADERS[cls](stage_path, in_tensor, prefix, builder, stage_meta)
-            col_to_tensor[output_col] = out
-            current = out
-            if cls == "StringIndexerModel":
-                builder.nominal_sizes[out] = _string_indexer_sizes(stage_path, stage_meta)[0]
-        elif cls in _ESTIMATOR_LOADERS:
-            if cls == "ALSModel":
-                ucol = _spark_param(stage_meta, "userCol", "user")
-                icol = _spark_param(stage_meta, "itemCol", "item")
-                in_tensor = (col_to_tensor.get(ucol, ucol), col_to_tensor.get(icol, icol))
-            else:
-                feat_col  = pm.get("featuresCol", "features")
-                in_tensor = col_to_tensor.get(feat_col, current)
-            est_outs  = _ESTIMATOR_LOADERS[cls](stage_path, in_tensor, builder, stage_meta)
-            # Name the outputs after Spark's columns now, so stages after the
-            # estimator can find "prediction" by name, and remember the node:
-            # those stages add nodes after it.
-            builder.estimator_node = builder.nodes[-1]
-            _rename_ml_outputs(builder, {**stage_meta.get("defaultParamMap", {}), **pm})
-            for o in builder.estimator_node.outputs:
-                col_to_tensor[o.name] = o.name
-            post = stage_dirs[idx + 1:]
-            _load_post_estimator_stages(post, col_to_tensor, builder)
-            return [o.name for o in builder.estimator_node.outputs] if est_outs else est_outs
-        else:
-            raise NotImplementedError(
-                f"No-Spark loader not implemented for stage '{cls}' "
-                f"(stage directory: {stage_path}). Supported: {_ALL_SUPPORTED}"
-            )
+                raise NotImplementedError(
+                    f"No-Spark loader not implemented for stage '{cls}' "
+                    f"(stage directory: {stage_path}). Supported: {_ALL_SUPPORTED}"
+                )
 
     return [current]
 
@@ -2876,23 +2903,24 @@ def _load_post_estimator_stages(stage_dirs, col_to_tensor, builder) -> None:
     for stage_path in stage_dirs:
         meta = _read_metadata(stage_path)
         cls  = _short_class(meta.get("class", ""))
-        if cls == "IndexToString":
-            in_col = _spark_param(meta, "inputCol")
-            out    = _spark_param(meta, "outputCol") or builder.unique_name("label")
-            labels = _spark_param(meta, "labels") or []
-            if not labels:
+        with _stage_source(builder, meta):
+            if cls == "IndexToString":
+                in_col = _spark_param(meta, "inputCol")
+                out    = _spark_param(meta, "outputCol") or builder.unique_name("label")
+                labels = _spark_param(meta, "labels") or []
+                if not labels:
+                    warnings.warn(
+                        "IndexToString after the estimator has no labels parameter "
+                        "(it would read them from the input column's metadata, which a "
+                        "saved model does not keep); not converted.", stacklevel=3)
+                    continue
+                col_to_tensor[out] = _index_to_string(col_to_tensor.get(in_col, in_col),
+                                                      builder.unique_name(out), labels, builder)
+            else:
                 warnings.warn(
-                    "IndexToString after the estimator has no labels parameter "
-                    "(it would read them from the input column's metadata, which a "
-                    "saved model does not keep); not converted.", stacklevel=3)
-                continue
-            col_to_tensor[out] = _index_to_string(col_to_tensor.get(in_col, in_col),
-                                                  builder.unique_name(out), labels, builder)
-        else:
-            warnings.warn(
-                f"Pipeline stage {cls!r} after the estimator is not converted: its "
-                "output column is missing from the model (the estimator's own "
-                "outputs are unaffected).", stacklevel=3)
+                    f"Pipeline stage {cls!r} after the estimator is not converted: its "
+                    "output column is missing from the model (the estimator's own "
+                    "outputs are unaffected).", stacklevel=3)
 
 
 # ── Helpers ────────────────────────────────────────────────────────────────────
@@ -3078,6 +3106,43 @@ def _is_transformer_only(builder: Builder) -> bool:
 
 # ── Public API ─────────────────────────────────────────────────────────────────
 
+# Spark SQL numeric types (DataType.simpleString()), whose columns may form one
+# matrix input when they all have the same one.
+_NUMERIC_SQL_TYPE = _re.compile(r"^(tinyint|smallint|int|bigint|float|double|decimal\(\d+,\d+\))$")
+
+
+def _matrix_input_name(feature_cols, raw_inputs, column_types, scalar, numeric, own=()):
+    """The name of the one matrix input the raw columns form, or None.
+
+    The raw columns form one [N, n] input, X, whose features name them, when
+    there are at least two, every raw input of the pipeline is one of them,
+    each is a numeric scalar column (no strings, no vectors), and they all have
+    the same Spark SQL type (column_types, from the DataFrame). Otherwise each
+    column stays an input of its own: when the types are unknown (a saved
+    pipeline alone does not record them), and when a column is read by a stage
+    that is not given features (own): a FeatureHasher, which takes strings and
+    booleans too, or ALS, whose user and item columns are ids.
+    """
+    if column_types is None:
+        return None
+    if len(feature_cols) < 2 or set(raw_inputs) != set(feature_cols):
+        return None
+    if any(c in own for c in feature_cols):
+        return None
+    if any(raw_inputs[c] != (numeric, scalar) for c in feature_cols):
+        return None
+    types = {column_types.get(c) for c in feature_cols}
+    if len(types) != 1:
+        return None
+    (t,) = types
+    if t is None or not _NUMERIC_SQL_TYPE.match(t):
+        return None
+    name = "X"
+    while name in raw_inputs:
+        name = f"_{name}"
+    return name
+
+
 def from_saved_pipeline(
     spark_save_path: str,
     feature_names: Optional[List[str]] = None,
@@ -3087,6 +3152,7 @@ def from_saved_pipeline(
     model_name: str = "",
     model_version: str = "",
     copyright: str = "",
+    column_types: Optional[dict] = None,
 ) -> omle.OMLEModel:
     """Load and convert a saved PipelineModel without a Spark/JVM dependency.
 
@@ -3115,6 +3181,12 @@ def from_saved_pipeline(
         ``ModelMetadata.version``.
     copyright:
         Copyright notice stored in ``ModelMetadata.copyright``.
+    column_types:
+        Each DataFrame column's Spark SQL type (``DataType.simpleString()``),
+        when known (from_spark_live). Numeric scalar columns that all have the
+        same type are one matrix input, ``X``, whose features name them;
+        columns of different types are inputs of their own, as every column is
+        without it.
     """
     feature_cols  = list(feature_names) if feature_names else []
     meta          = _read_metadata(spark_save_path)
@@ -3133,11 +3205,15 @@ def from_saved_pipeline(
     _VECTOR = "vector"
     raw_inputs: "dict[str, tuple]" = {}  # col → (dtype, kind)
     produced:   "set[str]" = set()
+    own_input:  "set[str]" = set()       # columns read by a FeatureHasher or ALS
 
     for sd in stage_dirs:
         sm = _read_metadata(sd)
         sc = _short_class(sm.get("class", ""))
         sp = {**sm.get("defaultParamMap", {}), **sm.get("paramMap", {})}
+
+        if sc == "FeatureHasher":
+            own_input.update(sp.get("inputCols", []))
 
         # Single inputCol — kind depends on the stage class
         if sp.get("inputCol"):
@@ -3163,6 +3239,7 @@ def from_saved_pipeline(
         if sc == "ALSModel":
             for key, default in (("userCol", "user"), ("itemCol", "item")):
                 col = sp.get(key, default)
+                own_input.add(col)
                 if col not in produced and col not in raw_inputs:
                     raw_inputs[col] = (omle.DataType.FLOAT64, _SCALAR)
 
@@ -3218,10 +3295,21 @@ def from_saved_pipeline(
     # The primary vector-input column name (used when feature_cols is empty)
     single_vector_col = vector_inputs[0][0] if vector_inputs and not scalar_inputs else "features"
 
+    # Numeric columns of one type form one matrix input whose features name them.
+    matrix_input = _matrix_input_name(feature_cols, raw_inputs, column_types,
+                                      _SCALAR, omle.DataType.FLOAT64, own_input)
+
     # Build InputSpecs:
     #   scalar cols  → per-column, shape [-1]
     #   single vector → one 2-D InputSpec named after the actual Spark column
     def _build_inputs() -> List[omle.InputSpec]:
+        if matrix_input:
+            # Spark reads every numeric column as a double (VectorAssembler).
+            return [omle.InputSpec(
+                name=matrix_input,
+                type=omle.TensorType(dtype=omle.DataType.FLOAT64,
+                                     shape=[-1, len(feature_cols)]),
+            )]
         if feature_cols:
             # Per-column scalar inputs
             specs = []
@@ -3276,7 +3364,13 @@ def from_saved_pipeline(
     # Pass ALL raw inputs to _load_pipeline so it can wire scalar AND vector columns.
     all_input_cols = feature_cols if feature_cols else ([single_vector_col] if single_vector_col != "X" else [])
     builder = Builder()
-    _load_pipeline(spark_save_path, all_input_cols, builder)
+    _load_pipeline(spark_save_path, all_input_cols, builder, matrix_input=matrix_input)
+    if matrix_input and builder.extra_inputs:
+        # A stage reads a column besides the features (a GLM's offsetCol): the
+        # model would have two inputs, and the columns stay inputs of their own.
+        matrix_input = None
+        builder = Builder()
+        _load_pipeline(spark_save_path, all_input_cols, builder)
     _rename_ml_outputs(builder, last_est_pm)
 
     # For transformer-only pipelines (e.g. SQLTransformer) where no inputCol/
@@ -3325,7 +3419,14 @@ def from_saved_pipeline(
         else (list(range(builder.n_classes)) if builder.n_classes > 0 else None)
     )
     # per_feature_inputs=True only for multi-scalar-column pipelines (assembled by VectorAssembler)
-    if _is_transformer_only(builder):
+    if matrix_input:
+        # The features name the matrix's columns, which is what binds them to
+        # the DataFrame's columns (omle-spark), so even a transformer has them.
+        schema = make_model_schema(feature_cols, task, effective_target, effective_labels,
+                                   feature_dtype=omle.DataType.FLOAT64,
+                                   no_targets=_is_transformer_only(builder))
+        schema.sources = [matrix_input] * len(schema.sources)
+    elif _is_transformer_only(builder):
         schema = None
     else:
         schema = make_model_schema(feature_cols, task, effective_target, effective_labels,

@@ -84,6 +84,10 @@ against hashes CatBoost itself reports for every length class.
 | `Borders`, `Buckets`, `Counter` | Yes — the CTR types CatBoost implements on CPU |
 | `FeatureFreq`, `FloatTargetMeanValue`, other GPU-only types | No: `NotImplementedError` |
 
+## Where each node came from
+
+Every node, the categorical encoders included, records the model in `Node.metadata` (format 0.7): `omle.source.framework` = `catboost`, `omle.source.class` = its class (`catboost.core.CatBoostClassifier`).
+
 ## Not supported
 
 | Feature | Reason |

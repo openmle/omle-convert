@@ -699,6 +699,39 @@ def precision_runtime():
         pytest.skip("needs omle-runtime 0.5.4 (full-width constants, model precision)")
 
 
+def _runtime_solves_nmf_exactly() -> bool:
+    """omle-runtime 0.7.0 solves NMF's least-squares problem exactly; earlier
+    releases stopped coordinate descent after 1e5 sweeps, far from the
+    minimum when the components are nearly parallel. Probed, like the above."""
+    import numpy as np
+    pytest.importorskip("omle_runtime")
+    pytest.importorskip("sklearn")
+    from sklearn.decomposition import NMF
+    d = 1.0 / 4096
+    nmf = NMF(2, init="custom", max_iter=1).fit(
+        np.ones((2, 3)), W=np.ones((2, 2)), H=np.ones((2, 3)))
+    nmf.components_ = np.array([[1.0, 1.0, 1.0], [1.0, 1 + d, 1.0]])
+    x = np.array([[5.0, 5 + 3 * d, 5.0]])
+    try:
+        import omle_runtime as omr
+
+        from omle.proto.convert import ir_to_proto
+        from omle_convert import from_sklearn
+        res = omr.load_bytes(ir_to_proto(from_sklearn(nmf)).SerializeToString()) \
+            .create_session().run(x)
+        got = np.asarray((list(res.values())[0] if isinstance(res, dict) else res).numpy(),
+                         float).ravel()
+    except Exception:
+        return False
+    return bool(np.max(np.abs(got - [2.0, 3.0])) < 1e-6)
+
+
+@pytest.fixture
+def nmf_exact_runtime():
+    """Skip unless omle-runtime 0.7.0: NMF solved exactly."""
+    if not _runtime_solves_nmf_exactly():
+        pytest.skip("needs omle-runtime 0.7.0 (NMF solved exactly)")
+
 
 _RUNTIME_0_2 = None
 

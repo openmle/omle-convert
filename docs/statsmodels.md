@@ -58,6 +58,10 @@ m.predict(new_df[["region", "age", "vehicle_group", "exposure"]])
 
 **Offset and exposure.** A GLM, Poisson or Logit fitted with an `offset` or `exposure` takes it as an input named `offset` or `exposure`, and the linear predictor adds `offset + log(exposure)`. statsmodels' own `predict` on new data uses offset 0 and exposure 1 unless they are passed; `offset_inputs=False` converts that behaviour, with no such inputs.
 
+## Where each node came from
+
+Every node, the formula's terms included, records the fitted model in `Node.metadata` (format 0.7): `omle.source.framework` = `statsmodels`, `omle.source.class` = the model's class, not its results wrapper's (`statsmodels.regression.linear_model.OLS`).
+
 ## Where the converted model differs
 
 | Case | statsmodels | OMLE |

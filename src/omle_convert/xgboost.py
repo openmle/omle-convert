@@ -43,6 +43,8 @@ from ._common import (
     _ct_stub_df,
     _extract_pipeline_steps,
     attach_schema,
+    declare_source_frameworks,
+    framework_versions,
     make_auxiliary_data,
     make_body_tensor_value,
     make_feature_index,
@@ -58,7 +60,9 @@ from ._common import (
     make_output_specs,
     name_outputs_after_target,
     numpy_input_dtype,
+    pipeline_step_name,
     propagate_field_names,
+    stamp_source,
 )
 
 # ── Public API ────────────────────────────────────────────────────────────────
@@ -203,7 +207,8 @@ def from_xgboost(
                 converted.metadata.source_frameworks[:] = [
                     omle.SourceFramework(name="xgboost", version=_xgb_version())
                 ]
-                return converted
+                # Its steps' other packages (a scikit-learn scaler before it).
+                return declare_source_frameworks(converted, framework_versions())
     except ImportError:
         pass
 
@@ -244,6 +249,11 @@ def from_xgboost(
         outputs=make_node_outputs(task, n_classes),
         tree_ensemble=ensemble,
     )
+    if ct is not None:
+        stamp_source(label_encode_nodes, ct, pipeline_step_name(model, ct))
+    # Without a ColumnTransformer the label encoders are the booster's own
+    # categorical encoding: the estimator's.
+    stamp_source([*label_encode_nodes, ensemble_node], tree_model, pipeline_step_name(model, tree_model))
     nodes = label_encode_nodes + [ensemble_node]
 
     metadata = make_metadata("xgboost", xgb_version, model_name, version=model_version, copyright=copyright)
@@ -676,6 +686,29 @@ def _prepare_X_arr(X) -> "np.ndarray":
     return arr if arr.ndim == 2 else arr[np.newaxis, :]
 
 
+def _booster_dmatrix(booster, X, X_arr: "np.ndarray"):
+    """*X* as a bare Booster predicts on it.
+
+    A Booster trained on a DataFrame keeps its feature names (and types) and
+    refuses data without them, so a plain array of X's values failed
+    ("data did not contain feature names"). A DataFrame goes in as it is, in
+    the Booster's feature order, with its categorical columns (which X_arr,
+    numeric columns only, drops); an array gets the Booster's names.
+    """
+    import xgboost as xgb
+    names = booster.feature_names
+    try:
+        import pandas as pd
+        if isinstance(X, pd.DataFrame):
+            frame = X[list(names)] if names and set(names) <= set(X.columns) else X
+            return xgb.DMatrix(frame, enable_categorical=True)
+    except ImportError:
+        pass
+    if names and len(names) == X_arr.shape[1]:
+        return xgb.DMatrix(X_arr, feature_names=list(names), feature_types=booster.feature_types)
+    return xgb.DMatrix(X_arr)
+
+
 def _get_xgb_outputs(
     model,
     booster,
@@ -695,7 +728,7 @@ def _get_xgb_outputs(
         if hasattr(model, "predict") and not isinstance(model, xgb.Booster):
             pred = np.asarray(model.predict(X), dtype=np.float32)
         else:
-            pred = booster.predict(xgb.DMatrix(X_arr)).astype(np.float32)
+            pred = booster.predict(_booster_dmatrix(booster, X, X_arr)).astype(np.float32)
         return {"y_pred": pred}
 
     if hasattr(model, "predict_proba"):
@@ -711,7 +744,7 @@ def _get_xgb_outputs(
         }
 
     # Bare Booster
-    proba = booster.predict(xgb.DMatrix(X_arr)).astype(np.float32)
+    proba = booster.predict(_booster_dmatrix(booster, X, X_arr)).astype(np.float32)
     if task == TaskType.BINARY:
         return {
             "y_pred": (proba >= 0.5).astype(np.float32),

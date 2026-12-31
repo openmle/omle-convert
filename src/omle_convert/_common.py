@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re as _re
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from typing import Optional, Union
 
@@ -523,6 +524,111 @@ def _df_uniform_dtype(df) -> Optional[omle.DataType]:
 def make_feature_index(feature_names: list[str]) -> dict[str, int]:
     """Map feature name → 0-based column index."""
     return {name: i for i, name in enumerate(feature_names)}
+
+
+# ── source provenance (format 0.7: Node.metadata "omle.source.*") ─────────
+
+SOURCE_FRAMEWORK, SOURCE_CLASS, SOURCE_STEP = (
+    "omle.source.framework", "omle.source.class", "omle.source.step")
+
+
+def public_class(obj) -> str:
+    """*obj*'s class by its public path: sklearn.decomposition.PCA, not
+    sklearn.decomposition._pca.PCA (the private submodules are dropped)."""
+    cls = type(obj)
+    parts = []
+    for part in cls.__module__.split("."):
+        if part.startswith("_"):
+            break
+        parts.append(part)
+    return ".".join([*parts, cls.__qualname__])
+
+
+class SourceStamps:
+    """A builder mixin: the source steps being converted, innermost last.
+    add_node calls stamp() on every node, which records the innermost step
+    as the node's omle.source.* entries. A step converted to several nodes
+    gives each of them its entries; a node added outside every step (a Cast
+    between steps) gets none."""
+
+    _sources: "list[tuple[str, str, str]]"
+
+    @contextmanager
+    def source(self, framework: str, cls: str, step: str = ""):
+        stack = self.__dict__.setdefault("_sources", [])
+        stack.append((framework, cls, step))
+        try:
+            yield
+        finally:
+            stack.pop()
+
+    def stamp(self, node: omle.Node) -> None:
+        stack = self.__dict__.get("_sources")
+        if not stack:
+            return
+        for key, value in zip((SOURCE_FRAMEWORK, SOURCE_CLASS, SOURCE_STEP), stack[-1], strict=True):
+            if value:
+                node.metadata.setdefault(key, value)
+
+
+def stamp_source(nodes, obj, step: str = "") -> None:
+    """Record fitted *obj* as the source step of *nodes* (composites' internal
+    ones too) that have none yet: its package as omle.source.framework, its
+    class by its public path, *step* (its name in a pipeline) if any. For a
+    converter that converts one model, or a pipeline it reads in parts."""
+    cls = public_class(obj)
+    entries = {SOURCE_FRAMEWORK: cls.split(".", 1)[0], SOURCE_CLASS: cls, SOURCE_STEP: step}
+    stack = list(nodes)
+    while stack:
+        node = stack.pop()
+        for key, value in entries.items():
+            if value:
+                node.metadata.setdefault(key, value)
+        if node.composite is not None:
+            stack.extend(node.composite.nodes)
+
+
+def pipeline_step_name(model, step) -> str:
+    """*step*'s name in Pipeline *model*, or "" (not a Pipeline, or not in it)."""
+    for name, s in getattr(model, "steps", None) or []:
+        if s is step:
+            return name
+    return ""
+
+
+def framework_versions() -> dict[str, str]:
+    """Installed versions of the packages a pipeline's steps may come from,
+    by the name their nodes' omle.source.framework gives."""
+    from importlib.metadata import PackageNotFoundError, version
+    out = {}
+    for name, dist in (("sklearn", "scikit-learn"), ("xgboost", "xgboost"), ("lightgbm", "lightgbm"),
+                       ("catboost", "catboost"), ("category_encoders", "category_encoders")):
+        try:
+            out[name] = version(dist)
+        except PackageNotFoundError:
+            pass
+    return out
+
+
+def declare_source_frameworks(model: omle.OMLEModel, versions: "dict[str, str] | None" = None) -> omle.OMLEModel:
+    """Add to metadata.source_frameworks each framework a node's
+    omle.source.framework names but the list lacks (rule 19.6), as a
+    category_encoders step in a scikit-learn pipeline does."""
+    have = {f.name for f in model.metadata.source_frameworks}
+
+    def walk(nodes):
+        for node in nodes:
+            yield node
+            if node.composite is not None:
+                yield from walk(node.composite.nodes)
+
+    for node in walk(model.nodes):
+        name = node.metadata.get(SOURCE_FRAMEWORK)
+        if name and name not in have:
+            have.add(name)
+            model.metadata.source_frameworks.append(omle.SourceFramework(
+                name=name, version=(versions or {}).get(name, "")))
+    return model
 
 
 def make_metadata(
@@ -1404,6 +1510,37 @@ def _ref(inp) -> tuple[str, str]:
     return (name.value, name.field) if hasattr(name, "value") else (str(name), "")
 
 
+def _poly_powers(node: omle.Node, model: omle.OMLEModel) -> "Optional[list[list[int]]]":
+    """A PolynomialFeatures node's powers, one row of exponents per output
+    column, or None when it does not carry them."""
+    a = next((a for a in node.attributes if a.name == "powers"), None)
+    if a is None:
+        return None
+    t = a.tensor
+    if t is None and a.tensor_ref is not None:
+        e = next((e for e in model.tensor_entries if e.id == a.tensor_ref.id), None)
+        t = e.dense if e is not None else None
+    if t is None or t.type is None or len(t.type.shape) != 2:
+        return None
+    rows, cols = t.type.shape
+    data = list(t.int64_data or t.int32_data or [])
+    if rows <= 0 or cols <= 0 or len(data) != rows * cols:
+        return None
+    return [data[r * cols:(r + 1) * cols] for r in range(rows)]
+
+
+def _poly_term_names(names: list[str], powers: "list[list[int]]") -> "Optional[list[str]]":
+    """PolynomialFeatures' column names, as scikit-learn writes them:
+    "a", "a^2", "a b", and "1" for the bias."""
+    if any(len(row) != len(names) for row in powers):
+        return None
+    out = []
+    for row in powers:
+        terms = [n if p == 1 else f"{n}^{p}" for n, p in zip(names, row, strict=True) if p]
+        out.append(" ".join(terms) if terms else "1")
+    return out
+
+
 def propagate_field_names(model: omle.OMLEModel) -> omle.OMLEModel:
     """Name the columns of every node output that keeps or selects named columns.
 
@@ -1451,6 +1588,11 @@ def propagate_field_names(model: omle.OMLEModel) -> omle.OMLEModel:
                                                                      strict=True)]
                         if all(parts):
                             got = [n for p in parts for n in p]
+                elif node.op == "PolynomialFeatures" and node.inputs:
+                    parts = [input_names(i) for i in node.inputs]
+                    powers = _poly_powers(node, model)
+                    if all(parts) and powers is not None:
+                        got = _poly_term_names([n for p in parts for n in p], powers)
                 elif node.op == "TakeSlots" and len(node.inputs) == 1:
                     src = input_names(node.inputs[0])
                     idx = next((a.ints for a in node.attributes
@@ -1496,7 +1638,8 @@ def label_predictions(model: omle.OMLEModel, class_labels: list,
                  and (pred_name is None or o.name == pred_name)), None)
     if spec is None:
         return model
-    producer_out = next((o for n in model.nodes for o in n.outputs if o.name == spec.name), None)
+    producer, producer_out = next(((n, o) for n in model.nodes for o in n.outputs
+                                   if o.name == spec.name), (None, None))
     if producer_out is None:
         return model
     index_name = f"{spec.name}_index"
@@ -1523,7 +1666,9 @@ def label_predictions(model: omle.OMLEModel, class_labels: list,
                                  type=omle.TensorType(dtype=dtype, shape=shape))],
         attributes=[omle.Attribute(name="keys", tensor=keys),
                     omle.Attribute(name="values", tensor=values),
-                    omle.Attribute(name="output_dtype", s=dtype.name)]))
+                    omle.Attribute(name="output_dtype", s=dtype.name)],
+        # The classifier's own labels (classes_): its source step's.
+        metadata={k: v for k, v in producer.metadata.items() if k.startswith("omle.source.")}))
     spec.type = omle.TensorType(dtype=dtype, shape=shape)
     if not any(i.namespace == "omle.feature" for i in model.operator_imports):
         model.operator_imports.append(omle.NamespaceImport(
@@ -1606,158 +1751,126 @@ def name_outputs_after_target(model: omle.OMLEModel, target_name: Optional[str])
 
 # ── Imputers folded into the inputs' features ────────────────────────────────
 
-def _fill_values(node: omle.Node, model: omle.OMLEModel, n: int) -> Optional[list]:
-    """An Imputer's per-column fills (numbers, strings or None), or None when
-    they cannot be read."""
-    attrs = {a.name: a for a in node.attributes}
-    a = attrs.get("fill_tensor")
-    if a is not None:
-        t = a.tensor
-        if t is None and a.tensor_ref is not None:
-            e = next((e for e in model.tensor_entries if e.id == a.tensor_ref.id), None)
-            t = e.dense if e is not None else None
-        if t is None:
-            return None
-        if t.type is not None and t.type.dtype == omle.DataType.STRING:
-            vals = list(t.string_data or [])
-        else:
-            vals = next((list(v) for v in (t.float64_data, t.float32_data, t.int64_data,
-                                           t.int32_data) if v), None)
-        return vals if vals is not None and len(vals) == n else None
-    a = attrs.get("fill_value")
-    if a is not None:
-        v = a.s if a.s is not None else a.f64 if a.f64 is not None else a.f32 if a.f32 is not None else a.i
-        return [v] * n if v is not None else None
-    return None
+def read_columns_by_field(model: omle.OMLEModel) -> omle.OMLEModel:
+    """Replace each TakeSlots that picks one named column of a matrix by field
+    references to that column (format 0.7): its readers name the column as
+    NameRef(value=<matrix>, field=<column>), and the TakeSlots goes.
 
-
-def _references(model: omle.OMLEModel) -> "dict[str, int]":
-    """How many times each value name is read, at any depth: node inputs,
-    expression refs, aliases and model outputs."""
-    import dataclasses
-    from collections import Counter
-
-    from omle.ir.expression import Expression
-    refs: Counter = Counter()
-
-    def walk(obj):
-        if isinstance(obj, list):
-            for x in obj:
-                walk(x)
-            return
-        if not dataclasses.is_dataclass(obj) or isinstance(obj, type):
-            return
-        if isinstance(obj, omle.NameRef):
-            refs[obj.value] += 1
-            return
-        if isinstance(obj, Expression) and obj.ref is not None:
-            refs[obj.ref] += 1
-        if isinstance(obj, omle.NameAlias):
-            refs[obj.from_name] += 1
-            return
-        for f in dataclasses.fields(obj):
-            walk(getattr(obj, f.name))
-    walk(model.nodes)
-    for spec in model.outputs:
-        refs[spec.name] += 1
-    return refs
-
-
-def fold_input_imputers(model: omle.OMLEModel) -> omle.OMLEModel:
-    """Express an Imputer that fills raw input columns as those columns'
-    missing policy (MISSING_AS_VALUE and the fill) instead of a node.
-
-    It folds only when that changes nothing: the Imputer reads [N] model
-    inputs directly (at the top level, or inside a composite that passes them
-    in under their own names), no other node reads those inputs, and every
-    reader of the Imputer's output takes a variadic list of logical columns,
-    so it can read the inputs in its place (a Concat only when the dtypes
-    still agree). Any other Imputer (after another transformer, fed by a
-    missing-value marker, beside a MissingIndicator, a KNN or iterative
-    imputer) stays a node. A column whose fill is missing (null, NaN) keeps
-    the missing value as the Imputer did; an integer column, which cannot
-    hold one, takes only an integral fill.
+    A column is replaced only when its name occurs once among the matrix's
+    column names (NodeOutput.field_names, or a matrix input's feature names),
+    and only where a field reference may stand: not when the TakeSlots output
+    is a model output, a composite's input (composite inputs are whole values)
+    or a value a composite publishes. Scopes are handled separately: a
+    composite's nodes see the values it inherits under their local names.
     """
-    import math
+    from omle.ir.expression import Expression
 
-    from omle.ir.types import Scalar
-    from omle.registry import load_operator_registry
-    try:
-        reg = load_operator_registry()
-    except Exception:
-        return model
-    inputs = {i.name: i for i in model.inputs}
+    def columns(t, names) -> "tuple[bool, list[str]]":
+        return (t is not None and len(t.shape) >= 2), list(names or [])
 
-    def variadic_reader(node: omle.Node) -> bool:
-        if node.composite is not None or node.op == "Derive":
-            return False
-        op = reg.get(node.domain, node.op)
-        return op is not None and op.has_variadic_input
+    def picked(node, values):
+        """(the TakeSlots output, NameRef to the column) or None."""
+        if node.op != "TakeSlots" or node.domain not in ("", "omle.core"):
+            return None
+        if len(node.inputs) != 1 or len(node.outputs) != 1 or node.inputs[0].name is None:
+            return None
+        src = node.inputs[0].name
+        out = node.outputs[0]
+        if src.field or src.value not in values:
+            return None
+        if out.type is None or len(out.type.shape) != 1:
+            return None
+        matrix, names = values[src.value]
+        if not matrix:
+            return None
+        attrs = {a.name: a for a in node.attributes}
+        if "indices" in attrs and attrs["indices"].ints is not None and len(attrs["indices"].ints) == 1:
+            k = attrs["indices"].ints[0]
+            fld = names[k] if 0 <= k < len(names) else ""
+        elif "names" in attrs and attrs["names"].strings is not None and len(attrs["names"].strings) == 1:
+            fld = attrs["names"].strings[0]
+        else:
+            return None
+        if not fld or names.count(fld) != 1:
+            return None
+        return out.name, omle.NameRef(value=src.value, field=fld)
 
-    def graphs(nodes, depth=0):
-        yield nodes
+    def swap(ref, table):
+        """The field reference that replaces ref, or ref."""
+        if isinstance(ref, str):
+            got = table.get(ref)
+        elif isinstance(ref, omle.NameRef) and not ref.field:
+            got = table.get(ref.value)
+        else:
+            got = None
+        return omle.NameRef(value=got.value, field=got.field) if got is not None else ref
+
+    def rewrite_expr(e, table):
+        if e is None:
+            return
+        if e.ref is not None:
+            e.ref = swap(e.ref, table)
+        if e.apply is not None:
+            for a in e.apply.arguments:
+                rewrite_expr(a, table)
+
+    def rewrite_pred(p, table):
+        if p is None:
+            return
+        if p.simple is not None:
+            p.simple.column = swap(p.simple.column, table)
+        if p.simple_set is not None:
+            p.simple_set.column = swap(p.simple_set.column, table)
+        if p.compound is not None:
+            for c in p.compound.predicates:
+                rewrite_pred(c, table)
+
+    def rewrite(node, table):
+        for inp in node.inputs:
+            if inp.name is not None:
+                inp.name = swap(inp.name, table)
+        for a in node.attributes:
+            if isinstance(a.expr, Expression):
+                rewrite_expr(a.expr, table)
+            rewrite_pred(a.predicate, table)
+        trees = ([node.tree] if node.tree is not None else []) + (
+            list(node.tree_ensemble.trees) if node.tree_ensemble is not None else [])
+        for t in trees:
+            for cp in t.complex_predicates:
+                rewrite_pred(cp.predicate, table)
+
+    def scope(nodes, values, published):
+        # Names a field reference cannot replace in this scope.
+        whole = set(published)
         for n in nodes:
             if n.composite is not None:
-                yield from graphs(n.composite.nodes, depth + 1)
+                whole.update(i.name.value for i in n.inputs if i.name is not None)
+        table: dict = {}
+        kept = []
+        for node in nodes:
+            if node.composite is not None:
+                local = {}
+                alias = {a.from_name: a.to_name for a in node.composite.input_aliases}
+                for i in node.inputs:
+                    if i.name is not None and i.name.value in values:
+                        local[alias.get(i.name.value, i.name.value)] = values[i.name.value]
+                inner_published = {o.name for o in node.outputs}
+                for a in node.composite.output_aliases:
+                    inner_published.discard(a.to_name)
+                    inner_published.add(a.from_name)
+                node.composite.nodes = scope(node.composite.nodes, local, inner_published)
+            else:
+                rewrite(node, table)
+                hit = picked(node, values)
+                if hit is not None and hit[0] not in whole:
+                    table[hit[0]] = hit[1]
+                    continue
+            for o in node.outputs:
+                values[o.name] = columns(o.type, o.field_names)
+            kept.append(node)
+        return kept
 
-    changed = True
-    while changed:
-        changed = False
-        refs = _references(model)
-        for nodes in graphs(model.nodes):
-            for node in list(nodes):
-                if node.domain != "omle.feature" or node.op != "Imputer" or len(node.outputs) != 1:
-                    continue
-                names = [i.name.value for i in node.inputs]
-                specs = [inputs.get(n) for n in names]
-                if any(s is None or s.type is None or len(s.type.shape) > 1 for s in specs):
-                    continue
-                # Each input is read here and, inside a composite, by the
-                # composite node that passes it in: nothing else.
-                depth_ok = all(refs[n] <= (1 if nodes is model.nodes else 2) for n in names)
-                if not depth_ok:
-                    continue
-                out = node.outputs[0].name
-                readers = [n for n in nodes if any(i.name.value == out for i in n.inputs)]
-                if refs[out] != sum(sum(1 for i in r.inputs if i.name.value == out) for r in readers):
-                    continue            # read by an expression, an alias or an output
-                if not readers or not all(variadic_reader(r) for r in readers):
-                    continue
-                if any(r.op == "Concat" for r in readers):
-                    dtypes = {s.type.dtype for s in specs}
-                    others = {inputs[i.name.value].type.dtype for r in readers for i in r.inputs
-                              if i.name.value != out and i.name.value in inputs}
-                    if len(dtypes | others) > 1:
-                        continue
-                fills = _fill_values(node, model, len(names))
-                if fills is None:
-                    continue
-                for spec, fill in zip(specs, fills, strict=True):
-                    if fill is None or (isinstance(fill, float) and math.isnan(fill)):
-                        continue                  # stays missing, as the Imputer leaves it
-                    dtype = spec.type.dtype
-                    if dtype == omle.DataType.STRING:
-                        value = Scalar.string(str(fill))
-                    elif dtype in (omle.DataType.FLOAT32, omle.DataType.FLOAT64):
-                        value = Scalar.float(float(fill))
-                    elif float(fill) == int(float(fill)):
-                        value = Scalar.int(int(float(fill)))
-                    else:
-                        continue                  # an integer column holds no missing value
-                    if not spec.features:
-                        spec.features.append(omle.Feature())
-                    f = spec.features[0]
-                    f.missing_value_policy = omle.MissingValuePolicy.MISSING_AS_VALUE
-                    f.missing_replacement_value = value
-                for r in readers:
-                    new = []
-                    for i in r.inputs:
-                        new.extend([omle.NodeInput(name=n) for n in names]
-                                   if i.name.value == out else [i])
-                    r.inputs = new
-                nodes.remove(node)
-                changed = True
-                break
-            if changed:
-                break
+    values = {i.name: (i.type is not None and len(i.type.shape) >= 2, i.column_names())
+              for i in model.inputs}
+    model.nodes = scope(model.nodes, values, {o.name for o in model.outputs})
     return model
