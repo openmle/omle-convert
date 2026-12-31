@@ -83,7 +83,7 @@ def _columns(builder: Builder, tensor: str, k: int, base: str) -> list:
 
 
 def _linear(builder: Builder, base: str, input_name, coef, intercept=None, *,
-            post=PostTransform.IDENTITY, task=TaskType.TASK_TYPE_UNSPECIFIED,
+            post=PostTransform.IDENTITY, task=TaskType.TRANSFORM,
             outputs: Optional[list] = None) -> str:
     """A Linear node: X @ coef.T + intercept (coef [k, F] or [F])."""
     coef = np.asarray(coef, dtype=np.float64)

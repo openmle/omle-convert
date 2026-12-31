@@ -60,6 +60,10 @@ XGBoost accepts DataFrames directly (no `Pipeline` needed) when all columns are 
 
 When a `ColumnTransformer` is present, categorical columns produce an `OrdinalEncoder` node. Per-column `InputSpec`s are inferred from the fitted transformer even when `X` is not passed.
 
+## Where each node came from
+
+Each node records its source step in `Node.metadata` (format 0.7): `omle.source.framework` = `xgboost`, `omle.source.class` = the estimator's or booster's class (`xgboost.sklearn.XGBClassifier`), and `omle.source.step` = its name when it is a `Pipeline` step. The label encoders of a categorical column are the estimator's; after a `ColumnTransformer` they are the transformer's (`sklearn.compose.ColumnTransformer`, its step name), and `sklearn` is listed in `metadata.source_frameworks`. The label lookup of a classifier with non-index classes is the classifier's.
+
 ## Auxiliary data (verification, warmup, sample inputs)
 
 Pass `X` to `from_xgboost` to populate three optional model sections:

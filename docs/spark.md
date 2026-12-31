@@ -50,6 +50,40 @@ omle-convert model.zip output.omle --feature-names age,income,score
 omle-convert model.tar.gz output.omle
 ```
 
+## Model inputs
+
+A pipeline's raw columns are the model's inputs, named as in the DataFrame.
+Numeric columns that all have one Spark SQL type (all `float`, all `double`,
+all `int`, all `bigint`, …) are one input instead, as scikit-learn's `X` is:
+`X`, `[-1, n]` and FLOAT64, whose features name the columns in the order the
+pipeline first reads them. A `VectorAssembler` of all of them in that order is
+`X` itself, with no `Concat`; a stage that reads one column alone reads it by
+field (`NameRef { value: "X", field: <column> }`).
+
+| Raw columns | Inputs |
+|---|---|
+| `a`, `b`, `c`, all `double` | `X` `[-1, 3]`, features `a`, `b`, `c` |
+| `a`, `b` `double`, `c` `int` | `a`, `b`, `c`, each `[-1]` |
+| `a` `double`, `s` `string` | `a`, `s`, each `[-1]` |
+
+Every column stays an input of its own when:
+
+- the columns differ in type, or one is not numeric (a string, a boolean, a vector);
+- the types are unknown: a saved pipeline does not record them, so `from_spark`
+  on a saved folder keeps every column, and `from_spark_live` with a `dataset`
+  (which `convert()` passes) reads them from the DataFrame's schema;
+- a column is read by a `FeatureHasher` (which takes strings and booleans too)
+  or is an `ALSModel`'s user or item column (ids, not features);
+- a stage needs a model input besides the columns, such as a GLM's `offsetCol`;
+- there is only one column.
+
+`X` is FLOAT64 whatever the columns' type, because Spark's `VectorAssembler`
+reads every numeric column as a double. omle-spark (with omle-runtime 0.7.0 or
+later) reads the columns `X`'s features name straight from the DataFrame, in
+`X`'s order whatever their order in the DataFrame. In Python,
+`omle_runtime`'s `predict` reorders a pandas DataFrame holding those columns
+the same way.
+
 ## Supported stages
 
 ### Feature transformers
@@ -65,7 +99,7 @@ omle-convert model.tar.gz output.omle
 | `StringIndexerModel` | `LabelEncoder` / `OrdinalEncoder` | per-column label arrays. `handleInvalid="keep"` maps an unseen label to `numLabels`; under `error` and `skip` an unseen label gives NaN (Spark raises or drops the row, which a model cannot) |
 | `OneHotEncoderModel` | `OneHotEncoder` | `dropLast` attr. `handleInvalid="keep"` adds the extra category Spark adds, and maps invalid indices onto it |
 | `Bucketizer` | `Bucketizer` | finite split boundaries; `QuantileDiscretizer.fit()` produces a `Bucketizer` and is therefore supported transparently. Several `inputCols` need omle-runtime 0.6.0 |
-| `ImputerModel` | the inputs' missing policy, or `Imputer` / `Derive` | strategy + surrogate values. On raw input columns no other stage reads, the surrogates become those columns' `MISSING_AS_VALUE` policy and no node remains; the output columns' names stay on the assembled vector. A non-NaN `missingValue` imputes the cells equal to it and leaves NaN alone, as Spark does (a `Derive` expression per column) |
+| `ImputerModel` | `Imputer` / `Derive` | strategy + surrogate values. One `Imputer` node whose output's `field_names` are the `outputCols`; a stage reading one of them on its own reads it by field (`NameRef.field`), with no `TakeSlots`. The inputs keep no missing policy: the imputed columns are values of their own, as in Spark. A non-NaN `missingValue` imputes the cells equal to it and leaves NaN alone, as Spark does (a `Derive` expression per column) |
 | `TargetEncoderModel` | `OrdinalEncoder` | Spark 4.0+. Smoothed target mean per category, binary or continuous target; an unseen category gets the global mean under `handleInvalid="keep"`, NaN otherwise |
 | `PolynomialExpansion` | `PolynomialFeatures` | explicit term exponents in Spark's order (grouped by the last variable's power), which differs from scikit-learn's; needs the input vector's width from an earlier stage |
 | `IndexToString` | `MapValues` | index → label string, including after the estimator (`prediction` → label). An index with no label, or a missing one, gives null (Spark raises); needs omle-runtime 0.6.0 |
@@ -81,12 +115,16 @@ omle-convert model.tar.gz output.omle
 | `Interaction` | `Concat` + `PolynomialFeatures` | every product of one element per input, Spark's order. A `StringIndexer` output is one-hot encoded over all its categories first (plus `__unknown` under `keep`), as Spark does from the column's nominal metadata |
 | `PCAModel` | `Linear` | the component matrix as coefficients (no intercept: Spark's PCA does not centre) |
 | `ElementwiseProduct` | `WeightedSum` | per-feature scaling vector |
-| `VectorAssembler` | `Concat` | input cols → single tensor |
+| `VectorAssembler` | `Concat` | input cols → single tensor; none when its inputs are all of the matrix input `X`, in order (see [Model inputs](#model-inputs)) |
 | `VectorSlicer` | `TakeSlots` | sub-vector by index list |
 | `ChiSqSelectorModel` | `TakeSlots` | selected feature indices |
 | `UnivariateFeatureSelectorModel` | `TakeSlots` | selected feature indices |
 | `VarianceThresholdSelectorModel` | `TakeSlots` | selected feature indices |
 | `SQLTransformer` | `Derive` | row-level SQL expressions compiled to expression trees; requires `sqlglot` |
+
+### Where each node came from
+
+Every node a stage converts to records the stage in `Node.metadata` (format 0.7): `omle.source.framework` = `spark`, `omle.source.class` = the stage's JVM class from its saved metadata (`org.apache.spark.ml.feature.PCAModel`), and `omle.source.step` = its uid. A stage that is a transform but converts to `Linear` (`PCAModel`, `DCT`, the random projections) has `task_type = TRANSFORM`.
 
 ### Stages with several columns
 
@@ -106,7 +144,8 @@ its index (`__unknown` for the `handleInvalid="keep"` index), or the index itsel
 A later stage that reads all of a stage's output columns in order reads the
 tensor itself; a `VectorAssembler` does so for each such run of its inputs, and
 names every column of its own output from theirs. A stage that reads one of the
-columns alone gets it through a `TakeSlots` named after the column. Converted on
+columns alone reads it by field, `NameRef { value: <tensor>, field: <column> }`
+(a vector column, several slots, through a `TakeSlots` named after it). Converted on
 its own, such a stage is a model with that one output. An `Imputer` with a
 non-NaN `missingValue` is the exception: an expression per column, each its own
 output.

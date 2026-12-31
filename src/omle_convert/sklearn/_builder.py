@@ -8,10 +8,31 @@ import numpy as np
 
 import omle
 
-from .._common import _inline_threshold
+from .._common import SourceStamps, _inline_threshold, public_class
 
 
-class Builder:
+def step_paths(model, prefix: str = "", into: "dict | None" = None) -> dict:
+    """{id(step): its path} for every step of a fitted Pipeline,
+    ColumnTransformer or FeatureUnion, nested ones too, as scikit-learn joins
+    them ("preprocessor__num__imputer")."""
+    into = {} if into is None else into
+    name = type(model).__name__
+    members = (getattr(model, "steps", None) if name == "Pipeline"
+               else [(n, t) for n, t, _ in getattr(model, "transformers_", [])] if name == "ColumnTransformer"
+               else getattr(model, "transformer_list", None) if name == "FeatureUnion" else None)
+    for step_name, step in members or []:
+        if step is None or isinstance(step, str):
+            continue
+        path = f"{prefix}__{step_name}" if prefix else step_name
+        from ._more import unwrap
+        # The converter is handed a search's best estimator, not the search.
+        for est in (step, unwrap(step)):
+            into.setdefault(id(est), path)
+        step_paths(unwrap(step), path, into)
+    return into
+
+
+class Builder(SourceStamps):
     """Accumulates nodes, constants, and namespace imports for an OMLE model."""
 
     def __init__(self) -> None:
@@ -35,6 +56,23 @@ class Builder:
         # id() of each fitted step.
         self.precision: omle.DataType = omle.DataType.FLOAT64
         self.step_precision: dict[int, omle.DataType] = {}
+        # Each fitted step's name in its pipeline, by id(): scikit-learn's
+        # step path, as in get_params ("preprocessor__num__imputer").
+        self.step_paths: dict[int, str] = {}
+
+    @contextmanager
+    def source_step(self, estimator, converted=None):
+        """Convert *estimator*, stamping its nodes with where they came from:
+        the class of *converted* (what the nodes compute: a search's best
+        estimator), *estimator*'s step path."""
+        if estimator is None or isinstance(estimator, str):
+            yield
+            return
+        cls = public_class(converted if converted is not None else estimator)
+        # The step's package, as metadata.source_frameworks names it:
+        # "sklearn", "xgboost", "lightgbm", "category_encoders".
+        with self.source(cls.split(".", 1)[0], cls, self.step_paths.get(id(estimator), "")):
+            yield
 
     @contextmanager
     def at_precision_of(self, estimator):
@@ -233,6 +271,7 @@ class Builder:
         return omle.Attribute(name=attr_name, tensor_ref=omle.TensorRef(id=name))
 
     def add_node(self, node: omle.Node) -> None:
+        self.stamp(node)
         self._namespaces.add(node.domain)
         self._added_node_names.add(node.name)
         self.nodes.append(node)

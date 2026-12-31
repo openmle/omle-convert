@@ -60,6 +60,10 @@ LightGBM accepts DataFrames directly (no `Pipeline` needed) when all columns are
 
 Pandas categorical columns produce a `LabelEncoder` node; the category labels are recovered from `pandas_categorical` in the model text. Per-column `InputSpec`s are inferred from the fitted `ColumnTransformer` even when `X` is not passed.
 
+## Where each node came from
+
+Each node records its source step in `Node.metadata` (format 0.7): `omle.source.framework` = `lightgbm`, `omle.source.class` = the estimator's or booster's class (`lightgbm.sklearn.LGBMClassifier`), and `omle.source.step` = its name when it is a `Pipeline` step. The label encoders of a categorical column are the estimator's; after a `ColumnTransformer` they are the transformer's (`sklearn.compose.ColumnTransformer`, its step name), and `sklearn` is listed in `metadata.source_frameworks`. The label lookup of a classifier with non-index classes is the classifier's.
+
 ## Auxiliary data (verification, warmup, sample inputs)
 
 Pass `X` to `from_lightgbm` to populate verification, warmup, and sample-input sections (same parameters as XGBoost).

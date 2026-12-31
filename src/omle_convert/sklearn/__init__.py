@@ -66,7 +66,8 @@ from .._common import (
     _df_uniform_dtype,
     _is_str_dtype,
     attach_schema,
-    fold_input_imputers,
+    declare_source_frameworks,
+    framework_versions,
     label_predictions,
     make_auxiliary_data,
     make_function_imports,
@@ -78,9 +79,11 @@ from .._common import (
     name_outputs_after_target,
     numpy_input_dtype,
     propagate_field_names,
+    read_columns_by_field,
     str_or_null,
 )
-from ._builder import Builder
+from ._builder import Builder, step_paths
+from ._decomposition import operator_references
 from ._estimators import (
     _ANOMALY_DETECTION_CLASSES,
     _CLUSTERING_CLASSES,
@@ -201,6 +204,7 @@ def from_sklearn(
     from ._more import unwrap
     model = unwrap(model)
     _record_precisions(model, X, builder)
+    builder.step_paths = step_paths(model)
     raw_feat_names = feature_names or _infer_input_feature_names(model)
     estimator, pre_steps = _decompose_model(model)
     if _is_transformer(estimator):
@@ -380,8 +384,9 @@ def from_sklearn(
                                        else feat_dtype if not pre_steps
                                        else omle.DataType.FLOAT64))
     propagate_field_names(omle_model)
-    # An imputer on raw input columns becomes their missing policy.
-    fold_input_imputers(omle_model)
+    # One named column is read by field, not through a TakeSlots.
+    read_columns_by_field(omle_model)
+    declare_source_frameworks(omle_model, framework_versions())
     # The prediction is what predict gives: the model's own class label (not
     # its position) when its classes are not 0..K-1. Names a caller passes in
     # class_labels label the target only.
@@ -390,7 +395,10 @@ def from_sklearn(
 
     renamed = name_outputs_after_target(omle_model, target_name)
     if X is not None:
-        output_map = _get_sklearn_outputs(model, X, task) if n_verify > 0 else None
+        output_map = None
+        if n_verify > 0:
+            with operator_references():
+                output_map = _get_sklearn_outputs(model, X, task)
         if output_map:
             output_map = {renamed.get(k, k): v for k, v in output_map.items()}
         make_auxiliary_data(
@@ -436,6 +444,7 @@ def _transformer_model(model, steps, X, raw_feat_names, model_name, model_versio
     model's one output, ``transformed``, [N, n_features_out]."""
     builder = Builder()
     _record_precisions(model, X, builder)
+    builder.step_paths = step_paths(model)
     text_input = _is_text_pipeline(steps)
     if text_input and raw_feat_names is None:
         raw_feat_names = ["text"]
@@ -512,10 +521,13 @@ def _transformer_model(model, steps, X, raw_feat_names, model_name, model_versio
         tensor_entries=builder.tensor_entries,
     )
     propagate_field_names(omle_model)
+    read_columns_by_field(omle_model)
+    declare_source_frameworks(omle_model, framework_versions())
     if X is not None:
         output_map = None
         if n_verify > 0:
-            t = model.transform(X)
+            with operator_references():
+                t = model.transform(X)
             t = t.toarray() if hasattr(t, "toarray") else t
             output_map = {out: np.asarray(t, dtype=np.float64)}
         make_auxiliary_data(

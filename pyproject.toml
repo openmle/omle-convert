@@ -30,9 +30,9 @@ classifiers = [
 # and pinning it here would only invite version conflicts. A missing framework
 # raises a clear ImportError naming the package to install.
 dependencies = [
-    # >=0.6.2: the typed literals (float_value, double_value) and format
-    # 0.6.2's precision rule, which every model this release writes relies on.
-    "omle>=0.6.2",
+    # >=0.7.0: format 0.7, the one this release writes (an older omle
+    # reports a newer format MINOR).
+    "omle>=0.7.0",
     "numpy>=1.23",
     "pandas>=1.5",
     "pyarrow>=12.0",
@@ -80,16 +80,12 @@ dev = [
     # assertions never execute — which is how XGBoost models missing their
     # base_score shipped. omle-runtime only reached PyPI recently; before that
     # the gate could not be satisfied in CI at all.
-    # >=0.6.1: SAMMEVote reads classes and places its outputs by role, as
-    # AdaBoost models written by this release need. On 0.6.0 the AdaBoost
-    # runtime tests fail: it reads only n_classes and takes the outputs by
-    # position, probability first.
-    # >=0.6.2: format 0.6.2's precision rule. 0.6.1 loads a 0.6.2 file but
-    # computes under the old rule, so the tests expecting scikit-learn's
-    # float32 results exactly (tests/test_precision.py) fail on it.
-    "omle-runtime>=0.6.2",
-    # The JVM Spark tests drive the transformer from omle-spark.
-    "omle-spark>=0.6.0",
+    # >=0.7.0: format 0.7, the one this release writes; an older runtime
+    # refuses its models.
+    "omle-runtime>=0.7.0",
+    # The JVM Spark tests drive the transformer from omle-spark: 0.7.0 reads
+    # format 0.7 and binds a matrix input's named columns.
+    "omle-spark>=0.7.0",
 ]
 
 [tool.ruff]

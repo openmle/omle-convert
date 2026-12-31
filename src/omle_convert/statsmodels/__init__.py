@@ -39,6 +39,7 @@ from .._common import (
     make_metadata,
     make_operator_imports,
     propagate_field_names,
+    stamp_source,
 )
 from ._design import DesignColumn, design_columns
 from ._expr import UnsupportedFormulaError
@@ -564,6 +565,8 @@ def from_statsmodels(
         schema = _target_schema(model, kind)
 
     import statsmodels
+    # The fitted model (OLS, GLM), not its results wrapper.
+    stamp_source(graph.nodes, model)
     omle_model = omle.OMLEModel(
         metadata=make_metadata("statsmodels", statsmodels.__version__,
                                model_name or f"statsmodels_{type(model).__name__.lower()}",

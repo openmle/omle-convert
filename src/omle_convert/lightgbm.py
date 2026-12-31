@@ -43,6 +43,8 @@ from ._common import (
     _ct_stub_df,
     _extract_pipeline_steps,
     attach_schema,
+    declare_source_frameworks,
+    framework_versions,
     label_predictions,
     labels_are_indices,
     make_auxiliary_data,
@@ -60,7 +62,9 @@ from ._common import (
     make_output_specs,
     name_outputs_after_target,
     numpy_input_dtype,
+    pipeline_step_name,
     propagate_field_names,
+    stamp_source,
     str_or_null,
 )
 
@@ -192,7 +196,8 @@ def from_lightgbm(
                 converted.metadata.source_frameworks[:] = [
                     omle.SourceFramework(name="lightgbm", version=_lgb_version())
                 ]
-                return converted
+                # Its steps' other packages (a scikit-learn scaler before it).
+                return declare_source_frameworks(converted, framework_versions())
     except ImportError:
         pass
 
@@ -236,6 +241,11 @@ def from_lightgbm(
         outputs=make_node_outputs(task, n_classes),
         tree_ensemble=ensemble,
     )
+    if ct is not None:
+        stamp_source(label_encode_nodes, ct, pipeline_step_name(model, ct))
+    # Without a ColumnTransformer the label encoders are the booster's own
+    # categorical encoding: the estimator's.
+    stamp_source([*label_encode_nodes, ensemble_node], tree_model, pipeline_step_name(model, tree_model))
     nodes = label_encode_nodes + [ensemble_node]
 
     metadata = make_metadata("lightgbm", lgb_version, model_name, version=model_version, copyright=copyright)

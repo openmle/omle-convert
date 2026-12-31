@@ -6037,6 +6037,63 @@ def test_nmf_transform_is_the_nonnegative_least_squares_code(kw, precision_runti
     np.testing.assert_allclose(got, W @ pipe[-1].coef_, rtol=1e-10, atol=0)
 
 
+def _badly_scaled_nmf(dtype):
+    """A census weight of ~1e5 beside small columns: cond(H H^T) ~ 1e9, where
+    scikit-learn's transform stops at its batch tolerance far from the
+    minimum (mean objective 5022 against 1601) and capped coordinate
+    descent did too."""
+    from sklearn.decomposition import NMF
+    rng = np.random.default_rng(0)
+    X = (np.abs(rng.standard_normal((300, 4)) * [1.0, 100.0, 1e5, 3.0]
+                + [0.3, 50, 1.5e5, 10]) + 0.1).astype(dtype)
+    return NMF(2, max_iter=500, random_state=0).fit(X), X
+
+
+def _exact_codes(nmf, X):
+    from scipy.optimize import nnls
+    H = nmf.components_.astype(np.float64)
+    return np.array([nnls(H.T, x)[0] for x in X.astype(np.float64)])
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+def test_nmf_verification_holds_the_exact_codes(dtype):
+    """The embedded expected outputs are the operator's exact solution, not
+    scikit-learn's early-stopped transform, which no correct consumer
+    reproduces (the model failed its own verification at load)."""
+    import warnings
+
+    from sklearn.decomposition import NMF
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        nmf, X = _badly_scaled_nmf(dtype)
+        original = NMF._fit_transform
+        m = from_sklearn(nmf, X=X)
+        assert NMF._fit_transform is original
+        sk = nmf.transform(X)
+    case = m.verification.cases[0]
+    dense = m.get_tensor_entry(case.expected_outputs[0].id).dense
+    want = np.asarray(dense.float64_data or dense.float32_data, np.float64)
+    exact = _exact_codes(nmf, X)[:len(want) // 2].ravel()
+    scale = np.abs(exact).max()
+    assert np.abs(want - exact).max() / scale < (1e-6 if dtype == np.float32 else 1e-9)
+    assert np.abs(sk[:len(want) // 2].ravel() - exact).max() / scale > 0.1
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+def test_nmf_badly_scaled_loads_and_is_exact(dtype, nmf_exact_runtime):
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        nmf, X = _badly_scaled_nmf(dtype)
+        rt = _load_runtime(from_sklearn(nmf, X=X))
+    res = rt.create_session().run(X)
+    got = np.asarray((list(res.values())[0] if isinstance(res, dict) else res).numpy(),
+                     np.float64)
+    exact = _exact_codes(nmf, X)
+    # Two exact solvers agree to about cond(H H^T) * eps, here ~1e-7.
+    assert np.abs(got - exact).max() / np.abs(exact).max() < 1e-6
+
+
 def test_nmf_other_beta_losses_refuse():
     from sklearn.decomposition import NMF
     from sklearn.linear_model import LinearRegression
@@ -6089,12 +6146,11 @@ def test_simple_imputer_fills_string_columns(strategy, precision_runtime):
                          OneHotEncoder(handle_unknown="ignore", sparse_output=False),
                          LinearRegression()).fit(train, y)
     model = from_sklearn(pipe, X=train)
-    # The imputer on the raw string columns is their missing policy instead.
-    assert all(n.op != "Imputer" for n in model.nodes)
-    for spec in model.inputs:
-        f = spec.features[0]
-        assert f.missing_value_policy == omle.MissingValuePolicy.MISSING_AS_VALUE
-        assert f.missing_replacement_value.string_value is not None
+    # The imputer is a node, with a STRING fill per column; the inputs keep
+    # no missing policy.
+    assert "Imputer" in _all_ops(model.nodes)
+    assert all(f.missing_value_policy == omle.MissingValuePolicy.MISSING_PROPAGATE
+               for i in model.inputs for f in i.features)
     test = pd.DataFrame({"a": pd.Series([nan, "", "y"], dtype=object),
                          "b": pd.Series(["q", nan, ""], dtype=object)})
     got = np.asarray(_load_runtime(model).predict(test)).ravel()
@@ -6149,7 +6205,7 @@ def test_outputs_are_named_after_the_target(precision_runtime):
     assert [o.name for o in from_sklearn(rf, X=X).outputs] == ["y_pred", "y_prob"]
 
 
-def _imputer_fold_case(transformers, marker=None):
+def _imputer_case(transformers, marker=None):
     import pandas as pd
     from sklearn.compose import ColumnTransformer
     from sklearn.linear_model import LogisticRegression
@@ -6168,21 +6224,19 @@ def _all_ops(nodes):
     return [n.op for n in nodes] + [o for n in nodes if n.composite for o in _all_ops(n.composite.nodes)]
 
 
-def test_an_input_imputer_becomes_the_columns_missing_policy(precision_runtime):
-    """A SimpleImputer on raw input columns is their MISSING_AS_VALUE policy:
-    no Imputer node, the scaler reading the inputs, results unchanged."""
+def test_an_input_imputer_stays_an_imputer_node(precision_runtime):
+    """A SimpleImputer, even on raw input columns, is an Imputer node holding
+    its statistics: the inputs keep no missing policy, a step of the pipeline
+    stays a node."""
     from sklearn.impute import SimpleImputer
     from sklearn.pipeline import make_pipeline
     from sklearn.preprocessing import StandardScaler
-    pipe, df = _imputer_fold_case([("num", make_pipeline(SimpleImputer(strategy="median"),
+    pipe, df = _imputer_case([("num", make_pipeline(SimpleImputer(strategy="median"),
                                                          StandardScaler()), ["a", "b", "k"])])
     model = from_sklearn(pipe, X=df)
-    assert "Imputer" not in _all_ops(model.nodes)
-    stats = pipe[0].named_transformers_["num"][0].statistics_
-    for spec, stat in zip(model.inputs, stats, strict=True):
-        f = spec.features[0]
-        assert f.missing_value_policy == omle.MissingValuePolicy.MISSING_AS_VALUE
-        assert f.missing_replacement_value.value == pytest.approx(stat)
+    assert "Imputer" in _all_ops(model.nodes)
+    assert all(f.missing_value_policy == omle.MissingValuePolicy.MISSING_PROPAGATE
+               for i in model.inputs for f in i.features)
     test = df.copy()
     test.loc[10:14, "a"] = np.nan
     np.testing.assert_allclose(np.asarray(_load_runtime(model).predict_proba(test)),
@@ -6190,10 +6244,10 @@ def test_an_input_imputer_becomes_the_columns_missing_policy(precision_runtime):
 
 
 @pytest.mark.parametrize("case", ["indicator", "raw_column_read_elsewhere", "marker", "knn"])
-def test_an_imputer_that_cannot_fold_stays_a_node(case, precision_runtime):
-    """Folding never changes results: an imputer beside a MissingIndicator,
-    one whose column another transformer reads raw, one behind a numeric
-    missing-value marker, and a KNN imputer stay nodes."""
+def test_every_imputer_stays_a_node(case, precision_runtime):
+    """An imputer beside a MissingIndicator, one whose column another
+    transformer reads raw, one behind a numeric missing-value marker, and a
+    KNN imputer are nodes too, with results unchanged."""
     from sklearn.impute import KNNImputer, SimpleImputer
     t = {
         "indicator": [("num", SimpleImputer(add_indicator=True), ["a", "b"])],
@@ -6201,7 +6255,7 @@ def test_an_imputer_that_cannot_fold_stays_a_node(case, precision_runtime):
         "marker": [("num", SimpleImputer(missing_values=-1.0), ["a", "b"])],
         "knn": [("num", KNNImputer(n_neighbors=2), ["a", "b"])],
     }[case]
-    pipe, df = _imputer_fold_case(t, marker=-1.0 if case == "marker" else None)
+    pipe, df = _imputer_case(t, marker=-1.0 if case == "marker" else None)
     model = from_sklearn(pipe, X=df)
     assert any(op in ("Imputer", "KNNImputer") for op in _all_ops(model.nodes))
     assert all(f.missing_value_policy == omle.MissingValuePolicy.MISSING_PROPAGATE

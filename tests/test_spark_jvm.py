@@ -185,6 +185,18 @@ def _omle_prob(df_out):
 
 
 
+def _matrix_input(m, columns):
+    """The model's one input: X [N, len(columns)], FLOAT64, its features
+    naming the DataFrame columns in order (numeric columns of one type)."""
+    assert [i.name for i in m.inputs] == ["X"]
+    x = m.inputs[0]
+    assert x.type.dtype == omle.DataType.FLOAT64
+    assert x.type.shape == [-1, len(columns)]
+    names = [n for f in x.features for n in f.expand_names()]
+    assert names == list(columns)
+    return x
+
+
 def _one_output(m, node, field_names):
     """A stage with several inputCols: one node output, [n, len(field_names)],
     naming each column, and the model output that is that tensor."""
@@ -385,20 +397,16 @@ class TestTransformers:
         assert ops.count("OneHotEncoder") == 1
         node = next(n for n in m.nodes if n.op == "OneHotEncoder")
         assert node.name == "one_hot_encoder_model"
-        assert {inp.name for inp in node.inputs} == {"idx1", "idx2"}
+        assert [inp.name.value for inp in node.inputs] == ["X"]
         # categories and category_offsets attributes present
         attr_names = {a.name for a in node.attributes}
         assert "categories" in attr_names
         assert "category_offsets" in attr_names
         # 3 categories each, dropLast=True: two columns per input
         _one_output(m, node, ["ohe1_0", "ohe1_1", "ohe2_0", "ohe2_1"])
-        in_map = {i.name: i for i in m.inputs}
-        assert "idx1" in in_map
-        assert "idx2" in in_map
-        for inp in m.inputs:
-            assert inp.type.dtype == omle.DataType.FLOAT64
-            assert inp.type.shape == [-1]
-        assert not m.targets and not any(i.features for i in m.inputs)
+        # Two double columns: one matrix input whose features name them.
+        _matrix_input(m, ["idx1", "idx2"])
+        assert not m.targets
 
     def test_imputer_single_col(self, spark):
         """Imputer with singular inputCol/outputCol."""
@@ -434,13 +442,11 @@ class TestTransformers:
         assert [n.op for n in m.nodes].count("Imputer") == 1
         node = next(n for n in m.nodes if n.op == "Imputer")
         assert node.name == "imputer_model"
-        assert {inp.name for inp in node.inputs} == {"a", "b"}
+        assert [inp.name.value for inp in node.inputs] == ["X"]
         assert any(a.name == "fill_tensor" for a in node.attributes)
         _one_output(m, node, ["a_imp", "b_imp"])
-        for inp in m.inputs:
-            assert inp.type.dtype == omle.DataType.FLOAT64
-            assert inp.type.shape == [-1]
-        assert not m.targets and not any(i.features for i in m.inputs)
+        _matrix_input(m, ["a", "b"])
+        assert not m.targets
 
     def test_binarizer(self, binary_df):
         t = F.Binarizer(inputCol="features", outputCol="bin", threshold=3.0)
@@ -467,19 +473,14 @@ class TestTransformers:
         assert [n.op for n in m.nodes].count("Binarizer") == 1
         node = next(n for n in m.nodes if n.op == "Binarizer")
         assert node.name == "binarizer"
-        assert {inp.name for inp in node.inputs} == {"a", "b"}
+        assert [inp.name.value for inp in node.inputs] == ["X"]
         _one_output(m, node, ["a_bin", "b_bin"])
         thr_attr = next(a for a in node.attributes if a.name == "thresholds")
         thr_vals = (thr_attr.tensor.float64_data if thr_attr.tensor_ref is None
                     else m.get_tensor_entry(thr_attr.tensor_ref.id).dense.float64_data)
         assert list(thr_vals) == [2.5, 4.0]
-        in_map = {i.name: i for i in m.inputs}
-        assert "a" in in_map
-        assert "b" in in_map
-        for inp in m.inputs:
-            assert inp.type.dtype == omle.DataType.FLOAT64
-            assert inp.type.shape == [-1]
-        assert not m.targets and not any(i.features for i in m.inputs)
+        _matrix_input(m, ["a", "b"])
+        assert not m.targets
 
     def test_pca(self, binary_df):
         model = F.PCA(k=2, inputCol="features", outputCol="pca").fit(binary_df)
@@ -554,18 +555,13 @@ class TestTransformers:
         assert [n.op for n in m.nodes].count("Bucketizer") == 1
         node = next(n for n in m.nodes if n.op == "Bucketizer")
         assert node.name == "bucketizer"
-        assert {inp.name for inp in node.inputs} == {"x", "y"}
+        assert [inp.name.value for inp in node.inputs] == ["X"]
         _one_output(m, node, ["x_buck", "y_buck"])
         attr_names = {a.name for a in node.attributes}
         assert "boundaries" in attr_names
         assert "boundary_offsets" in attr_names
-        in_map = {i.name: i for i in m.inputs}
-        assert "x" in in_map
-        assert "y" in in_map
-        for inp in m.inputs:
-            assert inp.type.dtype == omle.DataType.FLOAT64
-            assert inp.type.shape == [-1]
-        assert not m.targets and not any(i.features for i in m.inputs)
+        _matrix_input(m, ["x", "y"])
+        assert not m.targets
 
     def test_elementwise_product(self, binary_df):
         t = F.ElementwiseProduct(
@@ -1286,23 +1282,12 @@ class TestPipeline:
         model = pipeline.fit(data)
         m = from_spark_live(model, dataset=data, feature_names=["a", "b"])
         ops = [n.op for n in m.nodes]
-        assert "Concat" in ops
-        assert "Linear" in ops
-        # Inputs: per-column FLOAT64 scalars (a, b)
-        assert {i.name for i in m.inputs} == {"a", "b"}
-        for i in m.inputs:
-            assert i.type.dtype == omle.DataType.FLOAT64
-            assert i.type.shape == [-1]
-        # Schema features also use FLOAT64
+        # Two double columns: one input, X [N, 2], whose features name them,
+        # and the VectorAssembler is that input itself (no Concat).
+        assert ops == ["Linear"]
+        _matrix_input(m, ["a", "b"])
         assert all(f.type.dtype == omle.DataType.FLOAT64 for f in schema_features(m))
-        # Concat (VectorAssembler): node name, output name, dtype, shape, field_names
-        concat_node = next(n for n in m.nodes if n.op == "Concat")
-        assert concat_node.name == "vector_assembler"
-        co = concat_node.outputs[0]
-        assert co.name == "features"                     # outputCol
-        assert co.type.dtype  == omle.DataType.FLOAT64
-        assert co.type.shape  == [-1, 2]                 # 2 input columns
-        assert co.field_names == ["a", "b"]              # inputCols
+        assert [i.name.value for i in m.nodes[0].inputs] == ["X"]
         # Model outputs: Spark column names, correct dtypes and shapes
         out_map = {o.name: o for o in m.outputs}
         assert "prediction"  in out_map
@@ -1312,8 +1297,55 @@ class TestPipeline:
         assert out_map["probability"].type.dtype == omle.DataType.FLOAT64
         assert out_map["probability"].type.shape == [-1, 2]
 
+    @pytest.mark.parametrize("sql_type", ["float", "double", "int", "bigint"])
+    def test_same_type_columns_are_one_input(self, spark, sql_type):
+        """Numeric columns of one Spark SQL type are one matrix input, whatever
+        the type: Spark reads them all as doubles, and so does the model."""
+        from pyspark.sql import functions as SF
+        rows = [(1.0, 2.0, 0.0), (3.0, 1.0, 1.0), (5.0, 6.0, 0.0), (7.0, 3.0, 1.0)]
+        data = spark.createDataFrame(rows, ["a", "b", "label"]).select(
+            SF.col("a").cast(sql_type).alias("a"), SF.col("b").cast(sql_type).alias("b"),
+            "label")
+        model = Pipeline(stages=[
+            F.VectorAssembler(inputCols=["a", "b"], outputCol="features"),
+            C.LogisticRegression(maxIter=5),
+        ]).fit(data)
+        m = from_spark_live(model, dataset=data)
+        _matrix_input(m, ["a", "b"])
+        assert m.verification is not None
+        import omle_runtime
+        omle_runtime.load_bytes(omle.to_proto_bytes(m))  # runs its verification cases
+
+    def test_mixed_type_columns_stay_separate(self, spark):
+        """A column of another type keeps every column an input of its own."""
+        from pyspark.sql import functions as SF
+        rows = [(1.0, 2.0, 0.0), (3.0, 1.0, 1.0), (5.0, 6.0, 0.0), (7.0, 3.0, 1.0)]
+        data = spark.createDataFrame(rows, ["a", "b", "label"]).select(
+            "a", SF.col("b").cast("float").alias("b"), "label")
+        model = Pipeline(stages=[
+            F.VectorAssembler(inputCols=["a", "b"], outputCol="features"),
+            C.LogisticRegression(maxIter=5),
+        ]).fit(data)
+        m = from_spark_live(model, dataset=data)
+        assert [i.name for i in m.inputs] == ["a", "b"]
+        assert all(i.type.shape == [-1] for i in m.inputs)
+        assert "Concat" in [n.op for n in m.nodes]
+
+    def test_saved_pipeline_alone_keeps_columns_separate(self, spark, tmp_path):
+        """A saved pipeline records no column types: each column stays an input."""
+        data = spark.createDataFrame(
+            [(1.0, 2.0, 0.0), (3.0, 1.0, 1.0), (5.0, 6.0, 0.0), (7.0, 3.0, 1.0)],
+            ["a", "b", "label"])
+        Pipeline(stages=[
+            F.VectorAssembler(inputCols=["a", "b"], outputCol="features"),
+            C.LogisticRegression(maxIter=5),
+        ]).fit(data).save(str(tmp_path / "p"))
+        assert [i.name for i in from_spark(str(tmp_path / "p")).inputs] == ["a", "b"]
+
     def test_mixed_numeric_assembler_rf_pipeline(self, spark_mixed_df):
-        """VectorAssembler from scalar numeric/int columns + RandomForest."""
+        """VectorAssembler from scalar numeric/int columns + RandomForest: the
+        columns differ in type (double, double, int), so each stays an input
+        of its own and the VectorAssembler is a Concat."""
         pipeline = Pipeline(stages=[
             F.VectorAssembler(inputCols=["size", "weight", "is_premium"], outputCol="features"),
             C.RandomForestClassifier(featuresCol="features", numTrees=5, maxDepth=2, seed=42),
@@ -1526,12 +1558,8 @@ class TestPipeline:
         assert "Derive" in ops
         assert "Concat" in ops
         assert "Linear" in ops
-        in_map = {i.name: i for i in m.inputs}
-        assert "a" in in_map
-        assert "b" in in_map
-        for inp in m.inputs:
-            assert inp.type.dtype == omle.DataType.FLOAT64
-            assert inp.type.shape == [-1]
+        # a and b are one matrix input; the Derive reads its fields.
+        _matrix_input(m, ["a", "b"])
         # Derive node creates intermediate column named after the SQL alias
         derive_node = next(n for n in m.nodes if n.op == "Derive")
         assert derive_node.outputs[0].name == "ab"
@@ -1600,11 +1628,7 @@ class TestSQLTransformer:
             assert nd.outputs[0].role == omle.OutputRole.TRANSFORMED_VALUE
             assert nd.outputs[0].type.dtype == omle.DataType.FLOAT64
             assert nd.outputs[0].type.shape == [-1]
-        in_map = {i.name: i for i in m.inputs}
-        assert in_map["a"].type.dtype == omle.DataType.FLOAT64
-        assert in_map["a"].type.shape == [-1]
-        assert in_map["b"].type.dtype == omle.DataType.FLOAT64
-        assert in_map["b"].type.shape == [-1]
+        _matrix_input(m, ["a", "b"])
         out_map = {o.name: o for o in m.outputs}
         assert set(out_map) == {"add", "sub", "mul", "div"}
         for o in m.outputs:
@@ -1855,10 +1879,7 @@ class TestSQLTransformer:
     def test_passthrough_columns_unchanged(self, num_df):
         """SELECT * passes through all input columns; only aliased expressions become Derive nodes."""
         m = self._run(num_df, "SELECT *, a + b AS ab FROM __THIS__", feature_names=["a", "b"])
-        assert {i.name for i in m.inputs} == {"a", "b"}
-        for inp in m.inputs:
-            assert inp.type.dtype == omle.DataType.FLOAT64
-            assert inp.type.shape == [-1]
+        _matrix_input(m, ["a", "b"])
         assert set(self._derive_map(m)) == {"ab"}
         nd = self._derive_map(m)["ab"]
         assert nd.outputs[0].role == omle.OutputRole.TRANSFORMED_VALUE
@@ -2015,12 +2036,7 @@ class TestSavedPipeline:
         fitted.save(save_path)
 
         m = from_spark_live(PipelineModel.load(save_path), dataset=data, feature_names=["a", "b"])
-        input_names = {inp.name for inp in m.inputs}
-        assert "a" in input_names
-        assert "b" in input_names
-        for inp in m.inputs:
-            assert inp.type.dtype == omle.DataType.FLOAT64
-            assert inp.type.shape == [-1]
+        _matrix_input(m, ["a", "b"])
         output_names = {o.name for o in m.outputs}
         assert "prediction" in output_names
         assert "probability" in output_names
@@ -2304,6 +2320,27 @@ class TestPredictionMatch:
         omle_out    = _to_omle(from_spark_live(spark_model, dataset=binary_df)).transform(binary_df)
         np.testing.assert_array_equal(_omle_pred(omle_out), _spark_pred(spark_out))
 
+    def test_matrix_input_scores_the_raw_dataframe(self, spark):
+        """Numeric columns of one type are one matrix input, X; omle-spark
+        reads the DataFrame's columns its features name, in the model's order
+        whatever their order in the DataFrame, with no VectorAssembler."""
+        rng = np.random.default_rng(3)
+        rows = [(float(a), float(b), float(c), float(a + 2 * b - c > 0))
+                for a, b, c in rng.normal(size=(60, 3))]
+        train = spark.createDataFrame(rows, ["a", "b", "c", "label"])
+        model = Pipeline(stages=[
+            F.VectorAssembler(inputCols=["b", "c", "a"], outputCol="features"),
+            F.StandardScaler(inputCol="features", outputCol="scaled"),
+            C.LogisticRegression(featuresCol="scaled", maxIter=20),
+        ]).fit(train)
+        m = from_spark_live(model, dataset=train)
+        _matrix_input(m, ["b", "c", "a"])
+        raw = train.select("label", "a", "c", "b")
+        omle_out = _to_omle(m).transform(raw)
+        spark_out = model.transform(raw)
+        np.testing.assert_array_equal(_omle_pred(omle_out), _spark_pred(spark_out))
+        np.testing.assert_allclose(_omle_prob(omle_out), _spark_prob(spark_out), atol=1e-12)
+
     def test_logistic_regression_binary_probability(self, binary_df):
         spark_model = C.LogisticRegression(maxIter=20).fit(binary_df)
         spark_out   = spark_model.transform(binary_df)
@@ -2483,9 +2520,15 @@ def _runtime_columns(m, frame):
     from omle_runtime import _ext
     model = rt.load_bytes(omle.to_proto_bytes(m))
     names = [i.name for i in m.inputs]
+    outputs = [o.name for o in m.outputs]
+    if len(model.inputs) == 1 and model.inputs[0].feature_names:
+        # One matrix input whose features name the frame's columns, as
+        # omle-spark reads them.
+        X = frame[model.inputs[0].feature_names].to_numpy(dtype=np.float64)
+        return _ext.model_predict(model._ptr, {names[0]: X}, outputs)
     arrays = [frame[n].to_numpy(dtype=object if i.type.dtype == omle.DataType.STRING
                                 else np.float64) for n, i in zip(names, m.inputs, strict=True)]
-    return _ext.model_predict_columns(model._ptr, names, arrays, [o.name for o in m.outputs])
+    return _ext.model_predict_columns(model._ptr, names, arrays, outputs)
 
 
 def _runtime_format():
@@ -2528,8 +2571,9 @@ class TestMultiColumnStages:
             # A non-NaN missingValue: an expression per column, each its own output.
             assert [o.name for o in m.outputs] == out_cols
             case = m.verification.cases[0]
+            # One input, X: the two columns side by side, row by row.
             inputs = [m.get_tensor_entry(r.id).dense.float64_data for r in case.inputs]
-            assert inputs == [[1., 2., 0., 3.], [4., 0., 6., 7.]]
+            assert inputs == [[1., 4., 2., 0., 0., 6., 3., 7.]]
             return
         assert len(m.outputs) == 1
         spec = m.outputs[0]
@@ -2545,8 +2589,9 @@ class TestMultiColumnStages:
         assert m.verification is not None and m.verification.cases
         if isinstance(model, (F.Binarizer, F.Bucketizer)):
             case = m.verification.cases[0]
+            # One input, X: the two columns side by side, row by row.
             inputs = [m.get_tensor_entry(r.id).dense.float64_data for r in case.inputs]
-            assert inputs == [[1., 3.], [4., 7.]]
+            assert inputs == [[1., 4., 3., 7.]]
             expected = m.get_tensor_entry(case.expected_outputs[0].id).dense
             assert expected.float64_data == [0., 0., 1., 1.]
 
@@ -2611,11 +2656,12 @@ class TestMultiColumnStages:
         result = omle.validate(m)
         assert result.is_valid, result
         ops = [n.op for n in m.nodes]
-        # The Imputer on raw input columns is their missing policy instead.
-        assert "Imputer" not in ops
-        policies = {i.name: i.features[0].missing_value_policy for i in m.inputs
-                    if i.features and i.name in flt}
-        assert policies == {c: omle.MissingValuePolicy.MISSING_AS_VALUE for c in flt}
+        # The Imputer stays a node: its outputCols are columns of its own,
+        # and the inputs keep no missing policy.
+        imputer = next(n for n in m.nodes if n.op == "Imputer")
+        assert imputer.outputs[0].field_names == [c + "_imp" for c in flt]
+        assert all(f.missing_value_policy == omle.MissingValuePolicy.MISSING_PROPAGATE
+                   for i in m.inputs for f in i.features)
         # StringIndexer (handleInvalid='keep'), plus, under the encoder's own
         # 'keep', the mapping of invalid indices onto its extra category.
         assert ops.count("OrdinalEncoder") == (2 if ohe_invalid == "keep" else 1)
@@ -2653,7 +2699,7 @@ class TestMultiColumnStages:
 
         Only a stage that reads every column of the indexer's output, in order,
         reads it whole; here the assembler interleaves them with a number, so
-        each column is still taken from the [n, k] output on its own.
+        it reads each column of the [n, k] output by field.
         """
         omr = pytest.importorskip("omle_runtime")
         df = spark.createDataFrame(
@@ -2669,7 +2715,12 @@ class TestMultiColumnStages:
         m = from_spark_live(fitted, dataset=df)
         result = omle.validate(m)
         assert result.is_valid, result
-        assert [n.op for n in m.nodes].count("TakeSlots") == 2
+        # Each is read by field, with no TakeSlots.
+        assert "TakeSlots" not in [n.op for n in m.nodes]
+        concat = next(n for n in m.nodes if n.op == "Concat")
+        assert [(i.name.value, i.name.field) for i in concat.inputs] == [
+            (concat.inputs[0].name.value, "t_idx"), ("v", ""),
+            (concat.inputs[0].name.value, "s_idx")]
         probes = spark.createDataFrame([("zz", None, 2.5, 0)], "s string, t string, v double, label int")
         test = df.unionByName(probes)
         want = np.array([r.probability.toArray() for r in

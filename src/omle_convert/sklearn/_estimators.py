@@ -102,7 +102,7 @@ def convert_estimator_to_node(
     from ._more import unwrap
     from ._transformers import label_outputs
     n_before = len(builder.nodes)
-    with builder.at_precision_of(unwrap(estimator)):
+    with builder.source_step(estimator, unwrap(estimator)), builder.at_precision_of(unwrap(estimator)):
         names = _convert_estimator_to_node(estimator, input_name, task, n_classes, builder,
                                            name_prefix=name_prefix)
         label_outputs(builder.nodes[n_before:], builder.precision)

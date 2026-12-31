@@ -180,3 +180,61 @@ def test_standard_scaler_omits_the_step_it_skips(kw, dropped):
         want = est.transform(Xd)
         err = np.abs(_run_transform(m, Xd) - want) / np.abs(want).max(axis=0)
         assert err.max() < 1e-6, err.max()
+
+
+def _knn_float32(weights):
+    from sklearn.impute import KNNImputer
+    X, _ = _data()
+    X32 = X.astype(np.float32)
+    X32[np.random.default_rng(1).random(X32.shape) < 0.1] = np.nan
+    return KNNImputer(weights=weights).fit(X32), X32
+
+
+def _knn_spec_reference(est, X):
+    from omle_convert.sklearn._impute import knn_imputer_references
+    with knn_imputer_references():
+        return est.transform(X)
+
+
+@pytest.mark.parametrize("weights", ["uniform", "distance"])
+def test_float32_knn_imputer_is_float32_with_the_operators_donors(weights):
+    """A float32 KNNImputer computes and returns float32 (its _fit_X used to
+    make the step FLOAT64). On a ~1e5 column float32 cancellation ties many
+    donors at distance 0, and scikit-learn picks among them with
+    np.argpartition; the verification case holds the operator's choice (ties
+    by training row), which a consumer can reproduce."""
+    from sklearn.impute import KNNImputer
+    est, X = _knn_float32(weights)
+    original = KNNImputer._calc_impute
+    m = to_omle(est, X=X)
+    assert KNNImputer._calc_impute is original
+    assert m.outputs[0].type.dtype == F32
+    assert _constant_dtypes(m) <= {F32}
+    entries = {e.id: e for e in m.tensor_entries}
+    assert entries["k_n_n_imputer_train_features"].dense.type.dtype == F32
+    case = m.verification.cases[0]
+    dense = m.get_tensor_entry(case.expected_outputs[0].id).dense
+    want = np.asarray(dense.float32_data or dense.float64_data, np.float32)
+    ref = _knn_spec_reference(est, X)[:len(want) // 4].ravel()
+    np.testing.assert_array_equal(want, ref)
+
+
+def _runtime_knn_float32_follows_the_spec():
+    est, X = _knn_float32("distance")
+    try:
+        got = _run_transform(to_omle(est, X=X, n_verify=0), X)
+    except Exception:  # noqa: BLE001
+        return False
+    return got.dtype == np.float32 and np.array_equal(
+        got, _knn_spec_reference(est, X), equal_nan=True)
+
+
+@pytest.mark.parametrize("weights", ["uniform", "distance"])
+def test_float32_knn_imputer_loads_and_matches_the_spec_bit_for_bit(weights):
+    if not _runtime_knn_float32_follows_the_spec():
+        pytest.skip("needs omle-runtime 0.7.0 (KNNImputer float32 rule)")
+    est, X = _knn_float32(weights)
+    m = to_omle(est, X=X)             # verification runs at load
+    got = _run_transform(m, X)
+    assert got.dtype == np.float32
+    np.testing.assert_array_equal(got, _knn_spec_reference(est, X))

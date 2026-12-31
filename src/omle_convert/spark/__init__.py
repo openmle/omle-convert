@@ -81,6 +81,32 @@ def from_spark(
         Copyright notice stored in ``ModelMetadata.copyright``
         (e.g. ``"© 2025 Acme Corp"``).
     """
+    return _from_spark(
+        spark_save_path,
+        feature_names=feature_names,
+        n_features=n_features,
+        target_name=target_name,
+        class_labels=class_labels,
+        model_name=model_name,
+        model_version=model_version,
+        copyright=copyright,
+    )
+
+
+def _from_spark(
+    spark_save_path: str,
+    *,
+    feature_names: Optional[list[str]],
+    n_features: int,
+    target_name: Optional[str],
+    class_labels: Optional[list],
+    model_name: str,
+    model_version: str,
+    copyright: str,
+    column_types: Optional[dict] = None,
+) -> omle.OMLEModel:
+    """from_spark, with the DataFrame's column types when they are known
+    (from_spark_live): numeric columns of one type are one matrix input."""
     meta = _read_metadata(spark_save_path)
     # RFormulaModel, ALSModel and stages with several inputCols convert as
     # pipelines of their own (see converts_as_pipeline).
@@ -94,6 +120,7 @@ def from_spark(
             model_name=model_name,
             model_version=model_version,
             copyright=copyright,
+            column_types=column_types,
         )
     return from_saved_model(
         spark_save_path,
@@ -187,7 +214,7 @@ def from_spark_live(
     save_path = os.path.join(tmp, "model")
     try:
         model.save(save_path)
-        omle_model = from_spark(
+        omle_model = _from_spark(
             save_path,
             feature_names=feature_names,
             n_features=n_features,
@@ -196,6 +223,8 @@ def from_spark_live(
             model_name=model_name,
             model_version=model_version,
             copyright=copyright,
+            column_types=None if dataset is None else {
+                f.name: f.dataType.simpleString() for f in dataset.schema.fields},
         )
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -297,7 +326,13 @@ def _attach_auxiliary(
     # Multi-col transformer (e.g. Imputer): stack all inputCols into a 2-D matrix.
     # Single-tensor input: extract the assembled feature vector as numpy.
     input_names = [s.name for s in omle_model.inputs]
-    if len(input_names) > 1 and all(c in dataset.columns for c in input_names):
+    matrix_cols = _named_matrix_columns(omle_model)
+    if matrix_cols and all(c in dataset.columns for c in matrix_cols):
+        # One matrix input whose features name DataFrame columns: those
+        # columns, in its order, as float64 (a null is NaN).
+        X_in = (dataset.select(matrix_cols).toPandas()
+                .apply(lambda c: c.astype("float64")).to_numpy(dtype=np.float64))
+    elif len(input_names) > 1 and all(c in dataset.columns for c in input_names):
         # Several model inputs, all DataFrame columns (per-column inputs, or a
         # feature vector with a GLM's offset column): mapped by name.
         X_in = dataset.select(input_names).toPandas()
@@ -445,6 +480,24 @@ def _attach_auxiliary(
         n_sample=n_sample, verify_atol=verify_atol, verify_rtol=verify_rtol,
         random_state=random_state,
     )
+
+
+def _named_matrix_columns(omle_model: omle.OMLEModel) -> list:
+    """The column names of the model's one matrix input, from its features
+    (a name range expanded), or [] when it has another input or they do not
+    name every column."""
+    if len(omle_model.inputs) != 1:
+        return []
+    spec = omle_model.inputs[0]
+    shape = list(spec.type.shape) if spec.type is not None else []
+    if len(shape) != 2 or shape[1] <= 0:
+        return []
+    names = [""] * shape[1]
+    for f in spec.features:
+        for k, col in enumerate(f.expand_names()):
+            if 0 <= f.index + k < len(names):
+                names[f.index + k] = col
+    return names if all(names) else []
 
 
 def _column_matrix(col_data):

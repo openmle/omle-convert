@@ -21,6 +21,7 @@ pytestmark = pytest.mark.skipif(not HAS_PYSPARK, reason="pyspark not installed")
 import numpy as np
 
 import omle
+from omle.ir.enums import TaskType
 from omle_convert.spark import from_spark
 
 # ── Fixtures ───────────────────────────────────────────────────────────────────
@@ -237,6 +238,8 @@ class TestFeatureTransformers:
         assert omle.validate(m).is_valid, str(omle.validate(m))
         node = next(n for n in m.nodes if n.op == "Linear")
         assert node.domain == "omle.ml"
+        assert node.linear.task_type == TaskType.TRANSFORM
+        assert node.metadata["omle.source.class"] == "org.apache.spark.ml.feature.PCAModel"
         tv = node.linear.coefficients
         coef = tv.tensor or next(e.dense for e in m.tensor_entries if e.id == tv.tensor_ref.id)
         assert coef.type.shape == [2, 3]  # k=2 components over the 3 features
@@ -861,6 +864,18 @@ class TestIntegration:
         m = from_spark(str(tmp_path / "pca_lr"))
         assert omle.validate(m).is_valid, str(omle.validate(m))
         assert [n.op for n in m.nodes] == ["Linear", "Linear"]  # the PCA, then the LR
+        # A transform, not a model, told from the LR by its task type, and
+        # each node names the stage it came from (omle.source.*).
+        pca, lr = m.nodes
+        assert pca.linear.task_type == TaskType.TRANSFORM
+        assert lr.linear.task_type == TaskType.BINARY
+        uids = [s.uid for s in fitted.stages]
+        assert [dict(n.metadata) for n in m.nodes] == [
+            {"omle.source.framework": "spark", "omle.source.class": cls, "omle.source.step": uid}
+            for cls, uid in zip(["org.apache.spark.ml.feature.PCAModel",
+                                 "org.apache.spark.ml.classification.LogisticRegressionModel"], uids,
+                                 strict=True)]
+        assert not omle.validate(m).warnings
 
     def test_mixed_type_indexer_assembler_lr(self, spark_mixed_df, tmp_path):
         """StringIndexer + VectorAssembler (float index + numerics) + LR on raw mixed-type data."""
@@ -1410,10 +1425,19 @@ def _omle_runtime(path):
 
 
 def _predict_columns(rt, columns: dict, outputs: list):
-    """Run named per-column inputs and return the named outputs, column-stacked."""
+    """Run named per-column inputs and return the named outputs, column-stacked.
+
+    A matrix input whose features name the columns gets them stacked, in its
+    order, as omle-spark reads them from a DataFrame."""
     from omle_runtime import _ext
-    res = _ext.model_predict_columns(rt._ptr, list(columns),
-                                     [np.asarray(v) for v in columns.values()], outputs)
+    if len(rt.inputs) == 1 and rt.inputs[0].feature_names and \
+            set(rt.inputs[0].feature_names) <= set(columns):
+        X = np.column_stack([np.asarray(columns[c], dtype=np.float64)
+                             for c in rt.inputs[0].feature_names])
+        res = _ext.model_predict(rt._ptr, {rt.inputs[0].name: X}, outputs)
+    else:
+        res = _ext.model_predict_columns(rt._ptr, list(columns),
+                                         [np.asarray(v) for v in columns.values()], outputs)
     return np.column_stack([np.asarray(res[o]).reshape(len(next(iter(columns.values()))), -1)
                             for o in outputs])
 

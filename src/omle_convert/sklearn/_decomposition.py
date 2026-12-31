@@ -1,6 +1,8 @@
 """sklearn.decomposition → OMLE feature operators."""
 from __future__ import annotations
 
+import contextlib
+
 import numpy as np
 
 import omle
@@ -50,9 +52,10 @@ def _pca(t, input_name: str, prefix: str, builder: Builder) -> str:
         domain="omle.ml",
         op="Linear",
         inputs=[omle.NodeInput(name=input_name)],
-        outputs=[omle.NodeOutput(name=out, type=out_type(t.n_components_))],
+        outputs=[omle.NodeOutput(name=out, type=out_type(t.n_components_),
+                                 role=omle.OutputRole.TRANSFORMED_VALUE)],
         linear=Linear(
-            task_type=TaskType.TASK_TYPE_UNSPECIFIED,
+            task_type=TaskType.TRANSFORM,
             coefficients=TensorValue.of_ref(TensorRef(id=coef_name)),
             intercept=intercept_tensor,
         ),
@@ -157,9 +160,9 @@ def _sparse_pca(t, input_name: str, prefix: str, builder: Builder) -> str:
     builder.add_node(omle.Node(
         name=out, domain="omle.ml", op="Linear",
         inputs=[omle.NodeInput(name=input_name)],
-        outputs=[omle.NodeOutput(name=out, type=out_type(k))],
+        outputs=[omle.NodeOutput(name=out, type=out_type(k), role=omle.OutputRole.TRANSFORMED_VALUE)],
         linear=Linear(
-            task_type=TaskType.TASK_TYPE_UNSPECIFIED,
+            task_type=TaskType.TRANSFORM,
             coefficients=TensorValue.of_ref(TensorRef(id=coef_name)),
             intercept=TensorValue.of_tensor(IRTensor(
                 float64_data=list(np.ravel(intercept)),
@@ -193,6 +196,67 @@ def _nmf(t, input_name: str, prefix: str, builder: Builder) -> str:
         builder.attr_float("l1_reg", n_features * alpha_w * l1_ratio),
         builder.attr_float("l2_reg", n_features * alpha_w * (1.0 - l1_ratio)),
     ], builder, output_type=out_type(t.components_.shape[0]))
+
+
+def _nmf_exact_codes(t, X):
+    """What the NMF operator computes: each row's exact minimizer over w >= 0
+    of 0.5 ||x - w H||^2 + l1 sum(w) + 0.5 l2 ||w||^2, in X's dtype. With
+    A = H H^T + l2 I = L L^T that is NNLS on (L^T, L^-1 (H x - l1)). None
+    when A is not positive definite (the minimizer is not unique)."""
+    import scipy.sparse as sp
+    from scipy.linalg import solve_triangular
+    from scipy.optimize import nnls
+    H = np.asarray(t.components_, dtype=np.float64)
+    n_components, n_features = H.shape
+    alpha_w = float(getattr(t, "alpha_W", 0.0))
+    l1_ratio = float(getattr(t, "l1_ratio", 0.0))
+    l1 = n_features * alpha_w * l1_ratio
+    l2 = n_features * alpha_w * (1.0 - l1_ratio)
+    try:
+        L = np.linalg.cholesky(H @ H.T + l2 * np.eye(n_components))
+    except np.linalg.LinAlgError:
+        return None
+    dtype = X.dtype
+    Xd = X.toarray() if sp.issparse(X) else np.asarray(X)
+    B = solve_triangular(L, (Xd.astype(np.float64) @ H.T - l1).T, lower=True)
+    return np.array([nnls(L.T, B[:, i])[0] for i in range(B.shape[1])],
+                    dtype=dtype).reshape(-1, n_components)
+
+
+@contextlib.contextmanager
+def nmf_exact_references():
+    """Within this block NMF.transform returns the NMF operator's exact
+    solution. scikit-learn's transform stops its coordinate descent at a
+    tolerance measured over the whole batch, and on badly scaled columns
+    that left it far from the minimum: the verification case then held
+    values no correct consumer computes, and the model failed to load.
+    (A class-level patch, so not for concurrent conversions.)"""
+    from sklearn.decomposition import NMF
+    original = NMF._fit_transform
+
+    def _fit_transform(self, X, y=None, W=None, H=None, update_H=True):
+        # The converter refuses every other beta_loss.
+        if not update_H and self.beta_loss in ("frobenius", 2, 2.0):
+            codes = _nmf_exact_codes(self, X)
+            if codes is not None:
+                return codes, self.components_, 0
+        return original(self, X, y=y, W=W, H=H, update_H=update_H)
+
+    NMF._fit_transform = _fit_transform
+    try:
+        yield
+    finally:
+        NMF._fit_transform = original
+
+
+@contextlib.contextmanager
+def operator_references():
+    """Reference outputs as the operators define them, where scikit-learn's
+    own are not reproducible: NMF solved exactly, KNNImputer's donors in
+    the operator's order."""
+    from ._impute import knn_imputer_references
+    with nmf_exact_references(), knn_imputer_references():
+        yield
 
 
 def _lda(t, input_name: str, prefix: str, builder: Builder) -> str:

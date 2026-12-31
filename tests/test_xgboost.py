@@ -1924,3 +1924,45 @@ class TestXGBRankerRuntime:
         X, _ = regression_data
         m = _load_runtime(from_xgboost(xgb_ranker))
         assert m.predict(X).dtype == np.float32
+
+
+class TestXGBBoosterFromDataFrame:
+    """A bare Booster trained on a DataFrame keeps its feature names and
+    refuses data without them: verification predicted on a plain array and
+    failed ("data did not contain feature names")."""
+
+    @pytest.fixture()
+    def frame(self):
+        import pandas as pd
+        rs = np.random.RandomState(0)
+        X = pd.DataFrame(rs.randn(120, 3).astype(np.float32), columns=["a", "b", "c"])
+        return X, (X.a + X.b > 0).astype(int)
+
+    @pytest.mark.parametrize("as_array", [False, True])
+    def test_binary(self, frame, as_array):
+        X, y = frame
+        booster = xgb.XGBClassifier(n_estimators=5).fit(X, y).get_booster()
+        m = from_xgboost(booster, X=X.values if as_array else X)
+        assert m.verification is not None and m.verification.cases
+        want = booster.predict(xgb.DMatrix(X))
+        np.testing.assert_allclose(_load_runtime(m).predict_proba(X.values)[:, 1], want, rtol=1e-5, atol=1e-6)
+
+    def test_regression(self, frame):
+        X, _ = frame
+        booster = xgb.XGBRegressor(n_estimators=5).fit(X, X.a * 2).get_booster()
+        m = from_xgboost(booster, X=X)
+        assert m.verification is not None and m.verification.cases
+        np.testing.assert_allclose(_load_runtime(m).predict(X.values), booster.predict(xgb.DMatrix(X)),
+                                   rtol=1e-5, atol=1e-6)
+
+    def test_categorical(self, frame):
+        import pandas as pd
+        X, y = frame
+        X = X.assign(c=pd.Categorical(np.where(X.c > 0, "u", "v")))
+        booster = xgb.XGBClassifier(n_estimators=5, enable_categorical=True,
+                                    tree_method="hist").fit(X, y).get_booster()
+        # The categorical column is predicted on too: a numeric-only array
+        # dropped it.
+        m = from_xgboost(booster, X=X)
+        assert m.verification is not None and m.verification.cases
+        assert omle.validate(m).is_valid
