@@ -28,9 +28,49 @@ class Builder(SourceStamps):
         self._namespaces: set = set()
         self.n_classes: int = 0   # set by multiclass loaders; 0 = unknown/binary
         self.n_features: int = -1  # set by estimator loaders; -1 = unknown
+        # Tensors known to hold strings: string model inputs, and the string
+        # columns SQLTransformer statements make (CAST parses these).
+        self.string_tensors: set = set()
+        # Tensors holding dates ('D') or timestamps ('T'), and the time zone
+        # Spark reads timestamps in: "UTC" or "+HH:MM", None when not known
+        # (session_zone names a zone the spec cannot read).
+        self.temporal_tensors: dict = {}
+        self.time_zone: Optional[str] = None
+        self.session_zone: Optional[str] = None
+        # Spark's ANSI mode: a malformed cast or a division by zero raises (a
+        # row error) where it is otherwise null.
+        self.ansi: bool = False
+        # Input columns' Spark SQL types (simpleString), where known.
+        self.column_types: dict = {}
         # The pipeline's estimator node, once loaded. Stages after it (such as
         # IndexToString) add nodes, so the estimator is no longer nodes[-1].
         self.estimator_node: Optional[omle.Node] = None
+        # Every estimator node of the pipeline, in order; estimator_node is the
+        # last. Their outputs are model outputs even when a later stage reads
+        # them, and each has its own number of classes (est_classes, by name).
+        self.estimator_nodes: List[omle.Node] = []
+        self.est_classes: dict = {}
+        # Nodes after an estimator that give its prediction instead of it: a
+        # classifier's thresholds (_apply_thresholds). Estimator node name ->
+        # those nodes, renamed with it.
+        self.prediction_nodes: dict = {}
+        # Outputs a node must give but the model does not: the estimator's own
+        # prediction, when its thresholds replace it. Neither renamed nor a
+        # model output.
+        self.hidden_outputs: set = set()
+        # Nodes to drop at the end when nothing reads their outputs.
+        self.optional_nodes: List[omle.Node] = []
+        # The pipeline's columns -> tensors, once loaded; and the columns the
+        # caller asked for as the model's outputs (_select_outputs), if any.
+        self.column_map = None
+        self.selected: List[str] = []
+        self.selected_inputs: dict = {}   # a selected model input -> its type
+        # Columns built only when selected: name -> a function that builds it
+        # and returns its output's name (spark/_outputs.py).
+        self.lazy_columns: dict = {}
+        # SQLTransformer: a computed expression without an alias -> the name
+        # Spark gives its column (from_spark_live asks Spark).
+        self.sql_names: dict = {}
         # Tensors Spark would tag as nominal (StringIndexer outputs): tensor name
         # → number of categories. Interaction one-hot encodes those inputs.
         self.nominal_sizes: dict = {}
@@ -40,6 +80,9 @@ class Builder(SourceStamps):
         # Spark column → the labels its values index (a StringIndexer's), so
         # a one-hot encoding of it can name its columns <outputCol>_<label>.
         self.column_labels: dict = {}
+        # A classifier's prediction column -> the labels its indices stand for,
+        # when a StringIndexer of the pipeline indexed its label column.
+        self.prediction_labels: dict = {}
         # A matrix input the raw columns form (see _matrix_input_name): its
         # name → the columns it holds, in order, for the stages that need a
         # width or a name for each column.

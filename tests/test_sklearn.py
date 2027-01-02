@@ -5746,20 +5746,21 @@ _TEXT_DOCS = [
 ]
 
 
-def _text_pipeline_matches(vectorizer, *more):
+def _text_pipeline_matches(vectorizer, *more, docs=None):
     from sklearn.linear_model import LinearRegression
     from sklearn.pipeline import make_pipeline
+    docs = _TEXT_DOCS if docs is None else docs
     pipe = make_pipeline(vectorizer, *more, LinearRegression())
-    feats = make_pipeline(vectorizer, *more).fit(_TEXT_DOCS).transform(_TEXT_DOCS)
-    lr = pipe[-1].fit(feats, np.zeros(len(_TEXT_DOCS)))
+    feats = make_pipeline(vectorizer, *more).fit(docs).transform(docs)
+    lr = pipe[-1].fit(feats, np.zeros(len(docs)))
     rng = np.random.default_rng(0)
     lr.coef_ = rng.normal(size=feats.shape[1])     # every column counts
     lr.intercept_ = 0.25
     got = np.asarray(_load_runtime(from_sklearn(pipe)).predict(
-        np.array(_TEXT_DOCS, dtype=object))).ravel()
+        np.array(docs, dtype=object))).ravel()
     if np.isnan(got).any() or not np.isfinite(got).all():
         pytest.fail("runtime returned non-finite values")
-    np.testing.assert_allclose(got, pipe.predict(_TEXT_DOCS), rtol=1e-9, atol=1e-9)
+    np.testing.assert_allclose(got, pipe.predict(docs), rtol=1e-9, atol=1e-9)
 
 
 @pytest.mark.parametrize("kwargs", [
@@ -5814,10 +5815,48 @@ def test_hashing_vectorizer_values(kwargs):
     _text_pipeline_matches(HashingVectorizer(**kwargs))
 
 
+@pytest.mark.parametrize("make", ["CountVectorizer", "TfidfVectorizer", "HashingVectorizer"])
+@pytest.mark.parametrize("kwargs", [
+    {"strip_accents": "unicode"},
+    {"strip_accents": "ascii"},
+    {"strip_accents": "unicode", "lowercase": False},
+    {"strip_accents": "ascii", "analyzer": "char", "ngram_range": (1, 2)},
+    {"strip_accents": "unicode", "analyzer": "char_wb", "ngram_range": (2, 3)},
+    {"token_pattern": r"(\w\w+)"},                   # the group is the token
+    {"token_pattern": r"(?u)\b(\w+)\b", "strip_accents": "unicode", "ngram_range": (1, 2)},
+])
+def test_strip_accents_and_capturing_groups(make, kwargs):
+    """omle.text 0.3's StripAccents and RegexTokenizer group, as scikit-learn."""
+    import sklearn.feature_extraction.text as text
+    if not _runtime_has_unicode_text():
+        pytest.skip("needs omle-runtime 0.5.4 (Unicode text operators)")
+    extra = {"n_features": 64, "alternate_sign": False} if make == "HashingVectorizer" else {}
+    _text_pipeline_matches(getattr(text, make)(**kwargs, **extra))
+
+
+def test_a_group_inside_the_match():
+    """A group that is part of the match: on the runtime's ASCII classes (the
+    converter warns), so on ASCII text."""
+    from sklearn.feature_extraction.text import CountVectorizer
+    if not _runtime_has_unicode_text():
+        pytest.skip("needs omle-runtime 0.5.4 (Unicode text operators)")
+    docs = [d for d in _TEXT_DOCS if d.isascii()]
+    with pytest.warns(Warning, match="ASCII"):
+        _text_pipeline_matches(CountVectorizer(token_pattern=r"(\w)\w+"), docs=docs)
+
+
+def test_a_capturing_group_matching_empty_text_refuses():
+    from sklearn.feature_extraction.text import CountVectorizer
+    from sklearn.linear_model import LinearRegression
+    from sklearn.pipeline import make_pipeline
+    pipe = make_pipeline(CountVectorizer(token_pattern=r"(x?)\w\w"), LinearRegression()).fit(
+        _TEXT_DOCS[:4], np.arange(4.0))
+    with pytest.raises(NotImplementedError, match="matched empty text"):
+        from_sklearn(pipe)
+
+
 @pytest.mark.parametrize("kwargs,why", [
-    ({"analyzer": "char"}, "character n-grams"),
-    ({"strip_accents": "unicode"}, "strip_accents"),
-    ({"token_pattern": r"(\w\w+)"}, "capturing group"),
+    ({"strip_accents": lambda s: s}, "strip_accents"),
     ({"preprocessor": str.upper}, "custom preprocessor"),
 ])
 def test_text_options_without_an_omle_equivalent_refuse(kwargs, why):
@@ -5828,6 +5867,43 @@ def test_text_options_without_an_omle_equivalent_refuse(kwargs, why):
         _TEXT_DOCS[:4], np.arange(4.0))
     with pytest.raises(NotImplementedError, match=why):
         from_sklearn(pipe)
+
+
+# Whitespace runs (two spaces, a tab, U+3000), short words and non-ASCII text,
+# for the character analyzers.
+_CHAR_DOCS = _TEXT_DOCS + ["ab  c\td", "a\u3000bc  \t de", " x ", "ÀÉÎ ǅemal ΣΑΣ", "\tlead and trail\t "]
+
+
+@pytest.mark.parametrize("make", ["CountVectorizer", "TfidfVectorizer", "HashingVectorizer"])
+@pytest.mark.parametrize("kwargs", [
+    {"analyzer": "char"},
+    {"analyzer": "char", "ngram_range": (1, 3)},
+    {"analyzer": "char_wb", "ngram_range": (2, 4)},
+    {"analyzer": "char_wb", "ngram_range": (1, 5), "lowercase": False},
+    {"analyzer": "char", "ngram_range": (2, 3), "binary": True},
+])
+def test_character_analyzers_match_scikit_learn(make, kwargs):
+    """CharNGram (omle.text 0.3) under each vectorizer: the runtime's features,
+    through a linear model weighing every one, are scikit-learn's."""
+    import sklearn.feature_extraction.text as T
+    from sklearn.linear_model import LinearRegression
+    from sklearn.pipeline import make_pipeline
+    if not _runtime_has_unicode_text():
+        pytest.skip("needs omle-runtime 0.5.4 (Unicode text operators)")
+    kw = dict(kwargs)
+    if make == "HashingVectorizer":
+        kw.update(n_features=64)
+    if make == "TfidfVectorizer" and kw.pop("binary", False):
+        kw["sublinear_tf"] = True
+    vec = getattr(T, make)(**kw)
+    pipe = make_pipeline(vec, LinearRegression())
+    feats = vec.fit(_CHAR_DOCS).transform(_CHAR_DOCS)
+    lr = pipe[-1].fit(feats, np.zeros(len(_CHAR_DOCS)))
+    lr.coef_ = np.random.default_rng(0).normal(size=feats.shape[1])
+    lr.intercept_ = 0.25
+    got = np.asarray(_load_runtime(from_sklearn(pipe)).predict(
+        np.array(_CHAR_DOCS, dtype=object))).ravel()
+    np.testing.assert_allclose(got, pipe.predict(_CHAR_DOCS), rtol=1e-9, atol=1e-9)
 
 
 def _runtime_has_unicode_text() -> bool:
@@ -6266,3 +6342,31 @@ def test_every_imputer_stays_a_node(case, precision_runtime):
                for i in model.inputs for f in i.features)
     np.testing.assert_allclose(np.asarray(_load_runtime(model).predict_proba(df)),
                                pipe.predict_proba(df), rtol=0, atol=1e-12)
+
+
+@pytest.mark.parametrize("pos_label", [0, 1])
+def test_threshold_output_keeps_base_prediction_probability_and_separate_flag(pos_label):
+    from sklearn.dummy import DummyClassifier
+    from sklearn.model_selection import FixedThresholdClassifier
+    from sklearn.pipeline import make_pipeline
+    from sklearn.preprocessing import StandardScaler
+
+    from omle_convert import to_omle
+
+    X = np.arange(12).reshape(-1, 1)
+    y = np.array([0] * 8 + [1] * 4)
+    # A constant base prediction and an attainable cutoff exercise equality.
+    policy = FixedThresholdClassifier(
+        DummyClassifier(strategy="prior"), response_method="predict_proba",
+        threshold=np.mean(y == pos_label), pos_label=pos_label)
+    pipeline = make_pipeline(StandardScaler(), policy).fit(X, y)
+    graph = to_omle(pipeline, X=X, target_name="fraud", threshold_output="alert")
+    assert [o.name for o in graph.outputs] == ["fraud_pred", "fraud_prob", "alert"]
+    runtime = _load_runtime(graph)
+    np.testing.assert_array_equal(runtime.predict(X).ravel(), np.zeros(len(X)))
+    np.testing.assert_allclose(runtime.predict_proba(X), pipeline.predict_proba(X))
+    values = runtime.create_session().run(X, squeeze=False).numpy()
+    np.testing.assert_array_equal(values[:, -1], (pipeline.predict(X) == pos_label))
+    assert np.all(values[:, -1] == 1)
+    with pytest.raises(ValueError, match="output name"):
+        to_omle(pipeline, threshold_output="fraud_prob", target_name="fraud")

@@ -101,6 +101,20 @@ def _knn_mean(builder: Builder, base: str, x, fit_x, targets, k: int, metric: st
 
 def _distance(builder: Builder, base: str, x, point, d: int, metric: str, p: float) -> str:
     """The distance, [N], between each row of x and of point (both [N, d])."""
+    if metric == "haversine":
+        # The great-circle distance on the unit sphere of [latitude, longitude]
+        # in radians, in scikit-learn's order of operations.
+        col = lambda t, j, n: _core(builder, "TakeSlots", f"{base}_{n}", [t],  # noqa: E731
+                                    [omle.Attribute(name="indices", ints=[j])])
+        la, lo = col(x, 0, "lat"), col(x, 1, "lon")
+        pla, plo = col(point, 0, "plat"), col(point, 1, "plon")
+        s_lat = _fn("sin", _fn("mul", _num(0.5), _fn("sub", _ref(la), _ref(pla))))
+        s_lon = _fn("sin", _fn("mul", _num(0.5), _fn("sub", _ref(lo), _ref(plo))))
+        inner = _fn("add", _fn("mul", s_lat, s_lat),
+                    _fn("mul", _fn("mul", _fn("cos", _ref(la)), _fn("cos", _ref(pla))),
+                        _fn("mul", s_lon, s_lon)))
+        return _derive(builder, f"{base}_dist", _fn("mul", _num(2.0), _fn("asin", _fn("sqrt", inner))),
+                       [la, lo, pla, plo])
     diff = _core(builder, "WeightedSum", f"{base}_diff", [x, point],
                  [omle.Attribute(name="weights", float64s=[1.0, -1.0])], shape=(-1, d))
     if metric == "chebyshev":
@@ -131,7 +145,7 @@ def _neighbors(builder: Builder, base: str, x, nbrs, extra, k: int, owner: str):
     """For m = 1 .. k, the m-th nearest training point of each row:
     (its coordinates [N, D], its row of extra [N, E], its distance [N])."""
     fit_x = _fit_points(nbrs, owner)
-    metric, p, a = metric_space(nbrs, owner)
+    metric, p, a = metric_space(nbrs, owner, extra=("haversine",))
     # With a scaled metric the neighbours' coordinates, and so the distances
     # to them, are those of the mapped space.
     x, fit_x = in_metric_space(builder, base, x, fit_x, a)
@@ -173,7 +187,7 @@ def _isomap_radius_paths(t, input_name, prefix, builder) -> list:
     (scikit-learn raises)."""
     owner = "Isomap"
     b = f"{prefix}_iso"
-    metric, p, a = metric_space(t.nbrs_, owner)
+    metric, p, a = metric_space(t.nbrs_, owner, extra=("haversine",))
     x, fit_x = in_metric_space(builder, b, input_name, _fit_points(t.nbrs_, owner), a)
     dist = _all_distances(builder, b, x, fit_x, metric, p, owner)
     geo = np.asarray(t.dist_matrix_, dtype=np.float64)
@@ -308,7 +322,7 @@ def _kneighbors_transformer(t, input_name, prefix, builder) -> str:
     b = f"{prefix}_kng"
     if t.mode == "connectivity":
         k = int(t.n_neighbors)
-        metric, p, a = metric_space(t, owner)
+        metric, p, a = metric_space(t, owner, extra=("haversine",))
         xq, fit_q = in_metric_space(builder, b, input_name, fit_x, a)
         if metric == "cosine":
             xq, fit_q, _ = _cosine_space(builder, b, xq, fit_q, owner)
@@ -328,6 +342,25 @@ def _all_distances(builder: Builder, b: str, x, fit_x: np.ndarray, metric: str, 
                    owner: str) -> str:
     """The distance [N, n] from each row to every training row, a feature at
     a time: x_f - X_fit[:, f] is a Linear node of n outputs."""
+    if metric == "haversine":
+        # [N, n]: each row's great-circle distance to every training row, in
+        # scikit-learn's order of operations. One Derive per training row, of
+        # the row's two columns: a Derive pairs only its first input column by
+        # column, and the format has no element-wise product of two matrices.
+        n = fit_x.shape[0]
+        lat = _core(builder, "TakeSlots", f"{b}_lat", [x], [omle.Attribute(name="indices", ints=[0])])
+        lon = _core(builder, "TakeSlots", f"{b}_lon", [x], [omle.Attribute(name="indices", ints=[1])])
+        cols = []
+        for i in range(n):
+            la_i, lo_i = float(fit_x[i, 0]), float(fit_x[i, 1])
+            s_lat = _fn("sin", _fn("mul", _num(0.5), _fn("sub", _ref(lat), _num(la_i))))
+            s_lon = _fn("sin", _fn("mul", _num(0.5), _fn("sub", _ref(lon), _num(lo_i))))
+            inner = _fn("add", _fn("mul", s_lat, s_lat),
+                        _fn("mul", _fn("mul", _fn("cos", _ref(lat)), _num(float(np.cos(la_i)))),
+                            _fn("mul", s_lon, s_lon)))
+            cols.append(_derive(builder, f"{b}_dist{i}",
+                                _fn("mul", _num(2.0), _fn("asin", _fn("sqrt", inner))), [lat, lon]))
+        return cols[0] if n == 1 else _core(builder, "Concat", f"{b}_dist", cols, shape=(-1, n))
     n2 = None
     if metric == "cosine":
         x, fit_x, n2 = _cosine_space(builder, b, x, fit_x, owner)
@@ -362,7 +395,7 @@ def _radius_neighbors_transformer(t, input_name, prefix, builder) -> str:
     row within radius, 0 elsewhere."""
     owner = "RadiusNeighborsTransformer"
     b = f"{prefix}_rng"
-    metric, p, a = metric_space(t, owner)
+    metric, p, a = metric_space(t, owner, extra=("haversine",))
     input_name, fit_x = in_metric_space(builder, b, input_name, _fit_points(t, owner), a)
     dist = _all_distances(builder, b, input_name, fit_x, metric, p, owner)
     value = _ref(dist) if t.mode == "distance" else _num(1)

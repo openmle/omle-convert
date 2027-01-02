@@ -107,6 +107,7 @@ def from_sklearn(
     X=None,
     feature_names: Optional[list[str]] = None,
     target_name: str = "y",
+    threshold_output: Optional[str] = None,
     class_labels: Optional[list] = None,
     model_name: str = "",
     model_version: str = "",
@@ -147,6 +148,9 @@ def from_sklearn(
         possible (``feature_names_in_``).
     target_name:
         Name for the target variable in ``OMLEModel.targets``.
+    threshold_output:
+        For a final FixedThresholdClassifier on probabilities, keep the base prediction
+        and probabilities and export its positive-class decision as this extra 0/1 output.
     class_labels:
         Class label strings for classification models.  Inferred from
         ``model.classes_`` when available.
@@ -180,6 +184,14 @@ def from_sklearn(
     except ImportError as e:
         raise ImportError("scikit-learn is required: pip install scikit-learn") from e
 
+    if threshold_output is not None:
+        from ._threshold_output import (
+            add_threshold_output,
+            split_threshold_pipeline,
+        )
+        threshold_model = model
+        model, policy, policy_step = split_threshold_pipeline(model)
+
     # A bare LightGBM or XGBoost estimator trained on string categorical
     # columns needs their encoding into the booster's category codes, which
     # only its own converter writes; it hands back here when there are none.
@@ -188,6 +200,9 @@ def from_sklearn(
 
         from .._common import _is_string_categorical
         if isinstance(X, pd.DataFrame) and any(_is_string_categorical(X[c]) for c in X.columns):
+            if threshold_output is not None:
+                raise NotImplementedError(
+                    "threshold_output on a native categorical booster requires an explicit preprocessing pipeline")
             if type(model).__name__ in _LGB_CLASSES:
                 from ..lightgbm import from_lightgbm as native
             else:
@@ -200,6 +215,9 @@ def from_sklearn(
                 verify_rtol=verify_rtol, random_state=random_state)
 
     builder = Builder()
+    # The caller's sample, for a step that needs its values (CatBoost's
+    # categories, which it keeps only as hashes).
+    builder.sample_frame = X
 
     from ._more import unwrap
     model = unwrap(model)
@@ -319,6 +337,14 @@ def from_sklearn(
                     role=omle.OutputRole.PROBABILITY,
                     type=omle.TensorType(dtype=omle.DataType.FLOAT64, shape=[-1, n_outputs]),
                 ))
+            # Else each output's probabilities, as many columns as its classes.
+            produced = {o.name for nd in builder.nodes for o in nd.outputs}
+            for j, classes in enumerate(per_output):
+                if f"y_prob_{j}" in produced:
+                    output_specs.append(omle.OutputSpec(
+                        name=f"y_prob_{j}", role=omle.OutputRole.PROBABILITY,
+                        type=omle.TensorType(dtype=omle.DataType.FLOAT64,
+                                             shape=[-1, len(classes)])))
     elif task == TaskType.REGRESSION and _n_targets(estimator) > 1:
         # One column per target (a multi-target LinearRegression, MultiTaskLasso,
         # tree or forest, ...).
@@ -392,8 +418,14 @@ def from_sklearn(
     # class_labels label the target only.
     if task in (TaskType.BINARY, TaskType.MULTICLASS) and _output_classes(model) is None:
         label_predictions(omle_model, _class_labels(estimator, n_classes), "y_pred")
+    elif per_output is not None:
+        # Several outputs: a target each, with its own classes (y_pred's column
+        # j is an index into target j's).
+        _per_output_targets(omle_model, per_output, target_name)
 
     renamed = name_outputs_after_target(omle_model, target_name)
+    if threshold_output is not None:
+        positive_class = add_threshold_output(omle_model, policy, policy_step, threshold_output, class_labels)
     if X is not None:
         output_map = None
         if n_verify > 0:
@@ -401,6 +433,8 @@ def from_sklearn(
                 output_map = _get_sklearn_outputs(model, X, task)
         if output_map:
             output_map = {renamed.get(k, k): v for k, v in output_map.items()}
+            if threshold_output is not None:
+                output_map[threshold_output] = (threshold_model.predict(X) == positive_class).astype(np.int64)
         make_auxiliary_data(
             omle_model, X, output_map,
             n_verify=n_verify, n_warmup=n_warmup, n_warmup_repeat=n_warmup_repeat,
@@ -465,8 +499,30 @@ def _transformer_model(model, steps, X, raw_feat_names, model_name, model_versio
     for step_name, transformer in steps:
         current = convert_transformer(transformer, current, step_name, builder)
     if isinstance(current, list):
-        raise NotImplementedError("from_sklearn: a transformer whose output is several "
-                                  "columns of different types")
+        # Per-column outputs (feature-engine's): one matrix when they are all
+        # numbers or all strings; columns of both types are outputs of their own.
+        def is_str(t):
+            prod = next((n for n in reversed(builder.nodes)
+                         if any(o.name == t for o in n.outputs)), None)
+            if prod is None:
+                return t in builder.str_columns
+            o = next(o for o in prod.outputs if o.name == t)
+            return o.type is not None and o.type.dtype == omle.DataType.STRING
+        kinds = {is_str(t) for t in current}
+        if len(kinds) > 1:
+            raise NotImplementedError("from_sklearn: a transformer whose output is several "
+                                      "columns of different types")
+        if len(current) == 1:
+            current = current[0]
+        else:
+            merged = builder.unique_name("transformed_columns")
+            builder.add_node(omle.Node(
+                name=merged, domain="omle.core", op="Concat",
+                inputs=[omle.NodeInput(name=t) for t in current],
+                outputs=[omle.NodeOutput(name=merged, type=omle.TensorType(
+                    dtype=omle.DataType.STRING if kinds == {True} else omle.DataType.FLOAT64,
+                    shape=[-1, len(current)]))]))
+            current = merged
     # A sparse result (a one-hot) is the output densified, as a dense matrix.
     producer = next((n for n in reversed(builder.nodes)
                      if any(o.name == current for o in n.outputs)), None)
@@ -489,7 +545,8 @@ def _transformer_model(model, steps, X, raw_feat_names, model_name, model_versio
     # The dtype the last step computes in (format 0.6.2: a float32 step's
     # result is FLOAT32); FLOAT64 when the graph does not declare one.
     out_dtype = (src.type.dtype if src is not None and src.type is not None
-                 and src.type.dtype in (omle.DataType.FLOAT32, omle.DataType.FLOAT64)
+                 and src.type.dtype in (omle.DataType.FLOAT32, omle.DataType.FLOAT64,
+                                        omle.DataType.STRING)
                  else omle.DataType.FLOAT64)
     out = "transformed"
     final_op = "SparseToDense" if producer is not None and producer.op == "DenseToSparse" \
@@ -529,7 +586,8 @@ def _transformer_model(model, steps, X, raw_feat_names, model_name, model_versio
             with operator_references():
                 t = model.transform(X)
             t = t.toarray() if hasattr(t, "toarray") else t
-            output_map = {out: np.asarray(t, dtype=np.float64)}
+            output_map = {out: np.asarray(t, dtype=object if out_dtype == omle.DataType.STRING
+                                          else np.float64)}
         make_auxiliary_data(
             omle_model, X, output_map,
             n_verify=n_verify, n_warmup=n_warmup, n_warmup_repeat=n_warmup_repeat,
@@ -538,24 +596,69 @@ def _transformer_model(model, steps, X, raw_feat_names, model_name, model_versio
     return omle_model
 
 
+def _is_sampler(step) -> bool:
+    """An imbalanced-learn sampler (SMOTE, RandomUnderSampler, …): it resamples
+    the training data and is skipped at prediction, as imblearn's Pipeline
+    skips it."""
+    return hasattr(step, "fit_resample") and not hasattr(step, "transform")
+
+
+# imbalanced-learn's ensembles, each its scikit-learn base's prediction: they
+# resample only to fit. A bagging ensemble's members are (sampler, estimator)
+# pipelines.
+_IMBLEARN_BASES = {
+    "BalancedRandomForestClassifier": ("sklearn.ensemble", "RandomForestClassifier"),
+    "RUSBoostClassifier": ("sklearn.ensemble", "AdaBoostClassifier"),
+    "BalancedBaggingClassifier": ("sklearn.ensemble", "BaggingClassifier"),
+    "EasyEnsembleClassifier": ("sklearn.ensemble", "BaggingClassifier"),
+}
+
+
+def _imblearn_equivalent(est):
+    """The scikit-learn estimator an imbalanced-learn ensemble predicts as (its
+    base class, with its fitted state), or est itself."""
+    base = _IMBLEARN_BASES.get(type(est).__name__)
+    if base is None or not type(est).__module__.startswith("imblearn"):
+        return est
+    import importlib
+    cls = getattr(importlib.import_module(base[0]), base[1])
+    if not isinstance(est, cls):
+        return est
+    out = cls.__new__(cls)
+    out.__dict__.update(est.__dict__)
+    if base[1] == "BaggingClassifier":
+        members = []
+        for m in est.estimators_:
+            steps = [s for _, s in getattr(m, "steps", [(None, m)]) if not _is_sampler(s)]
+            if len(steps) != 1:
+                raise NotImplementedError(
+                    f"{type(est).__name__} whose members are pipelines of {len(steps)} steps")
+            members.append(steps[0])
+        out.estimators_ = members
+    return out
+
+
 def _decompose_model(model):
     """Return (final_estimator, pre_steps).
 
     For a Pipeline, pre_steps are all steps except the last.
-    For a plain estimator, pre_steps is empty.
+    For a plain estimator, pre_steps is empty. imbalanced-learn's samplers are
+    left out (they act only when fitting), and its ensembles are their
+    scikit-learn bases.
     """
     from ._more import unwrap
     try:
         from sklearn.pipeline import Pipeline
         if isinstance(model, Pipeline):
-            last = unwrap(model.steps[-1][1])
+            last = _imblearn_equivalent(unwrap(model.steps[-1][1]))
+            pre = [st for st in model.steps[:-1] if not _is_sampler(st[1])]
             if isinstance(last, Pipeline):     # a search over a Pipeline
                 inner, inner_pre = _decompose_model(last)
-                return inner, model.steps[:-1] + inner_pre
-            return last, model.steps[:-1]
+                return inner, pre + inner_pre
+            return last, pre
     except ImportError:
         pass
-    return model, []
+    return _imblearn_equivalent(model), []
 
 
 def _infer_input_feature_names(model) -> Optional[list[str]]:
@@ -662,6 +765,28 @@ def _output_classes(estimator):
         return [estimator.estimators_[order.index(j)].classes_ for j in range(len(order))]
     classes = getattr(estimator, "classes_", None)
     return classes if isinstance(classes, list) else None
+
+
+def _per_output_targets(model, per_output, target_name) -> None:
+    """One target per output of a multi-output classifier, its classes its
+    labels; the one target attach_schema made held 0..K-1."""
+    base = target_name or "y"
+    model.targets = [omle.Target(
+        name=f"{base}_{j}",
+        kind=omle.TargetKind.BINARY if len(classes) == 2 else omle.TargetKind.MULTICLASS,
+        class_labels=[_label_scalar(c) for c in np.asarray(classes).tolist()],
+    ) for j, classes in enumerate(per_output)]
+
+
+def _label_scalar(v):
+    from omle.ir.types import Scalar
+    if isinstance(v, bool):
+        return Scalar.bool(v)
+    if isinstance(v, int):
+        return Scalar.int(v)
+    if isinstance(v, float):
+        return Scalar.float(v)
+    return Scalar.string(str(v))
 
 
 def _output_indices(per_output, labels):
@@ -791,8 +916,14 @@ def _get_sklearn_outputs(model, X, task: TaskType) -> dict:
         if per_output is None:                              # the regressors
             return {"y_pred": np.asarray(model.predict(X), dtype=np.float32)}
         pred = _output_indices(per_output, model.predict(X))
-        if not all(len(c) == 2 for c in per_output):
+        if not hasattr(model, "predict_proba"):
             return {"y_pred": pred}
+        if not all(len(c) == 2 for c in per_output):
+            out = {"y_pred": pred}
+            if cls_name == "MultiOutputClassifier":
+                for j, a in enumerate(model.predict_proba(X)):
+                    out[f"y_prob_{j}"] = np.asarray(a, dtype=np.float64)
+            return out
         if cls_name == "ClassifierChain":
             prob = np.asarray(model.predict_proba(X), dtype=np.float32)
         else:

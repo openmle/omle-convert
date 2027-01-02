@@ -602,7 +602,8 @@ def framework_versions() -> dict[str, str]:
     from importlib.metadata import PackageNotFoundError, version
     out = {}
     for name, dist in (("sklearn", "scikit-learn"), ("xgboost", "xgboost"), ("lightgbm", "lightgbm"),
-                       ("catboost", "catboost"), ("category_encoders", "category_encoders")):
+                       ("catboost", "catboost"), ("category_encoders", "category_encoders"),
+                       ("feature_engine", "feature-engine"), ("imblearn", "imbalanced-learn")):
         try:
             out[name] = version(dist)
         except PackageNotFoundError:
@@ -1149,6 +1150,10 @@ def _make_input_entries(
             omle.DataType.FLOAT64, omle.DataType.INT64, omle.DataType.INT32,
         ):
             return spec.type.dtype
+        if spec.type is not None and spec.type.dtype in (
+                omle.DataType.DATE, omle.DataType.TIMESTAMP):
+            # days and milliseconds: float32 would round a timestamp by minutes
+            return omle.DataType.FLOAT64
         return omle.DataType.FLOAT32
 
     def _numeric_tensor(name: str, arr: "np.ndarray", dtype: omle.DataType) -> "omle.Tensor":

@@ -33,23 +33,134 @@ _UNARY = {
     "sin": "sin", "cos": "cos", "tan": "tan",
     "arcsin": "asin", "arccos": "acos", "arctan": "atan",
     "sinh": "sinh", "cosh": "cosh", "tanh": "tanh",
+    "arcsinh": "asinh", "arccosh": "acosh", "arctanh": "atanh",          # omle.functions 0.3
 }
+
+
+# numpy binary ufuncs, as functools.partial(f, c) gives them: f(c, x).
+_BINARY = {"add": "add", "subtract": "sub", "multiply": "mul", "divide": "div",
+           "true_divide": "div", "power": "pow", "minimum": "min", "maximum": "max",
+           "arctan2": "atan2"}
+
+
+def _numpy_function(func):
+    """(numpy function name, positional scalars, keyword arguments) of func or
+    of a functools.partial of one; a name of None for anything else."""
+    import functools
+    args, kw = (), {}
+    if isinstance(func, functools.partial):
+        args, kw, func = tuple(func.args), dict(func.keywords or {}), func.func
+    name = getattr(func, "__name__", None)
+    if getattr(np, name or "", None) is not func:
+        name = None
+    return name, args, kw
+
+
+# scipy.special functions a FunctionTransformer may give, each written in the
+# format's functions as scipy computes it.
+# (boxcox and its kin take lmbda by position only, which a FunctionTransformer
+# cannot pass: scikit-learn's PowerTransformer gives Box-Cox, and converts.)
+_SCIPY_SPECIAL = ("expit", "logit", "log_expit", "erf", "erfc", "ndtr", "ndtri")
+
+
+def _scipy_special_function(func):
+    """(scipy.special function name, keyword arguments) of func or of a
+    functools.partial of one with keywords; a name of None for anything else."""
+    import functools
+    kw = {}
+    if isinstance(func, functools.partial):
+        if func.args:
+            return None, {}
+        kw, func = dict(func.keywords or {}), func.func
+    try:
+        import scipy.special as sps
+    except ImportError:                       # pragma: no cover - scipy comes with sklearn
+        return None, {}
+    name = getattr(func, "__name__", None)
+    if name not in _SCIPY_SPECIAL or getattr(sps, name, None) is not func:
+        return None, {}
+    return name, kw
+
+
+def scipy_special_expr(func, x: Expression, kw_args, owner: str) -> "Expression | None":
+    """The omle.functions expression of the scipy.special function func applied
+    to x, or None when func is none of _SCIPY_SPECIAL."""
+    name, kw = _scipy_special_function(func)
+    if name is None:
+        return None
+    kw.update(kw_args or {})
+    inf = _lit(np.inf)
+    if kw:
+        raise NotImplementedError(f"{owner}: scipy.special.{name} with kw_args {sorted(kw)}")
+    if name == "expit":
+        return _apply("div", _lit(1.0), _apply("add", _lit(1.0), _apply("exp", _apply("neg", x))))
+    if name == "logit":
+        # log(p / (1 - p)); the ends are -inf and +inf (log of 0 is null here).
+        return _apply("case_when", _apply("equal", x, _lit(0.0)), _apply("neg", inf),
+                      _apply("equal", x, _lit(1.0)), inf,
+                      _apply("log", _apply("div", x, _apply("sub", _lit(1.0), x))))
+    if name == "log_expit":
+        # scipy's stable form: x - log1p(exp(x)) below 0, -log1p(exp(-x)) above.
+        return _apply("case_when", _apply("less_than", x, _lit(0.0)),
+                      _apply("sub", x, _apply("ln1p", _apply("exp", x))),
+                      _apply("neg", _apply("ln1p", _apply("exp", _apply("neg", x)))))
+    if name == "erf":
+        return _apply("erf", x)
+    if name == "erfc":
+        # erfc(x) = 2 Φ(-x √2), which keeps the tail's digits (1 - erf(x) loses them).
+        return _apply("mul", _lit(2.0), _apply("stdNormalCDF",
+                                               _apply("mul", _apply("neg", x), _lit(np.sqrt(2.0)))))
+    if name == "ndtr":
+        return _apply("stdNormalCDF", x)
+    return _apply("stdNormalIDF", x)                    # ndtri
 
 
 def numpy_expr(func, x: Expression, kw_args, owner: str) -> Expression:
     """The omle.functions expression of the numpy function func applied to x,
-    with FunctionTransformer's kw_args. Refuses any other function, and
-    keyword arguments other than np.clip's bounds and np.round's decimals."""
-    name = getattr(func, "__name__", None)
-    if getattr(np, name or "", None) is not func:
-        name = None
-    kw = dict(kw_args or {})
+    with FunctionTransformer's kw_args (and a functools.partial's arguments:
+    a binary ufunc's first operand, or keywords). Refuses any other function,
+    and keyword arguments other than those it names."""
+    special = scipy_special_expr(func, x, kw_args, owner)
+    if special is not None:
+        return special
+    name, args, kw = _numpy_function(func)
+    kw.update(kw_args or {})
 
     def refuse(why: str = ""):
         raise NotImplementedError(
             f"{owner}: unsupported func {func!r}{why}. Supported numpy functions: "
             f"{', '.join(sorted(_UNARY))}, positive, square, cbrt, reciprocal, exp2, "
-            "trunc, round/around, clip.")
+            "trunc, round/around, clip, isnan, isinf, isfinite, nan_to_num, and "
+            f"functools.partial({'/'.join(sorted(_BINARY))}, scalar); scipy.special "
+            f"{', '.join(_SCIPY_SPECIAL)}.")
+
+    if args:
+        if name not in _BINARY or len(args) != 1 or np.ndim(args[0]) or kw:
+            refuse(" (a partial of a binary ufunc and one scalar)")
+        return _apply(_BINARY[name], _lit(args[0]), x)
+    if name in ("isnan", "isinf", "isfinite"):
+        if kw:
+            refuse(f" with kw_args {sorted(kw)}")
+        nan = _apply("is_missing", x)
+        # A comparison with NaN is null, where numpy's is False.
+        inf = _apply("coalesce", _apply("or", _apply("equal", x, _lit(np.inf)),
+                                        _apply("equal", x, _lit(-np.inf))),
+                     Expression.from_literal(Scalar.bool(False)))
+        return {"isnan": nan, "isinf": inf,
+                "isfinite": _apply("not", _apply("or", nan, inf))}[name]
+    if name == "nan_to_num":
+        big = float(np.finfo(np.float64).max)
+        kw.pop("copy", None)
+        nan_v = kw.pop("nan", 0.0)
+        pos_v = kw.pop("posinf", None)
+        neg_v = kw.pop("neginf", None)
+        if kw:
+            refuse(f" with kw_args {sorted(kw)}")
+        pos_v = big if pos_v is None else pos_v
+        neg_v = -big if neg_v is None else neg_v
+        return _apply("if", _apply("is_missing", x), _lit(nan_v),
+                      _apply("if", _apply("equal", x, _lit(np.inf)), _lit(pos_v),
+                             _apply("if", _apply("equal", x, _lit(-np.inf)), _lit(neg_v), x)))
 
     if name == "clip":
         lo = kw.pop("a_min", kw.pop("min", None))
@@ -77,8 +188,8 @@ def numpy_expr(func, x: Expression, kw_args, owner: str) -> Expression:
         return x
     if name == "square":
         return _apply("mul", x, x)
-    if name == "cbrt":                       # pow of a negative base is NaN
-        return _apply("mul", _apply("sign", x), _apply("pow", _apply("abs", x), _lit(1.0 / 3.0)))
+    if name == "cbrt":                       # the real cube root (omle.functions 0.3)
+        return _apply("cbrt", x)
     if name == "reciprocal":
         return _apply("div", _lit(1.0), x)
     if name == "exp2":
@@ -142,6 +253,9 @@ def _function_transformer(t, input_name: str, prefix: str, builder: Builder) -> 
     func = getattr(t, "func", None)
     if func is None:
         return input_name  # passthrough
+    reduced = _row_reduction(t, input_name, prefix, builder)
+    if reduced is not None:
+        return reduced
 
     expr = numpy_expr(func, Expression.from_ref(input_name), getattr(t, "kw_args", None),
                       "FunctionTransformer")
@@ -153,6 +267,45 @@ def _function_transformer(t, input_name: str, prefix: str, builder: Builder) -> 
         outputs=[omle.NodeOutput(name=out, type=out_type(n_cols) if n_cols is not None else None)],
         attributes=[omle.Attribute(name="expr", expr=expr)],
     ))
+    return out
+
+
+# np.sum and its kind over axis=1: arithmetic across a row's columns.
+_REDUCTIONS = {"sum": "add", "nansum": "add", "prod": "mul", "mean": "add",
+               "max": "max", "amax": "max", "min": "min", "amin": "min"}
+
+
+def _row_reduction(t, input_name, prefix, builder):
+    """FunctionTransformer(np.sum, kw_args={"axis": 1, ...}) and the like: one
+    column, the row's columns folded left to right as numpy does for a few of
+    them (its pairwise sum groups them differently beyond eight, so a sum can
+    differ in the last bits there). None for any other function."""
+    name, args, kw = _numpy_function(t.func)
+    kw.update(getattr(t, "kw_args", None) or {})
+    if name not in _REDUCTIONS or args or kw.get("axis") not in (1, -1):
+        return None
+    kw.pop("axis")
+    kw.pop("keepdims", None)
+    if kw:
+        raise NotImplementedError(f"FunctionTransformer: np.{name} with kw_args {sorted(kw)}")
+    n = int(t.n_features_in_)
+    cols = [_core_node("TakeSlots", [input_name], builder.unique_name(f"{prefix}_col{j}"),
+                       [omle.Attribute(name="indices", ints=[j])], builder,
+                       output_type=out_type(1)) for j in range(n)]
+    if name == "nansum":        # NaN counts as 0
+        terms = [_apply("coalesce", Expression.from_ref(c), _lit(0.0)) for c in cols]
+    else:
+        terms = [Expression.from_ref(c) for c in cols]
+    expr = terms[0]
+    for term in terms[1:]:
+        expr = _apply(_REDUCTIONS[name], expr, term)
+    if name == "mean":
+        expr = _apply("div", expr, _lit(n))
+    out = builder.unique_name(f"{prefix}_{name}")
+    builder.add_node(omle.Node(
+        name=out, domain="omle.core", op="Derive", inputs=[omle.NodeInput(name=c) for c in cols],
+        outputs=[omle.NodeOutput(name=out, type=out_type(1))],
+        attributes=[omle.Attribute(name="expr", expr=expr)]))
     return out
 
 
@@ -232,7 +385,16 @@ def _cats_are_strings(cats) -> bool:
     return getattr(cats, "dtype", None) is None or cats.dtype.kind in "OUSa"
 
 
-def _ohe_group(t_cats, input_names, prefix, builder, suffix):
+def _row_policies(t) -> list:
+    """An encoder's handle_unknown="error" (scikit-learn's default) as the
+    spec's row errors: a value it did not see at fit raises, a missing one too
+    unless it saw one (omle.feature 0.5 on_unknown / on_missing)."""
+    if getattr(t, "handle_unknown", "error") != "error":
+        return []
+    return [omle.Attribute(name="on_unknown", s="error"), omle.Attribute(name="on_missing", s="error")]
+
+
+def _ohe_group(t_cats, input_names, prefix, builder, suffix, policies=()):
     """Emit one OneHotEncoder node over features that share a category dtype."""
     offsets = [0]
     for cats in t_cats:
@@ -257,6 +419,7 @@ def _ohe_group(t_cats, input_names, prefix, builder, suffix):
         cats_attr,
         builder.int_tensor_attr("category_offsets", f"{prefix}_cat_offsets{suffix}",
                                 np.array(offsets, dtype=np.int64)),
+        *policies,
     ], builder, output_type=out_type(n_out)), n_out
 
 
@@ -277,7 +440,8 @@ def _ohe(t, input_name, prefix, builder):
     names = input_name if isinstance(input_name, list) else None
     if names is None or len(t.categories_) < 2:
         # One tensor for every column, or a single feature: nothing to split.
-        return _ohe_group(list(t.categories_), input_name, prefix, builder, "")[0]
+        return _ohe_group(list(t.categories_), input_name, prefix, builder, "",
+                          _row_policies(t))[0]
 
     runs: list[tuple[list, list[str]]] = []
     for cats, name in zip(t.categories_, names, strict=True):
@@ -289,11 +453,12 @@ def _ohe(t, input_name, prefix, builder):
             runs.append(([cats], [name]))
 
     if len(runs) == 1:
-        return _ohe_group(runs[0][0], runs[0][1], prefix, builder, "")[0]
+        return _ohe_group(runs[0][0], runs[0][1], prefix, builder, "", _row_policies(t))[0]
 
     outs, widths = [], 0
     for i, (cats_run, names_run) in enumerate(runs):
-        out_i, n_i = _ohe_group(cats_run, names_run, prefix, builder, f"_{i}")
+        out_i, n_i = _ohe_group(cats_run, names_run, prefix, builder, f"_{i}",
+                                _row_policies(t))
         outs.append(out_i)
         widths += n_i
     concat = builder.unique_name(f"{prefix}_ohe")
@@ -339,6 +504,7 @@ def _ordinal_encoder(t, input_name, prefix, builder):
             builder.tensor_attr("default_values", f"{prefix}_unk",
                                 np.full(len(t.categories_), unknown, dtype=np.float64)),
         ]
+    attrs += _row_policies(t)
     return _feature_node("OrdinalEncoder", input_name, out, attrs, builder,
                          output_type=out_type(len(t.categories_)))
 

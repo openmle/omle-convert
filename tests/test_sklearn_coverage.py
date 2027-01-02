@@ -300,6 +300,16 @@ def _cases():
             weights=[1, 5, 3]).fit(X, YR)),
         ("ClassifierChain multiclass", lambda: ClassifierChain(LogisticRegression()).fit(
             X, np.column_stack([Y3, Y2]))),
+        # Each link's probability or decision value feeds the next one.
+        ("ClassifierChain predict_proba", lambda: ClassifierChain(
+            LogisticRegression(), chain_method="predict_proba").fit(
+            X, np.column_stack([Y2, Y2[::-1], (X[:, 0] > 0).astype(int)]))),
+        ("ClassifierChain decision_function", lambda: ClassifierChain(
+            LogisticRegression(), chain_method="decision_function", order=[2, 0, 1]).fit(
+            X, np.column_stack([Y2, Y2[::-1], (X[:, 0] > 0).astype(int)]))),
+        ("ClassifierChain LinearSVC decision_function", lambda: ClassifierChain(
+            LinearSVC(), chain_method="decision_function").fit(
+            X, np.column_stack([Y2, (X[:, 1] > 0).astype(int)]))),
         # linear models and GLMs
         ("RidgeCV", lambda: RidgeCV().fit(X, YR)), ("LassoCV", lambda: LassoCV().fit(X, YR)),
         ("ElasticNetCV", lambda: ElasticNetCV().fit(X, YR)), ("LarsCV", lambda: LarsCV().fit(X, YR)),
@@ -353,6 +363,8 @@ def _cases():
         ("NearestCentroid", lambda: NearestCentroid().fit(X, Y3)),
         ("NearestCentroid priors", lambda: NearestCentroid(priors="empirical").fit(X, Y3)),
         ("NearestCentroid manhattan", lambda: NearestCentroid(metric="manhattan").fit(X, Y3)),
+        ("NearestCentroid manhattan priors", lambda: NearestCentroid(
+            metric="manhattan", priors=[0.2, 0.3, 0.5]).fit(X, Y3)),
         ("KernelRidge rbf", lambda: KernelRidge(kernel="rbf", alpha=.1).fit(X, YR)),
         ("KernelRidge poly", lambda: KernelRidge(kernel="poly", degree=2).fit(X, YR)),
         ("GaussianProcessRegressor", lambda: GaussianProcessRegressor(
@@ -369,6 +381,19 @@ def _cases():
             LinearSVC(), cv=3).fit(X, Y3)),
         ("CalibratedClassifierCV SVC", lambda: CalibratedClassifierCV(SVC(), cv=3).fit(X, Y2)),
         ("CalibratedClassifierCV tree", lambda: CalibratedClassifierCV(tree3(), cv=3).fit(X, Y3)),
+        # Temperature scaling (scikit-learn 1.8): softmax(beta * logits), the
+        # logits from the probabilities or the decision values.
+        *([("CalibratedClassifierCV temperature", lambda: CalibratedClassifierCV(
+            LogisticRegression(), method="temperature", cv=3).fit(X, Y3)),
+           ("CalibratedClassifierCV temperature binary", lambda: CalibratedClassifierCV(
+               LogisticRegression(), method="temperature", cv=3).fit(X, Y2)),
+           ("CalibratedClassifierCV temperature LinearSVC", lambda: CalibratedClassifierCV(
+               LinearSVC(), method="temperature", cv=3).fit(X, Y3)),
+           ("CalibratedClassifierCV temperature LinearSVC binary", lambda: CalibratedClassifierCV(
+               LinearSVC(), method="temperature", cv=3).fit(X, Y2)),
+           ("CalibratedClassifierCV temperature tree", lambda: CalibratedClassifierCV(
+               tree3(), method="temperature", cv=3).fit(X, Y3))]
+          if sklearn_at_least(1, 8) else []),
         # From scikit-learn 1.10 calibration reads predict_proba, which the
         # converted SVC has; before, its decision_function, which it lacks.
         *([("CalibratedClassifierCV SVC with probabilities", lambda: CalibratedClassifierCV(
@@ -478,12 +503,39 @@ def _numpy_functions():
         np.cbrt, np.exp2, np.trunc, np.fix, np.fabs, np.square, np.sign)]
     funcs += [(f.__name__, f, None, ties, ties) for f in (np.rint, np.round, np.around)]
     funcs += [(f.__name__, f, None, unit, np.clip(XT / 4, -.99, .99)) for f in (np.arcsin, np.arccos)]
+    funcs += [("arcsinh", np.arcsinh, None, X, XT * 50), ("arccosh", np.arccosh, None, XP + 1, XTP + 1),
+              ("arctanh", np.arctanh, None, unit, np.clip(XT / 4, -.99, .99))]
     funcs += [("reciprocal", np.reciprocal, None, XP, XTP), ("log1p", np.log1p, None, XP, XTP)]
     funcs += [("clip", np.clip, {"a_min": -.5, "a_max": 1.0}, X, XT),
               ("clip lower only", np.clip, {"a_min": 0, "a_max": None}, X, XT),
               ("clip upper only", np.clip, {"a_min": None, "a_max": .5}, X, XT),
               ("round decimals 1", np.round, {"decimals": 1}, X * 7, XT * 7),
               ("round decimals -1", np.round, {"decimals": -1}, X * 70, XT * 70)]
+    # NaN and infinities: the tests, and nan_to_num's replacements.
+    special = XT.copy()
+    special[0, 0], special[1, 1], special[2, 2] = np.nan, np.inf, -np.inf
+    funcs += [(f.__name__, f, None, X, special) for f in (np.isnan, np.isinf, np.isfinite)]
+    funcs += [("nan_to_num", np.nan_to_num, None, X, special),
+              ("nan_to_num values", np.nan_to_num, {"nan": -1.0, "posinf": 9.0, "neginf": -9.0},
+               X, special)]
+    # scipy.special: the ends of logit, erfc's tails, and large
+    # magnitudes for expit / log_expit.
+    import scipy.special as sps
+    p01 = np.clip(XT / 4 + .5, .001, .999)
+    p01[0, 0], p01[1, 1] = 0.0, 1.0
+    funcs += [("scipy expit", sps.expit, None, X, XT * 30), ("scipy logit", sps.logit, None, X, p01),
+              ("scipy log_expit", sps.log_expit, None, X, XT * 30),
+              ("scipy erf", sps.erf, None, X, XT), ("scipy erfc", sps.erfc, None, X, XT * 3),
+              ("scipy ndtr", sps.ndtr, None, X, XT * 3), ("scipy ndtri", sps.ndtri, None, X, p01)]
+    # A binary ufunc with a scalar, through functools.partial: f(c, x).
+    from functools import partial
+    funcs += [(f"partial {f.__name__} {c}", partial(f, c), None, X, XT) for f, c in (
+        (np.maximum, 0.0), (np.minimum, 0.5), (np.subtract, 1.0), (np.multiply, 3.0),
+        (np.add, -2.0), (np.divide, 1.0), (np.power, 2.0), (np.arctan2, 1.0), (np.arctan2, -0.5))]
+    # Across a row's columns (axis=1).
+    funcs += [(f"{f.__name__} axis 1", f, {"axis": 1, "keepdims": True}, X, XT)
+              for f in (np.sum, np.mean, np.prod, np.max, np.min)]
+    funcs += [("nansum axis 1", np.nansum, {"axis": 1, "keepdims": True}, X, special)]
     return funcs
 
 
@@ -718,8 +770,6 @@ def test_anomaly_outputs(name):
     (lambda: __import__("sklearn.neighbors", fromlist=["x"]).KNeighborsClassifier(
         metric="seuclidean", algorithm="brute").fit(X, Y3), "query batch"),
     (lambda: __import__("sklearn.neighbors", fromlist=["x"]).KNeighborsClassifier(
-        metric="haversine").fit(X[:, :2], Y3), "haversine"),
-    (lambda: __import__("sklearn.neighbors", fromlist=["x"]).KNeighborsClassifier(
         weights=lambda d: 1 / (d + 1)).fit(X, Y3), "weights"),
     (lambda: __import__("sklearn.decomposition", fromlist=["x"]).MiniBatchNMF(
         3, random_state=0).fit(XP), "MiniBatchNMF"),
@@ -735,10 +785,6 @@ def test_anomaly_outputs(name):
         __import__("sklearn.gaussian_process.kernels", fromlist=["x"]).RBF()
         * __import__("sklearn.gaussian_process.kernels", fromlist=["x"]).DotProduct()).fit(
         X, YR), "can be negative"),
-    (lambda: __import__("sklearn.gaussian_process", fromlist=["x"]).GaussianProcessRegressor(
-        __import__("sklearn.gaussian_process.kernels", fromlist=["x"]).RBF()
-        * __import__("sklearn.gaussian_process.kernels", fromlist=["x"]).WhiteKernel()).fit(
-        X, YR), "white noise in a product"),
 ])
 def test_refused(make, message):
     with pytest.raises(NotImplementedError, match=message):
@@ -789,10 +835,42 @@ def _branch_cases():
         ("TTR sqrt", lambda: TransformedTargetRegressor(Ridge(), func=np.sqrt, inverse_func=np.square).fit(X, YPOS), X),
         ("TTR log1p", lambda: TransformedTargetRegressor(Ridge(), transformer=FunctionTransformer(
             np.expm1, np.log1p, check_inverse=False)).fit(X, YPOS), X),
+        # PowerTransformer, KBinsDiscretizer, and a Pipeline of transformers,
+        # its steps inverted last first.
+        ("TTR PowerTransformer", lambda: TransformedTargetRegressor(
+            Ridge(), transformer=__import__("sklearn.preprocessing", fromlist=["x"])
+            .PowerTransformer()).fit(X, YR), X),
+        ("TTR PowerTransformer unstandardized", lambda: TransformedTargetRegressor(
+            Ridge(), transformer=__import__("sklearn.preprocessing", fromlist=["x"])
+            .PowerTransformer(standardize=False)).fit(X, YR), X),
+        ("TTR PowerTransformer box-cox", lambda: TransformedTargetRegressor(
+            Ridge(), transformer=__import__("sklearn.preprocessing", fromlist=["x"])
+            .PowerTransformer(method="box-cox")).fit(X, YPOS + 0.1), X),
+        ("TTR KBinsDiscretizer", lambda: TransformedTargetRegressor(
+            Ridge(), transformer=__import__("sklearn.preprocessing", fromlist=["x"])
+            .KBinsDiscretizer(n_bins=5, encode="ordinal", quantile_method="averaged_inverted_cdf"),
+            check_inverse=False).fit(X, YR), X),
+        ("TTR Pipeline", lambda: TransformedTargetRegressor(
+            Ridge(), transformer=__import__("sklearn.pipeline", fromlist=["x"]).make_pipeline(
+                StandardScaler(), __import__("sklearn.preprocessing", fromlist=["x"])
+                .PowerTransformer())).fit(X, YR), X),
+        ("TTR Pipeline with a function", lambda: TransformedTargetRegressor(
+            Ridge(), transformer=__import__("sklearn.pipeline", fromlist=["x"]).make_pipeline(
+                FunctionTransformer(np.log1p, np.expm1), MaxAbsScaler())).fit(X, YPOS), X),
         ("FixedThresholdClassifier auto", lambda: FixedThresholdClassifier(
             LogisticRegression()).fit(X, Y2), X),
         ("FixedThresholdClassifier pos_label 0", lambda: FixedThresholdClassifier(
             LogisticRegression(), threshold=.3, pos_label=0).fit(X, Y2), X),
+        # On the decision value: scikit-learn's "auto" for an estimator without
+        # predict_proba, negated when the positive class is the first.
+        ("FixedThresholdClassifier decision_function", lambda: FixedThresholdClassifier(
+            LinearSVC(), threshold=0.2).fit(X, Y2), X),
+        ("FixedThresholdClassifier decision_function pos_label 0", lambda: FixedThresholdClassifier(
+            LogisticRegression(), response_method="decision_function", threshold=-0.3,
+            pos_label=0).fit(X, Y2), X),
+        ("TunedThresholdClassifierCV decision_function", lambda: _sk(
+            "model_selection", "TunedThresholdClassifierCV")(
+            LogisticRegression(), response_method="decision_function", cv=3).fit(X, Y2), X),
         ("Birch without global clustering", lambda: Birch(n_clusters=None, threshold=1.5).fit(X), X),
         ("GPR white noise first", lambda: GaussianProcessRegressor(
             WhiteKernel() + RBF(), random_state=0).fit(X, YR), X),
@@ -916,8 +994,6 @@ _REFUSED = [
     ("TTR unknown inverse", lambda: _sk("compose", "TransformedTargetRegressor")(
         _sk("linear_model", "Ridge")(), func=np.cbrt, inverse_func=lambda v: v ** 3,
         check_inverse=False).fit(X, YR), "inverse_func"),
-    ("threshold on decision_function", lambda: _sk("model_selection", "FixedThresholdClassifier")(
-        _sk("svm", "LinearSVC")(), threshold=0.0).fit(X, Y2), "predict_proba"),
     ("KernelRidge chi2 kernel with a callable", lambda: _sk("kernel_ridge", "KernelRidge")(
         kernel=lambda a, b: float(a @ b)).fit(X[:20], YR[:20]), "kernel"),
     ("SimpleImputer string marker", lambda: _sk("impute", "SimpleImputer")(
@@ -941,8 +1017,6 @@ _REFUSED = [
         novelty=True, metric="chebyshev").fit(X), "chebyshev"),
     ("DummyClassifier random", lambda: _sk("dummy", "DummyClassifier")(
         strategy="stratified").fit(X, Y3), "random"),
-    ("NearestCentroid priors manhattan", lambda: _sk("neighbors", "NearestCentroid")(
-        metric="manhattan", priors="empirical").fit(X, Y3), "manhattan"),
     ("LabelSpreading callable kernel", lambda: _sk("semi_supervised", "LabelSpreading")(
         kernel=lambda a, b: a @ b.T).fit(X, YSEMI), "callable"),
     *([] if SKLEARN_1_10 else [
@@ -1164,3 +1238,107 @@ def test_sgd_classifier_probabilities(loss, y):
     out = _outputs(ir, XT)                       # loading runs the embedded cases
     np.testing.assert_array_equal(out["y_pred"].ravel(), est.predict(XT))
     np.testing.assert_allclose(out["y_prob"], est.predict_proba(XT), rtol=1e-9, atol=1e-12)
+
+
+def test_multioutput_classifier_keeps_each_outputs_labels_and_probabilities():
+    """A target per output, its own classes (strings and numbers alike), and
+    each output's probabilities when their class counts differ."""
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.multioutput import MultiOutputClassifier
+    y = np.column_stack([np.where(X[:, 0] > 0, "yes", "no"),
+                         np.digitize(X[:, 1], [-0.5, 0.5]) * 10])
+    est = MultiOutputClassifier(LogisticRegression()).fit(X, y)
+    ir = from_sklearn(est, X=XT[:20])
+    assert omle.validate(ir).is_valid, str(omle.validate(ir))
+    assert [[(s.string_value if s.string_value is not None else s.int_value)
+             for s in t.class_labels] for t in ir.targets] == [["no", "yes"], ["0", "10", "20"]]
+    out = _outputs(ir, XT)
+    for j, (classes, proba) in enumerate(zip([e.classes_ for e in est.estimators_],
+                                             est.predict_proba(XT), strict=True)):
+        np.testing.assert_allclose(out[f"y_prob_{j}"], proba, rtol=1e-9, atol=1e-9)
+        np.testing.assert_array_equal(classes[out["y_pred"][:, j].astype(int)],
+                                      est.predict(XT)[:, j])
+
+
+@pytest.mark.parametrize("wrap", ["pipeline", "calibrated"])
+def test_catboost_with_cat_features_inside_sklearn(wrap):
+    """Native cat_features: from_catboost's encoders, in a pipeline or under a
+    meta-estimator. (scikit-learn cannot clone a CatBoost model with
+    cat_features, so a meta-estimator holds a fitted one, FrozenEstimator.)"""
+    pytest.importorskip("catboost")
+    import pandas as pd
+    from catboost import CatBoostClassifier
+    from sklearn.calibration import CalibratedClassifierCV
+    from sklearn.pipeline import make_pipeline
+    rng = np.random.default_rng(0)
+    df = pd.DataFrame({"x": rng.normal(size=300), "c": rng.choice(["a", "b", "z"], 300),
+                       "d": rng.choice(["p", "q"], 300)})
+    y = ((df.x > 0) ^ (df.c == "b") ^ (df.d == "q")).astype(int)
+    est = make_pipeline(CatBoostClassifier(iterations=15, depth=3, verbose=0,
+                                           cat_features=["c", "d"], random_seed=1)).fit(df, y)
+    if wrap == "calibrated":
+        from sklearn.frozen import FrozenEstimator
+        est = CalibratedClassifierCV(FrozenEstimator(est[-1])).fit(df, y)
+    from omle_convert import to_omle
+    ir = to_omle(est, X=df.head(40))        # checks the verification cases in omle-runtime
+    assert omle.validate(ir).is_valid, str(omle.validate(ir))
+
+
+
+@pytest.mark.parametrize("kernel", ["product", "power"])
+def test_gaussian_process_white_noise_in_a_product_or_power(kernel):
+    """White noise is 0 between a new row and the training rows, and so is a
+    product or power of it."""
+    from sklearn.gaussian_process import GaussianProcessRegressor
+    from sklearn.gaussian_process.kernels import (
+        RBF,
+        ConstantKernel,
+        WhiteKernel,
+    )
+    k = (RBF(1.0) + ConstantKernel(0.5) * WhiteKernel(0.3) if kernel == "product"
+         else RBF(1.0) + WhiteKernel(0.3) ** 2)
+    _check(_fit(lambda: GaussianProcessRegressor(k, random_state=0).fit(X, YR)), tol=1e-8)
+
+
+@pytest.mark.parametrize("make", [
+    lambda: __import__("sklearn.neighbors", fromlist=["x"]).KNeighborsClassifier(
+        5, metric="haversine"),
+    lambda: __import__("sklearn.neighbors", fromlist=["x"]).KNeighborsClassifier(
+        4, metric="haversine", weights="distance"),
+    lambda: __import__("sklearn.neighbors", fromlist=["x"]).KNeighborsRegressor(
+        3, metric="haversine", weights="distance"),
+    lambda: __import__("sklearn.neighbors", fromlist=["x"]).RadiusNeighborsRegressor(
+        0.6, metric="haversine"),
+])
+def test_knn_haversine(make):
+    """omle.ml 0.5's haversine: [latitude, longitude] in radians."""
+    rng = np.random.default_rng(3)
+    pts = np.column_stack([rng.uniform(-1.4, 1.4, 60), rng.uniform(-3.1, 3.1, 60)])
+    est = make()
+    y = ((pts[:, 0] > 0).astype(int) + (pts[:, 1] > 1) if "Classifier" in type(est).__name__
+         else np.sin(pts[:, 0]) + pts[:, 1])
+    est.fit(pts, y)
+    q = np.column_stack([rng.uniform(-1.4, 1.4, 40), rng.uniform(-3.1, 3.1, 40)])
+    _check(est, q)
+
+
+@pytest.mark.parametrize("make", [
+    lambda: __import__("sklearn.neighbors", fromlist=["x"]).KNeighborsTransformer(
+        n_neighbors=4, metric="haversine"),
+    lambda: __import__("sklearn.neighbors", fromlist=["x"]).KNeighborsTransformer(
+        n_neighbors=3, metric="haversine", mode="connectivity"),
+    lambda: __import__("sklearn.neighbors", fromlist=["x"]).RadiusNeighborsTransformer(
+        radius=0.5, metric="haversine"),
+    lambda: __import__("sklearn.neighbors", fromlist=["x"]).RadiusNeighborsTransformer(
+        radius=0.7, metric="haversine", mode="connectivity"),
+    lambda: __import__("sklearn.manifold", fromlist=["x"]).Isomap(
+        n_neighbors=6, n_components=2, metric="haversine"),
+], ids=["KNeighborsTransformer", "KNeighborsTransformer connectivity", "RadiusNeighborsTransformer",
+        "RadiusNeighborsTransformer connectivity", "Isomap"])
+def test_neighbor_graphs_haversine(make):
+    """Haversine in the neighbour-graph estimators, [latitude, longitude] in radians."""
+    rng = np.random.default_rng(3)
+    pts = np.column_stack([rng.uniform(-1.3, 1.3, 50), rng.uniform(-3.0, 3.0, 50)])
+    q = np.column_stack([rng.uniform(-1.3, 1.3, 20), rng.uniform(-3.0, 3.0, 20)])
+    est = make().fit(pts)
+    _check(est, q, kind="transform", tol=1e-12)

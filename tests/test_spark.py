@@ -1456,16 +1456,22 @@ class TestInferenceParameters:
         np.testing.assert_array_equal(got, want)
         assert got[1] == 3.0   # numLabels
 
-    def test_string_indexer_error_gives_nan_for_unseen(self, spark, tmp_path):
-        """Spark raises; a converted model can only mark the row."""
+    def test_string_indexer_error_raises_for_unseen(self, spark, tmp_path):
+        """Spark raises on an unseen label or a null; so does the model, a row
+        error, and predict_rows gives the other rows."""
+        import omle_runtime as omr
         train = spark.createDataFrame([("cat",), ("dog",)], ["animal"])
         model = F.StringIndexer(inputCol="animal", outputCol="idx").fit(train)
         model.save(str(tmp_path / "si"))
         dog = model.transform(spark.createDataFrame([("dog",)], ["animal"])).first()["idx"]
-        got = _predict_columns(_omle_runtime(tmp_path / "si"),
-                               {"animal": np.array(["dog", "fish"], dtype=object)},
-                               ["idx"]).ravel()
-        assert got[0] == dog and np.isnan(got[1])
+        rt = _omle_runtime(tmp_path / "si")
+        with pytest.raises(omr.RowError, match=r"row 1: .*'fish' is not a known category"):
+            _predict_columns(rt, {"animal": np.array(["dog", "fish"], dtype=object)}, ["idx"])
+        with pytest.raises(omr.RowError, match=r"row 0: .*a missing value"):
+            _predict_columns(rt, {"animal": np.array([None], dtype=object)}, ["idx"])
+        import pandas as pd
+        out, errors = rt.predict_rows(pd.DataFrame({"animal": ["dog", "fish", None]}))
+        assert out["idx"].ravel()[0] == dog and [e.row for e in errors] == [1, 2]
 
     def test_string_indexer_keep_multi_column(self, spark, tmp_path):
         train = spark.createDataFrame(
@@ -1706,22 +1712,21 @@ class TestAddedTransformers:
         np.testing.assert_array_equal(np.asarray(res["prediction"]).ravel(),
                                       [r["prediction"] for r in rows])
 
-    def test_unconverted_stage_after_estimator_warns(self, spark, tmp_path, binary_df):
+    def test_sql_transformer_after_estimator_converts(self, spark, tmp_path, binary_df):
+        """It used to be skipped with a warning; its column is now an output."""
         from pyspark.ml import Pipeline
         pipe = Pipeline(stages=[
             C.LogisticRegression(maxIter=5),
             F.SQLTransformer(statement="SELECT *, prediction * 2 AS doubled FROM __THIS__"),
         ]).fit(binary_df)
         pipe.save(str(tmp_path / "pipe"))
-        with pytest.warns(UserWarning, match="after the estimator is not converted"):
-            ir = from_spark(str(tmp_path / "pipe"))
-        assert "prediction" in [o.name for o in ir.outputs]
+        ir = from_spark(str(tmp_path / "pipe"))
+        assert {"prediction", "doubled"} <= {o.name for o in ir.outputs}
 
 
 # ── SQLTransformer functions ──────────────────────────────────────────────────
 #
-# Each expression runs in a one-stage pipeline (a standalone SQLTransformer is
-# not converted) and is compared with Spark row by row. String expressions used
+# Each expression runs in a one-stage pipeline and is compared with Spark row by row. String expressions used
 # to evaluate to NaN in the runtime — even the documented LOWER / CONCAT — and
 # integer casts did not truncate.
 
@@ -1750,6 +1755,12 @@ _SQL_EXPRESSIONS = [
     "IF(CASE WHEN a > 1 THEN a END > 0, 1.0, 0.0)",
     "CASE WHEN (CASE WHEN a > 1 THEN a END) > 0 THEN 1.0 ELSE 2.0 END",
     "IF(a > 0 OR (CASE WHEN a > 1 THEN a END) > 0, 1.0, 0.0)",
+    # LOG(base, x) is ln(x) / ln(base), also for 2 and 10, null for <= 0 and
+    # +-inf for base 1; a constant expression as ROUND's scale.
+    "LOG(3, b)", "LOG(2, a)", "LOG(10, b)", "LOG(b, 8.0)",
+    "ROUND(b * 13.37, 1 + 1)", "BROUND(b * 13.37, 3 - 2)",
+    "NVL(a, b)", "NVL2(a, b, 1.0)", "NULLIF(b, 1.0)", "IF(a <=> b, 1.0, 0.0)",
+    "CONCAT_WS('-', s, t)", "CONCAT_WS(', ', s)",
 ]
 
 

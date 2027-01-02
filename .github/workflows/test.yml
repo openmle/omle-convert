@@ -1,10 +1,23 @@
 name: Tests
 
 on:
+  # Pushes to main and the release branches, and pull requests into them: a
+  # pull request is tested once, by its pull_request run (its branch's pushes
+  # do not match), on the result of merging it, which "Require branches to be
+  # up to date before merging" makes what main gets.
   push:
-    branches: ["**"]
+    branches: [main, "rel-*"]
   pull_request:
-    branches: ["**"]
+    branches: [main, "rel-*"]
+  # Any other branch on demand (Actions -> Tests -> Run workflow).
+  workflow_dispatch:
+
+# A newer push to a pull request cancels its run in progress, which tests a
+# commit nobody will merge. Runs on main and the release branches queue instead,
+# so every commit there keeps its result.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   # Runs .pre-commit-config.yaml, the same file the local git hook runs, so the

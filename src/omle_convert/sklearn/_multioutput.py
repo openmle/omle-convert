@@ -99,6 +99,19 @@ def _convert_multioutput_classifier(estimator, input_name, builder: Builder) -> 
     _concat_preds(pred_names, out_pred_name, builder,
                   out_type(n_outputs, dtype=omle.DataType.INT64))
 
+    # Outputs of several class counts: each output's probabilities, y_prob_<j>
+    # (predict_proba's list, one array per output).
+    if len(prob_col_names) < n_outputs:
+        for k, est in enumerate(estimator.estimators_):
+            prob = f"out{k}_y_prob"
+            if hasattr(est, "predict_proba") and any(
+                    o.name == prob for nd in builder.nodes for o in nd.outputs):
+                builder.add_node(omle.Node(
+                    name=builder.unique_name(f"y_prob_{k}"), domain="omle.core", op="Identity",
+                    inputs=[omle.NodeInput(name=prob)],
+                    outputs=[omle.NodeOutput(name=f"y_prob_{k}", role=omle.OutputRole.PROBABILITY,
+                                             type=out_type(len(est.classes_)))]))
+
     # Export y_prob only when every output is binary (all prob columns collected).
     if len(prob_col_names) == n_outputs:
         out_prob_name = builder.unique_name("y_prob")
@@ -147,15 +160,17 @@ def _convert_chain(estimator, input_name, builder: Builder) -> None:
     assembled from each link's positive-class probability (TakeSlots col 1).
     For RegressorChain: chain feature = predicted value; no y_prob.
     """
+    from ._ensemble import _decision_columns
     from ._estimators import (
         convert_estimator_to_node,  # lazy: avoids circular import
     )
-
     is_regression = "Regressor" in type(estimator).__name__
+    # What each link appends to the next one's features (_BaseChain.
+    # _get_predictions): its predicted label, or its response for the chain
+    # method, which scikit-learn takes from binary links only.
     method = getattr(estimator, "chain_method_", "predict")
-    if not is_regression and method != "predict":
-        raise NotImplementedError(f"ClassifierChain(chain_method={method!r}): only 'predict' "
-                                  "chains convert")
+    if method not in ("predict", "predict_proba", "decision_function"):
+        raise NotImplementedError(f"ClassifierChain(chain_method={method!r})")
     estimators_ = estimator.estimators_
     n_outputs = len(estimators_)
     _order = getattr(estimator, "order_", None)
@@ -184,12 +199,28 @@ def _convert_chain(estimator, input_name, builder: Builder) -> None:
         )
         y_step = out[0]  # y_pred (class index) — the chain feature is its label
         chain_preds.append((target_idx, y_step))
-        chain_feature = y_step if is_regression else _label_value(est.classes_, y_step,
-                                                                    prefix, builder)
+        if is_regression or method == "predict":
+            chain_feature = y_step if is_regression else _label_value(est.classes_, y_step,
+                                                                        prefix, builder)
+        elif child_n != 2:
+            raise NotImplementedError(
+                f"ClassifierChain(chain_method={method!r}) with a {child_n}-class link "
+                "(scikit-learn takes one response column per link)")
+        elif method == "predict_proba":
+            chain_feature = builder.unique_name(f"{prefix}feature_prob")
+            builder.add_node(omle.Node(
+                name=chain_feature, domain="omle.core", op="TakeSlots",
+                inputs=[omle.NodeInput(name=out[1])],
+                outputs=[omle.NodeOutput(name=chain_feature, type=out_type(1))],
+                attributes=[omle.Attribute(name="indices", ints=[1])]))
+        else:
+            chain_feature = _decision_columns(est, current_features, builder,
+                                              f"{prefix}feature_")[0]
 
         # For classifiers, also extract positive-class prob (col 1 of y_prob)
-        # for the final y_prob output.
-        if not is_regression and len(out) > 1:
+        # for the final y_prob output: a link with predict_proba (the second
+        # output of one without, a LinearSVC's, is its decision value).
+        if not is_regression and len(out) > 1 and hasattr(est, "predict_proba"):
             pos_name = builder.unique_name(f"chain{target_idx}_pos_prob")
             builder.add_node(omle.Node(
                 name=pos_name,
@@ -202,7 +233,7 @@ def _convert_chain(estimator, input_name, builder: Builder) -> None:
             chain_probs.append((target_idx, pos_name))
 
         if step_idx < n_outputs - 1:
-            # Chain feature = the predicted label, as sklearn's chain_method_='predict'.
+            # The chain feature: the link's label, probability or decision value.
             current_n_cols += 1
             next_feat = builder.unique_name(f"chain_feat_{step_idx + 1}")
             feat_type = out_type(current_n_cols) if current_n_cols > 0 else None

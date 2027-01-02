@@ -84,6 +84,32 @@ model = to_omle("saved_pipeline/")  # Spark ML PipelineModel directory
 export_omle(pipeline, "output.omle", X=X_test)
 ```
 
+**Checked against the source model.** Given a sample (`X` or `dataset`), the
+converted model carries verification cases: the source model's outputs on it.
+When omle-runtime is installed, `to_omle` and `export_omle` load the model into
+it, which runs them, and raise `ConversionError` if an output differs, so a
+conversion that would predict differently fails here rather than in
+production. Pass `check=False` to skip it.
+
+**Strict conversion.** A part of the model the converter leaves out (a
+pipeline stage after the estimator, an output column) or a setting the
+runtimes evaluate differently is a `ConversionWarning`. With `strict=True` it
+is an error instead:
+
+```python
+model = to_omle(pipeline_model, dataset=train_df, strict=True)
+```
+
+**A report of the conversion.** `convert_with_report` returns the model and a
+machine-readable report: each part of the source model (its framework, class
+and step) and the nodes it became, the `ConversionWarning`s raised, and the
+number of verification cases. The check after export also compares each
+verification output with the declared output (its name, type and columns).
+
+```python
+model, report = convert_with_report(pipeline, X=X_test)
+```
+
 Sample data is named for its framework — `X` for the array-based converters
 (scikit-learn's convention) and `dataset` for PySpark (matching `fit(dataset)`).
 `to_omle` and `export_omle` accept **either**, so the unified entry points

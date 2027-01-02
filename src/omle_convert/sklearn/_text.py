@@ -9,8 +9,11 @@ Each vectorizer lowers to the steps scikit-learn runs, in its order:
   HashingVectorizer  → RegexTokenizer (lowercase=) → [StopWordsRemover] → [NGram]
                        → HashingVectorizer → [Normalizer]
 
+With analyzer="char" or "char_wb" the tokens are [Lowercase] → CharNGram instead
+of RegexTokenizer → [StopWordsRemover] → [NGram].
+
 Options with no OMLE equivalent (a callable analyzer, preprocessor or
-tokenizer, character analyzers, strip_accents, a token_pattern with a capturing
+tokenizer, a callable strip_accents, a word token_pattern with more than one capturing
 group, file or filename input) raise NotImplementedError rather than convert to
 something that computes different features.
 """
@@ -22,6 +25,7 @@ import warnings
 import numpy as np
 
 import omle
+from omle_convert._warnings import ConversionWarning
 
 from ._builder import Builder
 from ._preprocessing import SKLEARN_ZERO_NORM
@@ -62,46 +66,80 @@ def _check_convertible(t) -> None:
     analyzer = getattr(t, "analyzer", "word")
     if callable(analyzer):
         refuse("a callable analyzer")
-    if analyzer != "word":
-        refuse(f"analyzer={analyzer!r} (character n-grams)")
+    if analyzer not in ("word", "char", "char_wb"):
+        refuse(f"analyzer={analyzer!r}")
     if getattr(t, "preprocessor", None) is not None:
         refuse("a custom preprocessor")
     if getattr(t, "tokenizer", None) is not None:
         refuse("a custom tokenizer")
-    if getattr(t, "strip_accents", None) is not None:
+    if getattr(t, "strip_accents", None) not in (None, "unicode", "ascii"):
         refuse(f"strip_accents={t.strip_accents!r}")
     if getattr(t, "input", "content") != "content":
         refuse(f"input={t.input!r}")
     pattern = getattr(t, "token_pattern", None)
-    if pattern is not None and re.compile(pattern).groups > 0:
-        refuse("a token_pattern with a capturing group (the group, not the match, "
-               "is the token)")
+    if analyzer == "word" and pattern is not None and re.compile(pattern).groups > 1:
+        refuse("a token_pattern with more than one capturing group")
+    # A capturing group that matches empty text makes "" a term of scikit-learn's
+    # vocabulary; a row of tokens cannot hold an empty one.
+    if analyzer == "word" and pattern is not None and re.compile(pattern).groups == 1 and \
+            "" in (getattr(t, "vocabulary_", None) or {}):
+        refuse("a token_pattern whose capturing group matched empty text (\"\" is in the "
+               "vocabulary)")
 
 
 # (?u), an optional \b, \w repeated with + on the last, an optional \b: the
 # patterns the runtime matches with Unicode word characters, as Python does.
 _WORD_RUN = re.compile(r"^\(\?u\)(\\b)?(\\w)+\+(\\b)?$")
+# A word run in one capturing group: the group's text is the match.
+_GROUPED_WORD_RUN = re.compile(r"^\(\?u\)(\\b)?\((\\w)+\+\)(\\b)?$")
+
+
+def _preprocess(t, input_name: str, prefix: str, builder: Builder) -> tuple[str, bool]:
+    """scikit-learn's preprocess: lowercase, then strip_accents (omle.text 0.3
+    StripAccents). Returns the text and whether it still needs lowercasing
+    (only without strip_accents: the tokenizer then lowercases it itself)."""
+    strip = getattr(t, "strip_accents", None)
+    lowercase = bool(getattr(t, "lowercase", True))
+    if strip is None:
+        return input_name, lowercase
+    cur = input_name
+    if lowercase:
+        cur = _text_node("Lowercase", cur, builder.unique_name(f"{input_name}_lower"), [],
+                         builder, prefix=prefix)
+    cur = _text_node("StripAccents", cur, builder.unique_name(f"{input_name}_unaccented"),
+                     [omle.Attribute(name="mode", s=strip)], builder, prefix=prefix)
+    return cur, False
 
 
 def _tokenize(t, input_name: str, prefix: str, builder: Builder) -> str:
-    """RegexTokenizer: scikit-learn's preprocess (lowercase) and tokenize."""
+    """RegexTokenizer: scikit-learn's preprocess (lowercase, strip_accents) and
+    tokenize."""
     _check_convertible(t)
+    input_name, lowercase = _preprocess(t, input_name, prefix, builder)
     pattern = getattr(t, "token_pattern", None) or r"(?u)\b\w\w+\b"
     # A Python str pattern is Unicode unless it says (?a); RE2 and the runtime
     # need the (?u) flag to read \w that way.
     if not pattern.startswith("(?u)") and "(?a)" not in pattern:
         pattern = "(?u)" + pattern
-    if not _WORD_RUN.match(pattern) and re.search(r"\\[wWbBdDsS]", pattern):
+    if not (_WORD_RUN.match(pattern) or _GROUPED_WORD_RUN.match(pattern)) and \
+            re.search(r"\\[wWbBdDsS]", pattern):
         warnings.warn(
             f"{type(t).__name__}: token_pattern {pattern!r} uses character classes the "
             "runtime evaluates as ASCII; tokens of non-ASCII text can differ from "
-            "scikit-learn's", stacklevel=4)
+            "scikit-learn's", ConversionWarning, stacklevel=4)
     tok_out = builder.unique_name(f"{input_name}_tokens")
-    return _text_node("RegexTokenizer", input_name, tok_out, [
-        omle.Attribute(name="pattern", s=pattern),
-        omle.Attribute(name="gaps", b=False),
-        omle.Attribute(name="lowercase", b=bool(getattr(t, "lowercase", True))),
-    ], builder, prefix=prefix)
+    attrs = [omle.Attribute(name="pattern", s=pattern),
+             omle.Attribute(name="gaps", b=False),
+             omle.Attribute(name="lowercase", b=lowercase)]
+    # One capturing group: it, not the match, is the token (omle.text 0.3).
+    if re.compile(pattern).groups == 1:
+        attrs.append(omle.Attribute(name="group", i=1))
+        if type(t).__name__ == "HashingVectorizer":
+            warnings.warn(
+                f"{type(t).__name__}: a token_pattern with a capturing group: where the group "
+                "matches empty text scikit-learn hashes an empty token, which the converted "
+                "model leaves out", ConversionWarning, stacklevel=4)
+    return _text_node("RegexTokenizer", input_name, tok_out, attrs, builder, prefix=prefix)
 
 
 def _stop_words(t, tok_name: str, prefix: str, builder: Builder) -> str:
@@ -191,11 +229,36 @@ def _tfidf_weight(t, cv_name: str, prefix: str, builder: Builder) -> str:
     return _normalize(t, cur, prefix, builder)
 
 
-def _count_vectorizer(t, input_name: str, prefix: str, builder: Builder) -> str:
+def _char_ngrams(t, input_name: str, prefix: str, builder: Builder) -> str:
+    """analyzer="char" / "char_wb": scikit-learn's preprocess (lowercase) and
+    its character n-grams (omle.text CharNGram; a token_pattern and stop words
+    take no part, as in scikit-learn)."""
+    _check_convertible(t)
+    cur, lowercase = _preprocess(t, input_name, prefix, builder)
+    if lowercase:
+        cur = _text_node("Lowercase", cur, builder.unique_name(f"{input_name}_lower"), [],
+                         builder, prefix=prefix)
+    n_min, n_max = getattr(t, "ngram_range", (1, 1))
+    out = builder.unique_name(f"{input_name}_char_ngrams")
+    return _text_node("CharNGram", cur, out, [
+        omle.Attribute(name="n_min", i=int(n_min)),
+        omle.Attribute(name="n_max", i=int(n_max)),
+        omle.Attribute(name="within_words", b=t.analyzer == "char_wb"),
+    ], builder, prefix=prefix)
+
+
+def _tokens(t, input_name: str, prefix: str, builder: Builder) -> str:
+    """The analyzer's tokens: words (tokenized, stop words dropped, n-grams)
+    or character n-grams."""
+    if getattr(t, "analyzer", "word") in ("char", "char_wb"):
+        return _char_ngrams(t, input_name, prefix, builder)
     cur = _tokenize(t, input_name, prefix, builder)
     cur = _stop_words(t, cur, prefix, builder)
-    cur = _ngram(t, cur, prefix, builder)
-    return _count_vectorize(t, cur, prefix, builder)
+    return _ngram(t, cur, prefix, builder)
+
+
+def _count_vectorizer(t, input_name: str, prefix: str, builder: Builder) -> str:
+    return _count_vectorize(t, _tokens(t, input_name, prefix, builder), prefix, builder)
 
 
 def _tfidf_transformer(t, input_name: str, prefix: str, builder: Builder) -> str:
@@ -208,9 +271,7 @@ def _tfidf_vectorizer(t, input_name: str, prefix: str, builder: Builder) -> str:
 
 
 def _hashing_vectorizer(t, input_name: str, prefix: str, builder: Builder) -> str:
-    cur = _tokenize(t, input_name, prefix, builder)
-    cur = _stop_words(t, cur, prefix, builder)
-    cur = _ngram(t, cur, prefix, builder)
+    cur = _tokens(t, input_name, prefix, builder)
     out = builder.unique_name(f"{cur}_hv")
     cur = _text_node("HashingVectorizer", cur, out, [
         omle.Attribute(name="num_features", i=int(t.n_features)),

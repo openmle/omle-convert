@@ -510,3 +510,138 @@ def test_column_transformer_integer_columns_on_mixed_dataframe():
     rt = omr.load_bytes(ir_to_proto(to_omle(pipe, X=df)).SerializeToString())
     np.testing.assert_allclose(rt.predict_proba(df), pipe.predict_proba(df),
                                rtol=1e-6, atol=1e-6)
+
+
+# ── strict and check ──────────────────────────────────────────────────────────
+
+def _fitted_logistic_regression():
+    from sklearn.linear_model import LogisticRegression
+    rng = np.random.default_rng(0)
+    X = rng.normal(size=(60, 3))
+    return LogisticRegression().fit(X, (X[:, 0] > 0).astype(int)), X
+
+
+def _tamper(model):
+    """A converter bug: the first coefficient off, verification cases kept."""
+    node = next(n for n in model.nodes if n.op == "Linear")
+    data = node.linear.coefficients.tensor.float64_data
+    data[0] += 1.0
+    return model
+
+
+class TestCheck:
+    def test_a_faithful_conversion_passes(self):
+        pytest.importorskip("omle_runtime")
+        est, X = _fitted_logistic_regression()
+        assert to_omle(est, X=X).verification.cases
+
+    def test_an_output_that_differs_from_the_source_is_an_error(self, monkeypatch):
+        pytest.importorskip("omle_runtime")
+        import omle_convert
+        from omle_convert import ConversionError
+        est, X = _fitted_logistic_regression()
+        converted = to_omle(est, X=X)
+        monkeypatch.setattr(omle_convert, "_convert_object", lambda *a, **k: _tamper(converted))
+        with pytest.raises(ConversionError, match="verification case"):
+            to_omle(est, X=X)
+        assert to_omle(est, X=X, check=False) is converted
+
+    def test_export_checks_too(self, monkeypatch, tmp_path):
+        pytest.importorskip("omle_runtime")
+        import omle_convert
+        from omle_convert import ConversionError
+        est, X = _fitted_logistic_regression()
+        converted = to_omle(est, X=X)
+        monkeypatch.setattr(omle_convert, "_convert_object", lambda *a, **k: _tamper(converted))
+        with pytest.raises(ConversionError):
+            export_omle(est, str(tmp_path / "m.omle"), X=X)
+        assert not (tmp_path / "m.omle").exists()
+
+    def test_without_a_sample_there_is_nothing_to_check(self):
+        est, _ = _fitted_logistic_regression()
+        assert not to_omle(est).verification
+
+
+class TestStrict:
+    def test_a_conversion_warning_is_raised_as_an_error(self, monkeypatch):
+        import warnings
+
+        import omle_convert
+        from omle_convert import ConversionWarning
+        est, X = _fitted_logistic_regression()
+
+        def converts_with_a_warning(*a, **k):
+            warnings.warn("stage not converted", ConversionWarning, stacklevel=2)
+            return omle_convert.from_sklearn(est, X=X)
+        monkeypatch.setattr(omle_convert, "_convert_object", converts_with_a_warning)
+        with pytest.warns(ConversionWarning):
+            to_omle(est, X=X)
+        with pytest.raises(ConversionWarning, match="stage not converted"):
+            to_omle(est, X=X, strict=True)
+
+    def test_other_warnings_stay_warnings(self, monkeypatch):
+        import warnings
+
+        import omle_convert
+        est, X = _fitted_logistic_regression()
+
+        def converts_with_a_warning(*a, **k):
+            warnings.warn("unrelated", DeprecationWarning, stacklevel=2)
+            return omle_convert.from_sklearn(est, X=X)
+        monkeypatch.setattr(omle_convert, "_convert_object", converts_with_a_warning)
+        with pytest.warns(DeprecationWarning):
+            to_omle(est, X=X, strict=True)
+
+
+class TestDeclaredOutputs:
+    def test_an_output_of_another_width_is_an_error(self, monkeypatch):
+        import omle_convert
+        from omle_convert import ConversionError
+        est, X = _fitted_logistic_regression()
+        converted = to_omle(est, X=X)
+        prob = next(o for o in converted.outputs if o.name == "y_prob")
+        prob.type = omle.TensorType(dtype=prob.type.dtype, shape=[-1, 3])
+        monkeypatch.setattr(omle_convert, "_convert_object", lambda *a, **k: converted)
+        with pytest.raises(ConversionError, match="3"):
+            to_omle(est, X=X)
+
+    def test_an_expected_output_the_model_does_not_declare_is_an_error(self, monkeypatch):
+        import omle_convert
+        from omle_convert import ConversionError
+        est, X = _fitted_logistic_regression()
+        converted = to_omle(est, X=X)
+        converted.outputs = [o for o in converted.outputs if o.name != "y_prob"]
+        monkeypatch.setattr(omle_convert, "_convert_object", lambda *a, **k: converted)
+        with pytest.raises(ConversionError, match="y_prob"):
+            to_omle(est, X=X)
+
+
+class TestReport:
+    def test_the_parts_converted_and_the_warnings(self, monkeypatch):
+        import warnings
+
+        from sklearn.linear_model import LogisticRegression
+        from sklearn.pipeline import make_pipeline
+        from sklearn.preprocessing import StandardScaler
+
+        import omle_convert
+        from omle_convert import ConversionWarning, convert_with_report
+        rng = np.random.default_rng(0)
+        X = rng.normal(size=(60, 3))
+        pipe = make_pipeline(StandardScaler(), LogisticRegression()).fit(X, X[:, 0] > 0)
+        real = omle_convert._convert_object
+
+        def converts_with_a_warning(*a, **k):
+            warnings.warn("stage not converted", ConversionWarning, stacklevel=2)
+            return real(*a, **k)
+        monkeypatch.setattr(omle_convert, "_convert_object", converts_with_a_warning)
+        with pytest.warns(ConversionWarning):
+            model, report = convert_with_report(pipe, X=X)
+        assert [(p["class"], p["step"]) for p in report["converted"]] == [
+            ("sklearn.preprocessing.StandardScaler", "standardscaler"),
+            ("sklearn.linear_model.LogisticRegression", "logisticregression")]
+        assert report["warnings"] == [{"category": "ConversionWarning",
+                                       "message": "stage not converted"}]
+        assert report["verification_cases"] == len(model.verification.cases) > 0
+        import json
+        json.dumps(report)                      # machine-readable

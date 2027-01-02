@@ -1477,14 +1477,15 @@ def test_pipeline_delegation_matches(task):
                                    rtol=1e-6, atol=1e-6)
 
 
-def test_pipeline_delegation_still_rejects_cat_features():
-    """Delegation does not lift the categorical-split restriction."""
+def test_pipeline_delegation_converts_cat_features():
+    """A pipeline step with cat_features builds from_catboost's encoders over
+    the DataFrame's columns (it was refused), and matches CatBoost."""
     from sklearn.pipeline import Pipeline
 
-    from omle_convert import from_sklearn
+    from omle_convert import to_omle
 
     df, y = _categorical_frame()
     pipe = Pipeline([("cb", cb.CatBoostClassifier(
         iterations=5, depth=3, verbose=0, cat_features=["low", "high"]))]).fit(df, y)
-    with pytest.raises(NotImplementedError, match="split type"):
-        from_sklearn(pipe)
+    model = to_omle(pipe, X=df)          # its verification cases run in omle-runtime
+    assert model.verification.cases

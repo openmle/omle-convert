@@ -32,7 +32,7 @@ _METRIC_MAP: dict[str, str] = {
 _LINEAR_METRICS = ("seuclidean", "mahalanobis")
 
 
-def metric_space(estimator, owner: str):
+def metric_space(estimator, owner: str, extra: tuple = ()):
     """(metric, p, A) for a fitted estimator: the KNN operator's metric and
     minkowski p, and A [D', D] for a metric computed on A x (None when the
     features are used as they are).
@@ -46,7 +46,11 @@ def metric_space(estimator, owner: str):
     raw = getattr(estimator, "effective_metric_", None) or getattr(estimator, "metric", "euclidean")
     params = {k: v for k, v in (getattr(estimator, "effective_metric_params_", None) or {}).items()
               if v is not None}                           # w: None is the unweighted metric
-    supported = ", ".join(sorted(set(_METRIC_MAP.values()) | set(_LINEAR_METRICS)))
+    supported = ", ".join(sorted(set(_METRIC_MAP.values()) | set(_LINEAR_METRICS) | set(extra)))
+    if not callable(raw) and raw in extra:
+        if params:
+            raise NotImplementedError(f"{owner} with metric={raw!r} and metric_params")
+        return raw, 2.0, None                # a metric of the operator's own, as it is
     if callable(raw) or (raw not in _METRIC_MAP and raw not in _LINEAR_METRICS):
         raise NotImplementedError(f"{owner} with metric={raw!r}: the converter supports "
                                   f"{supported}")
@@ -101,9 +105,9 @@ def _convert_knn(estimator, input_name, task: TaskType, n_classes: int, builder:
 
     The metric is scikit-learn's effective one (minkowski with p = 1 or 2 is
     manhattan or euclidean; seuclidean, mahalanobis and a weighted minkowski
-    through metric_space). Any other metric (haversine, a callable, ...) and
-    callable weights are refused rather than replaced by euclidean and
-    uniform weights.
+    through metric_space; haversine, the KNN operator's own from omle.ml 0.5).
+    Any other metric (a callable, ...) and callable weights are refused
+    rather than replaced by euclidean and uniform weights.
     """
     try:
         import scipy.sparse as sp
@@ -112,7 +116,7 @@ def _convert_knn(estimator, input_name, task: TaskType, n_classes: int, builder:
         fit_is_sparse = False
 
     cls = type(estimator).__name__
-    metric, p, a = metric_space(estimator, cls)
+    metric, p, a = metric_space(estimator, cls, extra=("haversine",))
     if a is not None and fit_is_sparse:
         raise NotImplementedError(f"{cls} fitted on sparse data with a scaled metric")
     weights = getattr(estimator, "weights", "uniform")

@@ -233,57 +233,120 @@ def _quantile_inverse(builder, y: str, qt, j: int, base: str) -> str:
         [u, interp])
 
 
+def _inverse_column(builder, transformer, y: str, j: int, base: str) -> str:
+    """transformer.inverse_transform of target column j, whose values are the
+    tensor y: the name of the tensor it gives. A Pipeline is its steps'
+    inverses, last step first; each other transformer is one of the
+    expression inverses (_inverse_target), QuantileTransformer's
+    interpolation, PowerTransformer's or KBinsDiscretizer's."""
+    name = type(transformer).__name__
+    if name == "Pipeline":
+        for k, (_, step) in reversed(list(enumerate(transformer.steps))):
+            if step is not None and step != "passthrough":
+                y = _inverse_column(builder, step, y, j, f"{base}_s{k}")
+        return y
+    if name == "QuantileTransformer":
+        return _quantile_inverse(builder, y, transformer, j, base)
+    if name == "PowerTransformer":
+        return _derive(builder, f"{base}_inverse", _power_inverse(transformer, _ref(y), j), [y])
+    if name == "KBinsDiscretizer":
+        if transformer.encode != "ordinal":
+            raise NotImplementedError("TransformedTargetRegressor with a one-hot KBinsDiscretizer")
+        # bin_centers[y.astype(int64)]: truncated toward zero, a negative
+        # index counting from the end, as NumPy indexes.
+        edges = np.asarray(transformer.bin_edges_[j], dtype=np.float64)
+        centers = (edges[1:] + edges[:-1]) * 0.5
+        n = len(centers)
+        index = _fn("mul", _fn("sign", _ref(y)), _fn("floor", _fn("abs", _ref(y))))
+        expr = _num(float(centers[-1]))
+        for k in reversed(range(n - 1)):
+            expr = _fn("if", _fn("or", _fn("equal", index, _num(k)), _fn("equal", index, _num(k - n))),
+                       _num(float(centers[k])), expr)
+        return _derive(builder, f"{base}_inverse", expr, [y])
+    return _derive(builder, f"{base}_inverse", _inverse_target(transformer, _ref(y), j), [y])
+
+
+def _power_inverse(pt, y, j: int):
+    """PowerTransformer.inverse_transform of column j: its standardization
+    undone, then scipy's inv_boxcox, exp(log1p(l x) / l), or scikit-learn's
+    _yeo_johnson_inverse_transform, with their tests for l at 0 (and 2)."""
+    if pt.standardize:
+        scaler = pt._scaler
+        y = _fn("add", _fn("mul", y, _num(float(scaler.scale_[j]))), _num(float(scaler.mean_[j])))
+    lam = float(pt.lambdas_[j])
+    eps = float(np.spacing(1.0))
+    if pt.method == "box-cox":
+        if lam == 0:
+            return _fn("exp", y)
+        return _fn("exp", _fn("div", _fn("ln1p", _fn("mul", _num(lam), y)), _num(lam)))
+    if abs(lam) < eps:
+        pos = _fn("sub", _fn("exp", y), _num(1))
+    else:
+        pos = _fn("sub", _fn("pow", _fn("add", _fn("mul", y, _num(lam)), _num(1)), _num(1 / lam)),
+                  _num(1))
+    if abs(lam - 2) > eps:
+        neg = _fn("sub", _num(1), _fn("pow", _fn("add", _fn("mul", _num(-(2 - lam)), y), _num(1)),
+                                      _num(1 / (2 - lam))))
+    else:
+        neg = _fn("sub", _num(1), _fn("exp", _fn("neg", y)))
+    return _fn("if", _fn("greater_or_equal", y, _num(0)), pos, neg)
+
+
 def _transformed_target(est, input_name, task, n_classes, builder) -> None:
+    """TransformedTargetRegressor: the regressor's prediction, each target's
+    column through the transformer's inverse (_inverse_column)."""
     from . import _n_targets
     t = _n_targets(est.regressor_)
     inner = _convert(est.regressor_, input_name, TaskType.REGRESSION, 1, builder, "ttr_")[0]
-    if type(est.transformer_).__name__ == "QuantileTransformer":
-        cols = [_quantile_inverse(builder, c, est.transformer_, j, f"ttr_q{j}")
-                for j, c in enumerate(_columns(builder, inner, t, "ttr_y") if t > 1 else [inner])]
-        if t == 1:
-            _core(builder, "Identity", "y_pred", cols, name="y_pred",
-                  role=omle.OutputRole.PREDICTION)
-        else:
-            _core(builder, "Concat", "y_pred", cols, name="y_pred",
-                  role=omle.OutputRole.PREDICTION, shape=(-1, t))
-        return
+    columns = _columns(builder, inner, t, "ttr_y") if t > 1 else [inner]
+    cols = [_inverse_column(builder, est.transformer_, c, j, f"ttr{j}")
+            for j, c in enumerate(columns)]
     if t == 1:
-        _derive(builder, "ttr_inverse", _inverse_target(est.transformer_, _ref(inner)), [inner],
-                name="y_pred", role=omle.OutputRole.PREDICTION)
-        return
-    cols = [_derive(builder, f"ttr_inverse{j}", _inverse_target(est.transformer_, _ref(c), j), [c])
-            for j, c in enumerate(_columns(builder, inner, t, "ttr_y"))]
-    _core(builder, "Concat", "y_pred", cols, name="y_pred", role=omle.OutputRole.PREDICTION,
-          shape=(-1, t))
+        _core(builder, "Identity", "y_pred", cols, name="y_pred", role=omle.OutputRole.PREDICTION)
+    else:
+        _core(builder, "Concat", "y_pred", cols, name="y_pred", role=omle.OutputRole.PREDICTION,
+              shape=(-1, t))
 
 
 def _threshold_classifier(est, input_name, task, n_classes, builder) -> None:
     """FixedThresholdClassifier / TunedThresholdClassifierCV: the positive
-    class's probability against the threshold, as scikit-learn's
-    _threshold_scores_to_class_labels."""
+    class's score against the threshold, as scikit-learn's
+    _threshold_scores_to_class_labels. The score is the positive class's
+    probability (predict_proba) or the decision value (decision_function,
+    negated when the positive class is the first); "auto" is predict_proba
+    when the estimator has it. predict_proba is the estimator's."""
+    from ._ensemble import _decision_columns
     inner = est.estimator_
     method = getattr(est, "response_method", "auto")
-    if method not in ("auto", "predict_proba") or not hasattr(inner, "predict_proba"):
-        raise NotImplementedError(f"{type(est).__name__}: only a threshold on predict_proba "
-                                  "converts")
+    if method == "auto":
+        method = "predict_proba" if hasattr(inner, "predict_proba") else "decision_function"
+    if method not in ("predict_proba", "decision_function"):
+        raise NotImplementedError(f"{type(est).__name__}: response_method {method!r}")
     threshold = getattr(est, "best_threshold_", None)
     if threshold is None:
         threshold = est.threshold
         if threshold == "auto":
-            threshold = 0.5
+            threshold = 0.5 if method == "predict_proba" else 0.0
     classes = list(est.classes_)
     pos = getattr(est, "pos_label", None)
     pos_idx = 1 if pos is None else classes.index(pos)
-    outs = _convert(inner, input_name, task, n_classes, builder, "thr_")
-    prob = outs[1]
-    score = _core(builder, "TakeSlots", "thr_score", [prob],
-                  [omle.Attribute(name="indices", ints=[pos_idx])])
+    prob = None
+    if hasattr(inner, "predict_proba"):
+        prob = _convert(inner, input_name, task, n_classes, builder, "thr_")[1]
+    if method == "predict_proba":
+        score = _core(builder, "TakeSlots", "thr_score", [prob],
+                      [omle.Attribute(name="indices", ints=[pos_idx])])
+    else:
+        decision = _decision_columns(inner, input_name, builder, "thr_dec_")[0]
+        score = decision if pos_idx == 1 else _derive(
+            builder, "thr_score", _fn("neg", _ref(decision)), [decision])
     above, below = (1, 0) if pos_idx == 1 else (0, 1)
     _derive(builder, "thr_label", _fn("if", _fn("greater_or_equal", _ref(score), _num(threshold)),
                                       _num(above), _num(below)), [score],
             name="y_pred", role=omle.OutputRole.PREDICTION)
-    _core(builder, "Identity", "y_prob", [prob], name="y_prob", role=omle.OutputRole.PROBABILITY,
-          shape=(-1, len(classes)))
+    if prob is not None:
+        _core(builder, "Identity", "y_prob", [prob], name="y_prob",
+              role=omle.OutputRole.PROBABILITY, shape=(-1, len(classes)))
 
 
 def _first_column(builder: Builder, input_name) -> str:
@@ -525,7 +588,20 @@ def _nearest_centroid(est, input_name, task, n_classes, builder) -> None:
                   dtype=omle.DataType.INT64, role=omle.OutputRole.PREDICTION)
             return
     elif not uniform:
-        raise NotImplementedError("NearestCentroid with priors and a manhattan metric")
+        # predict's discriminant (_decision_function), for any metric:
+        # -d^2 + 2 log prior, d the distance in the within-class standard
+        # deviation's units; its argmax.
+        std = np.asarray(est.within_class_std_dev_, dtype=np.float64)
+        scale = np.where(std != 0, std, 1.0)
+        scaled = _scale(builder, "nc_scaled", input_name, np.zeros(len(std)), scale)
+        _prototype(builder, scaled, est.centroids_ / scale, name="nc_nearest", measure=measure,
+                   scores="nc_distances", role=omle.OutputRole.INTERMEDIATE)
+        dists = _columns(builder, "nc_distances", k, "nc_d")
+        scores = [_derive(builder, f"nc_score{c}", _fn("add", _fn("neg", _fn(
+            "mul", _ref(d), _ref(d))), _num(2.0 * float(np.log(est.class_prior_[c])))), [d])
+            for c, d in enumerate(dists)]
+        _class_outputs(builder, scores, prob=False)
+        return
     _prototype(builder, input_name, est.centroids_, name="y_pred", measure=measure,
                role=omle.OutputRole.PREDICTION)
 
@@ -754,8 +830,9 @@ def _gp_compile(builder, base, input_name, x_train, kernel) -> _GPKernel:
             diag = (k1.diag[0] * k2.diag[0], k1.diag[0] * k2.diag[1] + k2.diag[0] * k1.diag[1])
             c1, c2 = k1.cross, k2.cross
             if c1 is None or c2 is None:
-                raise NotImplementedError(f"Gaussian process kernel {kern}: white noise in a "
-                                          "product")
+                # White noise is 0 between a new row and the training rows
+                # (WhiteKernel(X, Y) with Y given), and so is its product.
+                return _GPKernel(0.0, diag)
             if isinstance(c1, float) or isinstance(c2, float):
                 num, mat = (c1, c2) if isinstance(c1, float) else (c2, c1)
                 other = k2 if isinstance(c1, float) else k1
@@ -770,9 +847,11 @@ def _gp_compile(builder, base, input_name, x_train, kernel) -> _GPKernel:
         if isinstance(kern, K.Exponentiation):
             k1 = compile_(kern.kernel)
             e = float(kern.exponent)
-            if k1.diag[1] or k1.cross is None:
+            if k1.cross is None:                  # white noise: 0 off the training rows
+                return _GPKernel(0.0 if e > 0 else 1.0, (k1.diag[0] ** e, 0.0))
+            if k1.diag[1]:
                 raise NotImplementedError(f"Gaussian process kernel {kern}: a power of a "
-                                          "DotProduct or of white noise")
+                                          "DotProduct")
             cross = k1.cross ** e if isinstance(k1.cross, float) else \
                 matrix(_fn("pow", _ref(k1.cross), _num(e)), k1.cross)
             return _GPKernel(cross, (k1.diag[0] ** e, 0.0), k1.signed)
@@ -1045,9 +1124,12 @@ def _calibrated(est, input_name, task, n_classes, builder) -> None:
     binary as [1 - p, p]), averaged over the folds; predict their argmax."""
     k = len(est.classes_)
     fold_cols = []
-    if est.method not in ("sigmoid", "isotonic"):
+    if est.method not in ("sigmoid", "isotonic", "temperature"):
         raise NotImplementedError(f"CalibratedClassifierCV(method={est.method!r})")
     for f, cc in enumerate(est.calibrated_classifiers_):
+        if est.method == "temperature":
+            fold_cols.append(_temperature_fold(cc, input_name, builder, f"cal{f}_"))
+            continue
         scores = _calibration_scores(cc, est.method, input_name, builder, f"cal{f}_")
         pos = np.searchsorted(cc.classes, cc.estimator.classes_)
         cols: list = [None] * k
@@ -1081,6 +1163,52 @@ def _calibrated(est, input_name, task, n_classes, builder) -> None:
         probs.append(_derive(builder, f"cal_mean{j}", _fn("div", total, _num(len(fold_cols))),
                              [fc[j] for fc in fold_cols]))
     _class_outputs(builder, probs)
+
+
+def _temperature_fold(cc, input_name, builder, prefix) -> list:
+    """One fold of temperature scaling: softmax(beta * logits), the logits the
+    estimator's scores as scikit-learn takes them. From 1.10 its probabilities
+    first, log(clip(p, eps, 1 - eps)) (the multinomial logit's mean, the same
+    for every class, leaves the softmax unchanged); before, decision_function
+    first, else log(p + 1e-12). A binary decision value d is (-d, d). The
+    softmax subtracts the row's maximum, as scipy's does."""
+    est = cc.estimator
+    beta = float(cc.calibrators[0].beta_)
+    k = len(est.classes_)
+    by_proba = hasattr(est, "predict_proba") and (
+        sklearn_at_least(1, 10) or not hasattr(est, "decision_function"))
+    if by_proba:
+        task = TaskType.BINARY if k == 2 else TaskType.MULTICLASS
+        outs = _convert(est, input_name, task, k, builder, prefix)
+        probs = _columns(builder, outs[1], k, f"{prefix}p")
+        if sklearn_at_least(1, 10):
+            eps = float(np.finfo(np.float64).eps)
+            logit = lambda p: _fn("log", _fn("clip", _ref(p), _num(eps), _num(1 - eps)))  # noqa: E731
+        else:
+            logit = lambda p: _fn("log", _fn("add", _ref(p), _num(1e-12)))  # noqa: E731
+        logits = [_derive(builder, f"{prefix}logit{c}", logit(p), [p]) for c, p in enumerate(probs)]
+    else:
+        scores = _binary_scores(est, input_name, builder, prefix)
+        if len(scores) == 1:
+            neg = _derive(builder, f"{prefix}neg_score", _fn("neg", _ref(scores[0])), scores)
+            logits = [neg, scores[0]]
+        else:
+            logits = scores
+    peak = _ref(logits[0])
+    for z in logits[1:]:
+        peak = _fn("max", peak, _ref(z))
+    exps = [_derive(builder, f"{prefix}t_exp{c}", _fn("exp", _fn(
+        "mul", _num(beta), _fn("sub", _ref(z), peak))), logits) for c, z in enumerate(logits)]
+    total = _ref(exps[0])
+    for e in exps[1:]:
+        total = _fn("add", total, _ref(e))
+    cols = [_derive(builder, f"{prefix}t_p{c}", _fn("div", _ref(e), total), exps)
+            for c, e in enumerate(exps)]
+    # proba[(1 < p) & (p <= 1 + 1e-5)] = 1
+    return [_derive(builder, f"{prefix}c{j}", _fn(
+        "if", _fn("and", _fn("greater_than", _ref(c), _num(1)),
+                  _fn("less_or_equal", _ref(c), _num(1 + 1e-5))), _num(1), _ref(c)), [c])
+        for j, c in enumerate(cols)]
 
 
 def _one_vs_one(est, input_name, task, n_classes, builder) -> None:

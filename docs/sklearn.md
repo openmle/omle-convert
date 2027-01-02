@@ -27,7 +27,7 @@
 | `KNeighborsRegressor` | Regression | `KNN` | As the classifier; several targets give one output column each |
 | `RadiusNeighborsClassifier` | Binary, Multiclass | `KNN` | `neighbor_mode=radius`; `outlier_label_` as the class index; without it a row with no neighbour is an error, as scikit-learn raises |
 | `RadiusNeighborsRegressor` | Regression | `KNN` | `neighbor_mode=radius`; a row with no neighbour is NaN, as in scikit-learn |
-| `NearestCentroid` | Binary, Multiclass | `Clustering` (prototype) + `Clustering` (Gaussian mixture) | `predict` is the nearest centroid (euclidean or manhattan) with uniform priors, else the discriminant's argmax; `predict_proba` (euclidean) is a softmax of −d² + 2 log prior in within-class standard deviations, a spherical mixture |
+| `NearestCentroid` | Binary, Multiclass | `Clustering` (prototype) + `Clustering` (Gaussian mixture) | `predict` is the nearest centroid (euclidean or manhattan) with uniform priors, else the discriminant's argmax (−d² + 2 log prior, either metric); `predict_proba` (euclidean) is a softmax of −d² + 2 log prior in within-class standard deviations, a spherical mixture |
 | `LinearRegression` | Regression | `Linear` | Several targets: one output column each (as every linear regressor) |
 | `Ridge` | Regression | `Linear` | |
 | `Lasso` | Regression | `Linear` | |
@@ -46,7 +46,7 @@
 | `QuadraticDiscriminantAnalysis` | Binary, Multiclass | `Clustering` (Gaussian mixture) | The class priors as weights and each class's covariance `R diag(S) Rᵀ`: the mixture's posterior is `predict_proba` |
 | `PLSRegression`, `PLSCanonical`, `CCA` | Regression | `StandardScaler` + `Linear` | `predict`: `(X − _x_mean) @ coef_ᵀ + intercept_` |
 | `KernelRidge` | Regression | `SVM` (regression body); other kernels `Linear` + `Derive` + `Sum` | `K(X, X_fit_) @ dual_coef_`; kernels `linear`, `rbf`, `poly`, `sigmoid` as the SVM node's, and `laplacian`, `chi2`, `additive_chi2` (a term with x + y = 0 skipped, as scikit-learn) and `cosine` from per-feature differences (`Normalizer` + `Linear` for cosine); several targets one column each |
-| `GaussianProcessRegressor` | Regression | `StandardScaler` + `SVM` + `Derive`; other kernels `Linear` + `Derive` + `Sum` | The predictive mean `K(x, X_train) @ alpha_`, de-normalised (`normalize_y`). Several targets one column each, each de-normalised by its own mean and std. The kernel: `RBF`, `Matern` (`nu` 0.5, 1.5, 2.5, inf), `RationalQuadratic`, `ExpSineSquared`, `DotProduct`, `ConstantKernel` and `WhiteKernel` (isotropic or not), combined by sums, products and powers. Derive cannot multiply two matrices, so a product of two kernel matrices is `exp(log k1 + log k2)` (a `WeightedSum` of their logs): a `DotProduct` (which can be negative) or white noise inside such a product, and a power of either, raise. That product's ~1e-15 relative error is amplified by an ill-conditioned fit's large `alpha_` (about 3e-7 at condition number 1e14). A single RBF is the SVM node's RBF kernel sum over inputs divided by the length scales; otherwise the squared distances to the training points are summed a feature at a time from exact differences, as scikit-learn's `cdist`, and the kernels' closed forms applied. Agrees to about 1e-8 for an ill-conditioned kernel matrix, whose large `alpha_` cancels; 1e-13 otherwise |
+| `GaussianProcessRegressor` | Regression | `StandardScaler` + `SVM` + `Derive`; other kernels `Linear` + `Derive` + `Sum` | The predictive mean `K(x, X_train) @ alpha_`, de-normalised (`normalize_y`). Several targets one column each, each de-normalised by its own mean and std. The kernel: `RBF`, `Matern` (`nu` 0.5, 1.5, 2.5, inf), `RationalQuadratic`, `ExpSineSquared`, `DotProduct`, `ConstantKernel` and `WhiteKernel` (isotropic or not), combined by sums, products and powers. Derive cannot multiply two matrices, so a product of two kernel matrices is `exp(log k1 + log k2)` (a `WeightedSum` of their logs): a `DotProduct` (which can be negative) inside such a product, and a power of one, raise. White noise is 0 between a new row and the training rows, and so is its product or power. That product's ~1e-15 relative error is amplified by an ill-conditioned fit's large `alpha_` (about 3e-7 at condition number 1e14). A single RBF is the SVM node's RBF kernel sum over inputs divided by the length scales; otherwise the squared distances to the training points are summed a feature at a time from exact differences, as scikit-learn's `cdist`, and the kernels' closed forms applied. Agrees to about 1e-8 for an ill-conditioned kernel matrix, whose large `alpha_` cancels; 1e-13 otherwise |
 | `LabelPropagation`, `LabelSpreading` | Binary, Multiclass | `SVM` + `Derive`; `KNN` + `Derive` | `rbf` kernel: the kernel-weighted `label_distributions_`, normalised per row; `knn` kernel: the summed distributions of the `n_neighbors` nearest training points (their KNN mean, the same once normalised) |
 | `GaussianProcessClassifier` | Binary, Multiclass | `StandardScaler` + `SVM` + `Linear` + `Derive` | The Laplace approximation as scikit-learn computes it: the latent mean `K* (y − π)` and variance `k(x, x) − ‖L⁻¹ W^½ K*‖²` over the kernel's terms (the kernels of `GaussianProcessRegressor`; `k(x, x)` grows with ‖x‖² for a `DotProduct` term), then its five-term `erf` approximation of the expected sigmoid; `predict` is the latent mean's sign. One-vs-rest (probabilities normalised, as scikit-learn) and one-vs-one (`predict` only, as scikit-learn) through the wrapper converters. Probabilities agree to about 1e-12 |
 | `SGDRegressor` / `PassiveAggressiveRegressor` | Regression | `Linear` | `PassiveAggressive*` up to scikit-learn 1.9; 1.10 removed them |
@@ -78,12 +78,12 @@
 | `XGBRegressor` | Regression | `TreeEnsemble` | Same dispatch as `XGBClassifier` |
 | `LGBMClassifier` | Binary, Multiclass | `TreeEnsemble` | Delegates to the LightGBM converter; works in any sklearn Pipeline or meta-estimator; emits two `SourceFramework` entries (sklearn + lightgbm) |
 | `LGBMRegressor` | Regression | `TreeEnsemble` | Same dispatch as `LGBMClassifier` |
-| `CatBoostClassifier` | Binary, Multiclass | `TreeEnsemble` | Delegates to the CatBoost converter; works in any sklearn Pipeline or meta-estimator; emits two `SourceFramework` entries (sklearn + catboost). Encode categorical columns in an earlier pipeline stage: models trained with `cat_features` raise `NotImplementedError` |
+| `CatBoostClassifier` | Binary, Multiclass | `TreeEnsemble` | Delegates to the CatBoost converter; works in any sklearn Pipeline or meta-estimator; emits two `SourceFramework` entries (sklearn + catboost). With `cat_features`, the CatBoost converter's category encoders over the DataFrame's own columns, which the step must read as they are (first in the pipeline, or passed through unchanged); the categories come from `X`, as CatBoost keeps only their hashes. scikit-learn cannot clone such a model, so a meta-estimator holds a fitted one (`FrozenEstimator`) |
 | `CatBoostRegressor` | Regression | `TreeEnsemble` | Same dispatch as `CatBoostClassifier` |
 | `OneVsRestClassifier` | Binary, Multiclass | child binary nodes + `TakeSlots` + `SoftVote`; or `Concat` + `ArgMax` | Children without `predict_proba` (`LinearSVC`, `SVC` without Platt parameters): no probabilities, as in scikit-learn; `decision_value` is the children's decision values, one column each, and `y_pred` is the largest (the one child's label for two classes). Otherwise each binary child's single positive-class probability column is extracted via `TakeSlots`; `SoftVote` stacks the columns and normalises to sum-1 per row, so no `Concat` is needed. Multiclass probabilities are close but not bit-exact to sklearn due to L1 vs softmax normalisation differences |
-| `MultiOutputClassifier` | Binary, Multiclass | child classifier nodes + `Concat` | One classifier node per output; `y_pred` outputs concatenated, each output's class index |
+| `MultiOutputClassifier` | Binary, Multiclass | child classifier nodes + `Concat` | One classifier node per output; `y_pred` outputs concatenated, each output's class index into its own target (one target per output, its classes its labels). All binary: `y_prob`, each output's positive-class probability; else `y_prob_<j>`, each output's probabilities |
 | `MultiOutputRegressor` | Regression | child regressor nodes + `Concat` | One regressor node per output; `y_pred` outputs concatenated |
-| `ClassifierChain` | Binary, Multiclass | sequential child nodes + `Concat` | Each link receives `Concat(X, prior predictions)`, the predicted labels (not their class indices) as scikit-learn appends them; final outputs re-ordered to original column order. `chain_method='predict'` only: the probability and decision-function chains raise |
+| `ClassifierChain` | Binary, Multiclass | sequential child nodes + `Concat` | Each link receives `Concat(X, prior predictions)`, the predicted labels (not their class indices) as scikit-learn appends them; final outputs re-ordered to original column order. `chain_method='predict_proba'` and `'decision_function'` append each link's probability or decision value instead, binary links only, as scikit-learn takes them |
 | `RegressorChain` | Regression | sequential child nodes + `Concat` | Same chaining pattern as `ClassifierChain` |
 | (all anomaly detectors) | | | Three outputs: `anomaly_score` (`score_samples`, role `SCORE`), `decision_value` (`decision_function`, the score less `offset_`, role `TRANSFORMED_VALUE`) and `prediction` (`predict`: +1 inlier, −1 outlier, role `PREDICTION`), which `predict()` returns |
 | `IsolationForest` | Anomaly detection | `AnomalyDetection` (IsolationForest) | Each `ExtraTreeRegressor` converted to a `Tree`; leaf values precomputed as `depth + c(n_samples)` so the runtime averages path lengths directly; `max_samples_` and `offset_` stored |
@@ -94,12 +94,22 @@
 | `GridSearchCV`, `RandomizedSearchCV`, `HalvingGridSearchCV`, `HalvingRandomSearchCV` | as the best estimator | its nodes | `best_estimator_` (a Pipeline included); `refit=False` raises |
 | `RANSACRegressor`, `SelfTrainingClassifier`, `FrozenEstimator` | as the inner estimator | its nodes | `estimator_` (`estimator`) |
 | `RFE`, `RFECV` | as the inner estimator | `TakeSlots` + its nodes | `support_`, then `estimator_` |
-| `TransformedTargetRegressor` | Regression | the regressor's nodes + `Derive` | Several targets inverted column by column. A `QuantileTransformer`: the normal CDF (`output_distribution='normal'`), then `NormContinuous` from `references_` to `quantiles_`, values within 1e-7 of 0 or 1 the end quantiles, as `_transform_col`. The inverse of `func` (`inverse_func` any numpy function `FunctionTransformer` maps, below, with its `inv_kw_args`) or of a `StandardScaler`, `MinMaxScaler`, `MaxAbsScaler` or `RobustScaler`; one target |
-| `FixedThresholdClassifier`, `TunedThresholdClassifierCV` | Binary | the estimator's nodes + `TakeSlots` + `Derive` | The positive class's probability against the threshold, `pos_label` respected; a threshold on `decision_function` raises |
-| `CalibratedClassifierCV` | Binary, Multiclass | per fold: scores + calibrators; `Concat` + `ArgMax` | Each fold's sigmoid or isotonic calibration of `decision_function` (linear models, `LinearSVC`, `SVC`, and `GradientBoostingClassifier` / `HistGradientBoostingClassifier` as their raw scores: a regression `TreeEnsemble` per class, plus the init's centred link) or `predict_proba`, normalised as scikit-learn does, averaged over the folds. From scikit-learn 1.10 calibration reads `predict_proba` first (sigmoid its logits), as scikit-learn does. `method="temperature"` is refused |
+| `TransformedTargetRegressor` | Regression | the regressor's nodes + `Derive` | Several targets inverted column by column. A `QuantileTransformer`: the normal CDF (`output_distribution='normal'`), then `NormContinuous` from `references_` to `quantiles_`, values within 1e-7 of 0 or 1 the end quantiles, as `_transform_col`. The inverse of `func` (`inverse_func` any numpy function `FunctionTransformer` maps, below, with its `inv_kw_args`) or of a `StandardScaler`, `MinMaxScaler`, `MaxAbsScaler`, `RobustScaler`, `PowerTransformer` (its standardization, then scipy's `inv_boxcox` or scikit-learn's Yeo-Johnson inverse) or `KBinsDiscretizer` (ordinal: the bin centres), and a `Pipeline` of them, its steps inverted last first |
+| `FixedThresholdClassifier`, `TunedThresholdClassifierCV` | Binary | the estimator's nodes + `TakeSlots` + `Derive` | The positive class's probability, or the decision value (`response_method="decision_function"`, and `"auto"` for an estimator without `predict_proba`; negated when `pos_label` is the first class), against the threshold ("auto": 0.5 or 0). To export the decision as an output of its own, beside the base prediction and probabilities, see [Export the threshold decision separately](#export-the-threshold-decision-separately) |
+| `CalibratedClassifierCV` | Binary, Multiclass | per fold: scores + calibrators; `Concat` + `ArgMax` | Each fold's sigmoid or isotonic calibration of `decision_function` (linear models, `LinearSVC`, `SVC`, and `GradientBoostingClassifier` / `HistGradientBoostingClassifier` as their raw scores: a regression `TreeEnsemble` per class, plus the init's centred link) or `predict_proba`, normalised as scikit-learn does, averaged over the folds. From scikit-learn 1.10 calibration reads `predict_proba` first (sigmoid its logits), as scikit-learn does. `method="temperature"`: softmax(β · logits), the logits the decision values (binary: `[-d, d]`) or the probabilities' logs, in scikit-learn's order (from 1.10 the probabilities first) |
 | `OneVsOneClassifier` | Binary, Multiclass | pairwise nodes + `Derive` + `ArgMax` | Votes plus the transformed summed confidences, as `_ovr_decision_function`; no `y_prob` |
 | `OutputCodeClassifier` | Binary, Multiclass | estimator scores + `Concat` + `Clustering` | The nearest code word of `code_book_` |
 | `DummyClassifier` (`most_frequent`, `prior`, `constant`), `DummyRegressor` | as fitted | `TakeSlots` + `Derive` | Constants; the random strategies raise. Several outputs: `y_pred` one column per output (a classifier's class indices, as `MultiOutputClassifier`), and `y_prob` of each positive class when every output is binary |
+
+### Export the threshold decision separately
+
+For a pipeline ending in a fitted `FixedThresholdClassifier` on class probabilities,
+`to_omle(pipeline, X=examples, target_name="fraud", threshold_output="alert")`
+exports the underlying classifier's prediction and probabilities as `fraud_pred`
+and `fraud_prob`. The third output, `alert`, is an INT64 flag equal to 1 when
+the probability of the configured positive class meets or exceeds the fitted
+policy's cutoff. The verification cases cover all three outputs.
+`threshold_output` is refused for `TunedThresholdClassifierCV`, and for a `FixedThresholdClassifier` whose cutoff is on the decision function.
 
 ## Input dtypes
 
@@ -171,8 +181,8 @@ These match the model-level `OutputSpec` types. The test suite verifies the cont
 | `SimpleImputer` | (`Derive` →) `Imputer` (→ `TakeSlots`) (→ `MissingIndicator` + `Concat`) | An `Imputer` node, on raw input columns too (a step of the pipeline is a node; the inputs keep no missing policy): `statistics_` stored as `fill_tensor`. String columns (`most_frequent` or `constant`) get a STRING `fill_tensor` and a STRING output: a missing value, a null string at run time, takes its column's fill, and `""` is an ordinary value. scikit-learn's default `missing_values=np.nan` treats only NaN as missing and passes `None` through as a value, where OMLE has one null, so a `None` is imputed. Needs omle-runtime 0.6.0. A numeric `missing_values` other than NaN is read as missing by a `Derive` first (here, in `KNNImputer`, whose training rows have it replaced too, `MissingIndicator` and `IterativeImputer`); a string marker raises. A column with no value at fit time is dropped, as scikit-learn drops it, unless `keep_empty_features` or the constant strategy; `add_indicator=True` appends the fitted `indicator_`'s columns |
 | `Binarizer` | `Binarizer` | `threshold` as `thresholds` of shape [1], one threshold for every column |
 | `PCA` | `Linear` | `components_` as `(n_components, n_features)` coefficient tensor, divided by `sqrt(explained_variance_)` when `whiten=True`; intercept `= −mean_ @ components.T` |
-| `OneHotEncoder` | `OneHotEncoder` + `Concat` | One node per feature column when `n_features > 1` |
-| `OrdinalEncoder` | `OrdinalEncoder` + `Concat` | One node per feature column when `n_features > 1`; categories stored as tensor entries (string + INT64 offsets) |
+| `OneHotEncoder` | `OneHotEncoder` + `Concat` | One node per feature column when `n_features > 1`. Under `handle_unknown="error"` (the default) a category not seen at fit, or a missing value not seen, is a row error, as scikit-learn raises: `predict` raises `omle_runtime.RowError`, `predict_rows` gives the other rows (omle-runtime 0.7.1) |
+| `OrdinalEncoder` | `OrdinalEncoder` + `Concat` | One node per feature column when `n_features > 1`; categories stored as tensor entries (string + INT64 offsets). `handle_unknown="error"` (the default): a row error for an unseen category, as for `OneHotEncoder` |
 | `ColumnTransformer` | `TakeSlots` + sub-transformer + `Concat` | Recurses into each named sub-transformer; `"drop"` groups skipped |
 | `Pipeline` (as transformer) | chained sub-transformer nodes | Every step's `transform`, the last one's too (scikit-learn calls it there, not `predict`); used inside `ColumnTransformer` or `FeatureUnion`. A step with no transform converter raises |
 | `KMeans`, `MiniBatchKMeans`, `BisectingKMeans`, `Birch` (as transformer) | `Linear` per feature + `Derive` + `Sum` | `transform`: the euclidean distance to each centre (Birch: subcluster centre), in a `FeatureUnion`, `ColumnTransformer` or Pipeline step. scikit-learn's `euclidean_distances` expands the square, so the two differ by rounding when a row is close to a centre |
@@ -230,25 +240,67 @@ See [category_encoders.md](category_encoders.md) for the lowering of each class,
 the emitted node attributes, the sklearn `TargetEncoder` name collision, and what
 is not supported.
 
-### Supported numpy functions for `FunctionTransformer`
+### `feature-engine` package
+
+Transformers from the third-party [feature-engine](https://feature-engine.trainindata.com/)
+package convert as pipeline steps, or alone. Each changes or adds its `variables`
+columns and passes the others through, strings included; every column it writes is
+one `Derive` of the columns it reads, from the fitted dictionaries. The package is
+not a dependency.
+
+| Group | Classes | Notes |
+|---|---|---|
+| Imputation | `MeanMedianImputer`, `ArbitraryNumberImputer`, `EndTailImputer`, `CategoricalImputer`, `AddMissingIndicator` | `coalesce` with the learned value |
+| Encoding | `OrdinalEncoder`, `CountFrequencyEncoder`, `MeanEncoder`, `WoEEncoder`, `OneHotEncoder`, `RareLabelEncoder` | `map_values` of `encoder_dict_`. `unseen='ignore'` gives a missing value, `'encode'` the unseen value, `'raise'` a row error |
+| Outliers | `Winsorizer`, `ArbitraryOutlierCapper` | the caps as `case_when` |
+| Transformation | `LogTransformer`, `LogCpTransformer`, `ReciprocalTransformer`, `PowerTransformer`, `ArcsinTransformer`, `BoxCoxTransformer`, `YeoJohnsonTransformer` | a value feature-engine raises for (log of <= 0, a reciprocal of 0, arcsin outside [0, 1], Box-Cox of <= 0) is a row error |
+| Discretisation | `EqualFrequencyDiscretiser`, `EqualWidthDiscretiser`, `ArbitraryDiscretiser` | `pd.cut(labels=False, include_lowest=True)`; a value outside the bins is missing. `return_boundaries=True` is refused: its labels are pandas' interval text |
+| Creation | `CyclicalFeatures` | `sin` / `cos` of `2π·x / max` |
+| Selection | `DropFeatures`, `DropConstantFeatures`, `DropDuplicateFeatures`, `DropCorrelatedFeatures`, `SmartCorrelatedSelection` | the columns kept |
+
+`DropMissingData` and `OutlierTrimmer` are refused: they drop rows, and a model
+gives one output row per input row. A transformer alone whose output mixes number
+and string columns is refused, as a model output has one type.
+
+### `imbalanced-learn` package
+
+A sampler in an [imbalanced-learn](https://imbalanced-learn.org/) `Pipeline`
+(`SMOTE`, `RandomUnderSampler`, …) is skipped, as imbalanced-learn skips it at
+prediction. Its ensembles convert as the scikit-learn estimator they predict with:
+`BalancedRandomForestClassifier` as `RandomForestClassifier`, `RUSBoostClassifier`
+as `AdaBoostClassifier`, and `BalancedBaggingClassifier` and
+`EasyEnsembleClassifier` as `BaggingClassifier` of their members' final estimators.
+
+### Supported numpy and scipy functions for `FunctionTransformer`
 
 | `func` | `omle.functions` expression |
 |---|---|
 | `np.log`, `np.log2`, `np.log10`, `np.exp`, `np.expm1`, `np.sqrt` | `log`, `log2`, `log10`, `exp`, `expm1`, `sqrt` |
 | `np.log1p` | `ln1p(x)` |
 | `np.sin`, `np.cos`, `np.tan`, `np.arcsin`, `np.arccos`, `np.arctan`, `np.sinh`, `np.cosh`, `np.tanh` | `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `sinh`, `cosh`, `tanh` |
+| `np.arcsinh`, `np.arccosh`, `np.arctanh`, `np.arctan2` (with a scalar first, through `functools.partial`) | `asinh`, `acosh`, `atanh`, `atan2` (`omle.functions` 0.3) |
 | `np.abs` / `np.absolute` / `np.fabs` | `abs(x)` |
 | `np.negative`, `np.positive` | `neg(x)`, `x` |
 | `np.floor`, `np.ceil`, `np.sign` | `floor`, `ceil`, `sign` |
 | `np.rint`, `np.round` / `np.around` | `rint(x)` (half to even); with `kw_args={"decimals": d}` numpy's own steps, `rint(x · 10^d) / 10^d` |
 | `np.trunc` / `np.fix` | `sign(x) · floor(abs(x))` |
 | `np.square` | `x · x` |
-| `np.cbrt` | `sign(x) · pow(abs(x), 1/3)` |
+| `np.cbrt` | `cbrt` (`omle.functions` 0.3) |
 | `np.reciprocal` | `1 / x` |
 | `np.exp2` | `pow(2, x)` |
 | `np.clip` with scalar `kw_args` `a_min` / `a_max` (either may be `None`) | `clip(x, a_min, a_max)` |
+| `np.isnan`, `np.isinf`, `np.isfinite` | `is_missing(x)`, `x = ±inf`, neither |
+| `np.nan_to_num`, with `kw_args` `nan` / `posinf` / `neginf` | the replacements, the largest float64 for an infinity by default |
+| `functools.partial(f, c)`, `f` one of `np.add`, `np.subtract`, `np.multiply`, `np.divide`, `np.power`, `np.minimum`, `np.maximum`, and `c` a scalar | `f(c, x)` |
+| `np.sum`, `np.nansum`, `np.mean`, `np.prod`, `np.max`, `np.min` with `kw_args={"axis": 1}` (`keepdims` either way) | one column, the row's columns folded left to right (numpy's pairwise sum groups more than eight columns differently, in the last bits) |
+| `scipy.special.expit`, `scipy.special.logit` | `1 / (1 + exp(-x))`; `log(p / (1 - p))`, `-inf` and `inf` at 0 and 1 as scipy gives them |
+| `scipy.special.log_expit` | scipy's stable form: `x - ln1p(exp(x))` below 0, `-ln1p(exp(-x))` above |
+| `scipy.special.erf`, `scipy.special.erfc` | `erf(x)`; `2 · stdNormalCDF(-x √2)`, which keeps the tail's digits (`1 - erf` loses them) |
+| `scipy.special.ndtr`, `scipy.special.ndtri` | `stdNormalCDF(x)`, `stdNormalIDF(p)` |
 
-Any other `kw_args` raise rather than be dropped.
+Any other `kw_args` raise rather than be dropped. `scipy.special.boxcox` and its
+kin take `lmbda` by position only, which a `FunctionTransformer` cannot pass: use
+`PowerTransformer(method="box-cox")`, which converts.
 
 Multi-feature transforms use `TakeSlots` per column → `Derive` → `Concat`.
 
@@ -278,25 +330,26 @@ Each vectorizer lowers to the steps scikit-learn runs, in its order, and the con
 
 | Class | Emitted node chain | Notes |
 |---|---|---|
-| `CountVectorizer` | `RegexTokenizer` → [`StopWordsRemover`] → [`NGram`] → `CountVectorizer` | the tokenizer's `lowercase` attribute is the vectorizer's (full Unicode, as `str.lower`); stop words from `get_stop_words()`, compared exactly; `NGram` when `ngram_range` is not `(1, 1)` |
+| `CountVectorizer` | `RegexTokenizer` → [`StopWordsRemover`] → [`NGram`] → `CountVectorizer`; with `analyzer="char"` / `"char_wb"`, [`Lowercase`] → `CharNGram` → `CountVectorizer` | the tokenizer's `lowercase` attribute is the vectorizer's (full Unicode, as `str.lower`); stop words from `get_stop_words()`, compared exactly; `NGram` when `ngram_range` is not `(1, 1)`. The character analyzers need omle-runtime 0.7.1 (`omle.text` 0.3) |
 | `TfidfTransformer` | [`Derive`] → [`TfIdfTransformer`] → [`Normalizer`] | `Derive` computes `1 + ln(tf)` when `sublinear_tf`; `TfIdfTransformer` when `use_idf`; `Normalizer` (`omle.feature`) for `norm='l1'`/`'l2'` |
 | `TfidfVectorizer` | the `CountVectorizer` chain, then the `TfidfTransformer` chain | |
-| `HashingVectorizer` | `RegexTokenizer` → [`StopWordsRemover`] → [`NGram`] → `HashingVectorizer` → [`Normalizer`] | `murmurhash3`, `seed=0`, `index_rule='abs_mod'`: scikit-learn's buckets; `alternate_sign`, `binary`; `norm` as a `Normalizer` |
+| `HashingVectorizer` | `RegexTokenizer` → [`StopWordsRemover`] → [`NGram`] (or [`Lowercase`] → `CharNGram`) → `HashingVectorizer` → [`Normalizer`] | `murmurhash3`, `seed=0`, `index_rule='abs_mod'`: scikit-learn's buckets; `alternate_sign`, `binary`; `norm` as a `Normalizer` |
 
 ### Text node attributes
 
 | Node | Key attributes |
 |---|---|
-| `RegexTokenizer` | `pattern`: the `token_pattern`, with `(?u)` added when absent (a Python pattern is Unicode by default); `gaps=false`; `lowercase` |
+| `StripAccents` | `mode`: `strip_accents` (`unicode` or `ascii`), after a `Lowercase` node when `lowercase=True` (scikit-learn lowercases first) |
+| `RegexTokenizer` | `pattern`: the `token_pattern`, with `(?u)` added when absent (a Python pattern is Unicode by default); `gaps=false`; `lowercase` (false after `StripAccents`, which lowercasing already preceded); `group=1` for a pattern with one capturing group (the group's text is the token) |
 | `StopWordsRemover` | `stop_words`: STRING tensor of the sorted stop words; `case_sensitive=true` |
 | `NGram` | `n_min`, `n_max` |
 | `CountVectorizer` | `vocabulary`: STRING tensor ordered by vocabulary index; `binary`; `output_dtype=FLOAT64` |
 | `TfIdfTransformer` | `idf`: float64 tensor of per-term IDF weights |
 | `HashingVectorizer` | `num_features`, `binary`, `alternate_sign`, `hash_function='murmurhash3'`, `seed=0`, `index_rule='abs_mod'`, `output_dtype=FLOAT64` |
 
-The runtime matches `(?u)` word-run patterns, `\w+`-style with an optional `\b` on each side (the default `(?u)\b\w\w+\b` among them), with Python's Unicode word characters. Any other pattern runs with ASCII character classes, and the converter warns when it uses `\w`, `\b`, `\d` or `\s`: tokens of non-ASCII text can then differ. Lowercasing is full Unicode, final sigma included (Σ at the end of a word becomes ς, as in Python).
+The runtime matches `(?u)` word-run patterns, `\w+`-style with an optional `\b` on each side (the default `(?u)\b\w\w+\b` among them) and optionally inside one capturing group (`(\w\w+)`), with Python's Unicode word characters. Any other pattern runs with ASCII character classes, and the converter warns when it uses `\w`, `\b`, `\d` or `\s`: tokens of non-ASCII text can then differ. Lowercasing is full Unicode, final sigma included (Σ at the end of a word becomes ς, as in Python).
 
-Refused with `NotImplementedError`, because no OMLE operator computes them: `analyzer='char'`/`'char_wb'` or a callable analyzer, a custom `preprocessor` or `tokenizer`, `strip_accents`, a `token_pattern` with a capturing group, and `input='file'`/`'filename'`.
+Refused with `NotImplementedError`, because no OMLE operator computes them: a callable analyzer, a custom `preprocessor` or `tokenizer`, a callable `strip_accents`, a `token_pattern` whose capturing group matched empty text (`""` is then a term of the vocabulary), and `input='file'`/`'filename'`. scikit-learn itself refuses a pattern with more than one group. A `HashingVectorizer` with a capturing group converts with a warning: where the group matches empty text, scikit-learn hashes an empty token that the converted model leaves out.
 
 ## A transformer alone
 
@@ -311,13 +364,46 @@ These raise `NotImplementedError` (or `ValueError` where the input itself is the
 | `DBSCAN`, `OPTICS`, `HDBSCAN`, `AgglomerativeClustering`, `SpectralClustering`, `SpectralBiclustering`, `SpectralCoclustering` | No prediction for new data |
 | `TSNE`, `MDS`, `ClassicalMDS`, `SpectralEmbedding` | No transform for new data |
 | `EmpiricalCovariance`, `LedoitWolf`, `OAS`, `ShrunkCovariance`, `MinCovDet`, `GraphicalLasso`, `GraphicalLassoCV`, `KernelDensity`, `NearestNeighbors` | No `predict` or `transform`: what they compute for new data (`mahalanobis`, `score_samples`, `kneighbors`) is not a prediction. `EllipticEnvelope`, the outlier detector built on `MinCovDet`, converts |
-| `DictVectorizer`, `FeatureHasher`, `PatchExtractor`, `KernelCenterer` | Their input is not a feature table (dicts, strings, images, a kernel matrix) |
+| `DictVectorizer`, `FeatureHasher` with dict or pair input, `PatchExtractor`, `KernelCenterer` | Their input is not a feature table (dicts, pairs, images, a kernel matrix); give the features as columns. `FeatureHasher` with string input converts |
 | `LocalOutlierFactor` with `novelty=False` | Transductive: fit with `novelty=True` |
 | `DictionaryLearning`, `MiniBatchDictionaryLearning`, `SparseCoder` with `transform_algorithm` other than `threshold` | `omp`, `lars`, `lasso_lars` and `lasso_cd` pick each row's atoms with an iterative solver |
 | Gaussian processes with `Matern` of another `nu`, a product or power of kernels | `Matern` needs a Bessel function for other `nu`; the others have no form the converter builds |
 | `IterativeImputer(sample_posterior=True)` | Random draws |
 | `MiniBatchNMF` | Its transform stops after a fixed number of multiplicative updates; the NMF operator solves exactly, and the two differ by more than the verification tolerance. Use `NMF` |
-| KNN with `haversine`, `precomputed` or a callable metric, `seuclidean` / `mahalanobis` without `V` / `VI`, or callable `weights` | The runtimes compute euclidean, manhattan, minkowski, chebyshev and cosine, and the converter maps the scaled metrics onto them |
+| KNN with `precomputed` or a callable metric, `seuclidean` / `mahalanobis` without `V` / `VI`, or callable `weights` | The runtimes compute euclidean, manhattan, minkowski, chebyshev, cosine and (KNN only, omle.ml 0.5) haversine, and the converter maps the scaled metrics onto them. `Isomap` and the neighbours transformers compute haversine too; `LocalOutlierFactor` still refuses it |
 | A feature selector that selects no feature | Nothing to convert (`ValueError`) |
 | `DummyClassifier` with a random strategy | |
-| `FunctionTransformer` with a non-numpy `func` | Only the numpy functions listed above are mapped |
+| `FunctionTransformer` with another `func` | Only the numpy and `scipy.special` functions listed above are mapped |
+| `FunctionTransformer` with `np.where`, a string or datetime expression, or a composition of functions in one `func` | A `lambda` or a pandas `.str` method has no portable form, and `np.where` needs a condition array a `FunctionTransformer` cannot pass it; a `Pipeline` of `FunctionTransformer`s composes them. (numpy's string functions refuse a DataFrame string column in scikit-learn itself) |
+| `ClassifierChain` with non-numeric labels | scikit-learn's own `ClassifierChain.predict` collects the predictions in a float array, so it cannot return such labels either |
+| A transformer alone giving columns of several types | An output tensor has one type: columns of several types are outputs of their own |
+| `SplineTransformer(extrapolation="linear")` with degree ≤ 1 and several features | scikit-learn's own transform extrapolates the second and later features inconsistently; one `SplineTransformer` per column converts |
+| `PolynomialCountSketch` past four million feature tuples | Deliberately: the sketch is a linear map over width^degree monomials, too large past that to be useful |
+| SVM with a precomputed kernel | The input is a kernel matrix against the training data, not features: no portable model |
+
+## Known gaps
+
+Each gap is one of:
+
+- **Not supported:** the format cannot express it (one output row per input
+  row, rectangular tensors, one value for null and NaN in a float column,
+  doubles for numbers, no portable form for a Python callable). The converter
+  refuses it, or converts with a `ConversionWarning` that says what differs.
+- **Needs a format change:** what the OMLE format would need added (an
+  operator, a function, an output kind), reviewed in `omle` and the runtimes
+  first.
+- **Runtime or converter work:** buildable with the format as it is.
+
+Beyond the refusals above (where a format change would lift one: the Matérn
+`nu` values need a Bessel function, `MiniBatchNMF` and the dictionary-learning
+algorithms operators of their own), these convert with a difference or would
+need more of the format.
+
+| Gap | Kind | Why, or what it needs |
+|---|---|---|
+| Sparse transformer outputs (`CountVectorizer`, `TfidfVectorizer`, `HashingVectorizer`, `OneHotEncoder`, …) | Needs a format change | They convert dense: sparse outputs from the operators (the format has sparse tensors; its operators give dense ones) |
+| A `token_pattern` other than a word run | Runtime work | The runtimes read `\w` and `\b` as Python does only in a word run (`(?u)\b\w\w+\b`, optionally in one capturing group); any other pattern runs on ASCII classes, with a `ConversionWarning`: a Unicode-aware regular-expression engine in omle-runtime and the `v` flag in omle.js |
+| An empty capturing-group match in `HashingVectorizer` | Not supported (warns) | scikit-learn hashes the empty token; the converted model leaves it out, as a row's tokens are padded with empty strings |
+| `LocalOutlierFactor` with Chebyshev, cosine or haversine distances | Needs a format change | Those metrics in the `AnomalyDetection` operator's local outlier factor, which computes Minkowski distances (`KNN` has all three) |
+| Gaussian processes with a product or power of a `DotProduct` | Needs a format change | An element-wise product of two matrices in `Derive` (white noise in a product or power converts) |
+| `NMF` with Kullback–Leibler or Itakura–Saito loss | Needs a format change | An NMF operator for those losses (its transform has no closed form, so the operator would define the solver) |

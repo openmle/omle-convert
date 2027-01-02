@@ -211,7 +211,7 @@ def _convert_transformer(transformer, input_name, prefix: str, builder: Builder)
         # category_encoders encoders take the list too: they select their own
         # cols from it (see _category_encoders._category_encoder), and merging
         # first would push string columns through a numeric Concat.
-        is_ce = type(transformer).__module__.startswith("category_encoders")
+        is_ce = type(transformer).__module__.startswith(("category_encoders", "feature_engine"))
         if not is_ce and cls_name not in {"ColumnTransformer", "Pipeline"} | _MULTI_INPUT_TRANSFORMERS:
             input_name = _merge_columns(input_name, prefix, builder)
 
@@ -231,6 +231,9 @@ def _convert_transformer(transformer, input_name, prefix: str, builder: Builder)
     elif type(transformer).__module__.startswith("category_encoders"):
         from ._category_encoders import _category_encoder
         fn = _category_encoder
+    elif type(transformer).__module__.startswith("feature_engine"):
+        from ._feature_engine import feature_engine_transformer
+        fn = feature_engine_transformer
     else:
         fn = _DISPATCH.get(cls_name)
         if fn is None:
@@ -259,7 +262,9 @@ def _convert_transformer(transformer, input_name, prefix: str, builder: Builder)
             label_outputs(builder.nodes[n_before:], builder.precision)
 
     new_nodes = builder.nodes[n_before:]
-    if not new_nodes:
+    if not new_nodes or isinstance(old_out, list):
+        # A step that gives its columns one tensor each (feature-engine's,
+        # strings passing through) names them itself.
         return old_out
 
     node_suffix = cls_snake(transformer)

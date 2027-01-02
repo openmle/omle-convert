@@ -29,6 +29,7 @@ from .._common import _token_row
 from ._reader import (
     _read_metadata,
     _short_class,
+    best_model_path,
     converts_as_pipeline,
     from_saved_model,
     from_saved_pipeline,
@@ -46,6 +47,10 @@ def from_spark(
     model_name: str = "",
     model_version: str = "",
     copyright: str = "",
+    outputs: Optional[list[str]] = None,
+    column_types: Optional[dict] = None,
+    time_zone: Optional[str] = None,
+    ansi: bool = False,
 ) -> omle.OMLEModel:
     """Load and convert a saved Spark ML model or PipelineModel to OMLE.
 
@@ -80,6 +85,31 @@ def from_spark(
     copyright:
         Copyright notice stored in ``ModelMetadata.copyright``
         (e.g. ``"© 2025 Acme Corp"``).
+    outputs:
+        The columns the model outputs, in this order: any column the pipeline
+        computes (an estimator's, a later stage's, an intermediate one) or
+        reads. By default, every estimator's outputs and each column no later
+        stage reads.
+    column_types:
+        Input columns' Spark SQL types, where the pipeline does not show them:
+        ``{"s": "string", "d": "date", "t": "timestamp"}``. A SQLTransformer
+        column the statement only casts (``CAST(s AS INT)``) or reads in a
+        date function (``YEAR(d)``) is otherwise taken for a number, or
+        refused. ``from_spark_live`` with a dataset reads them from its schema.
+    time_zone:
+        The time zone Spark reads timestamps in where the model runs (its
+        session time zone), as ``"UTC"`` or a fixed offset such as
+        ``"+08:00"``. A SQLTransformer that reads a timestamp as a calendar
+        date and time (``HOUR(t)``, ``TO_DATE(t)``, ``TO_TIMESTAMP(s)``) needs
+        it, a saved pipeline not recording it; without it such a statement is
+        refused. A zone with daylight saving (``America/Los_Angeles``) cannot
+        be given.
+    ansi:
+        Whether Spark's ANSI mode (``spark.sql.ansi.enabled``) is on where the
+        model runs; a saved pipeline does not record it. On (Spark 4's
+        default), a SQLTransformer's malformed CAST, TO_DATE / TO_TIMESTAMP
+        and division by zero raise a row error, as Spark does; off (the
+        default here), they give null, as Spark does with it off.
     """
     return _from_spark(
         spark_save_path,
@@ -90,7 +120,87 @@ def from_spark(
         model_name=model_name,
         model_version=model_version,
         copyright=copyright,
+        outputs=outputs,
+        column_types=column_types,
+        time_zone=_given_zone(time_zone),
+        ansi=ansi,
     )
+
+
+def _given_zone(zone: Optional[str]) -> Optional[str]:
+    """A time_zone argument in the spec's terms, or ValueError."""
+    from ._sql_dates import spec_zone
+    if zone is None:
+        return None
+    z = spec_zone(zone)
+    if z is None:
+        raise ValueError(f"time_zone {zone!r}: give 'UTC' or a fixed offset such as '+08:00'; "
+                         "a zone with daylight saving cannot be read by every runtime")
+    return z
+
+
+def _session_ansi(model, dataset) -> bool:
+    """Spark's session spark.sql.ansi.enabled (false when there is none)."""
+    try:
+        if dataset is not None:
+            spark = dataset.sparkSession
+        else:
+            from pyspark.sql import SparkSession
+            spark = SparkSession.getActiveSession()
+        value = spark.conf.get("spark.sql.ansi.enabled") if spark is not None else "false"
+        return str(value).lower() == "true"
+    except Exception:                          # noqa: BLE001 - no session: off
+        return False
+
+
+def _session_time_zone(model, dataset) -> Optional[str]:
+    """Spark's session time zone (spark.sql.session.timeZone), or None."""
+    try:
+        if dataset is not None:
+            spark = dataset.sparkSession
+        else:
+            from pyspark.sql import SparkSession
+            spark = SparkSession.getActiveSession()
+        return spark.conf.get("spark.sql.session.timeZone") if spark is not None else None
+    except Exception:                          # noqa: BLE001 - no session: not known
+        return None
+
+
+def _sql_expression_names(model, dataset) -> dict:
+    """The name Spark gives each computed expression without an alias in a
+    SQLTransformer of *model*: its sqlglot text -> the column name, which
+    Spark alone can tell (its rules differ from function to function). Each
+    is read off an empty DataFrame of the stage's input."""
+    try:
+        import sqlglot
+        import sqlglot.expressions as sge
+        from pyspark.ml import PipelineModel
+        from pyspark.ml.feature import SQLTransformer
+    except ImportError:
+        return {}
+    names: dict = {}
+
+    def walk(stage, frame):
+        if isinstance(stage, PipelineModel):
+            for inner in stage.stages:
+                frame = walk(inner, frame)
+            return frame
+        if isinstance(stage, SQLTransformer):
+            for item in sqlglot.parse_one(stage.getStatement(), read="spark").expressions:
+                if not isinstance(item, (sge.Alias, sge.Column, sge.Star)):
+                    text = item.sql(dialect="spark")
+                    names[text] = SQLTransformer(
+                        statement=f"SELECT {text} FROM __THIS__").transform(frame).columns[0]
+        try:
+            return stage.transform(frame)
+        except Exception:                      # noqa: BLE001 - a stage needing its label
+            return frame
+
+    try:
+        walk(model, dataset.limit(0))
+    except Exception:                          # noqa: BLE001 - names are a best effort
+        pass
+    return names
 
 
 def _from_spark(
@@ -104,12 +214,20 @@ def _from_spark(
     model_version: str,
     copyright: str,
     column_types: Optional[dict] = None,
+    outputs: Optional[list[str]] = None,
+    sql_names: Optional[dict] = None,
+    time_zone: Optional[str] = None,
+    session_zone: Optional[str] = None,
+    ansi: bool = False,
 ) -> omle.OMLEModel:
     """from_spark, with the DataFrame's column types when they are known
     (from_spark_live): numeric columns of one type are one matrix input."""
+    # A CrossValidatorModel / TrainValidationSplitModel is its best model, a
+    # PipelineModel among them.
+    spark_save_path = best_model_path(spark_save_path)
     meta = _read_metadata(spark_save_path)
-    # RFormulaModel, ALSModel and stages with several inputCols convert as
-    # pipelines of their own (see converts_as_pipeline).
+    # RFormulaModel, ALSModel, FeatureHasher and stages with several inputCols
+    # convert as pipelines of their own (see converts_as_pipeline).
     if _short_class(meta.get("class", "")) == "PipelineModel" or converts_as_pipeline(meta):
         return from_saved_pipeline(
             spark_save_path,
@@ -120,7 +238,12 @@ def _from_spark(
             model_name=model_name,
             model_version=model_version,
             copyright=copyright,
+            outputs=outputs,
             column_types=column_types,
+            sql_names=sql_names,
+            time_zone=time_zone,
+            session_zone=session_zone,
+            ansi=ansi,
         )
     return from_saved_model(
         spark_save_path,
@@ -131,6 +254,7 @@ def _from_spark(
         model_name=model_name,
         model_version=model_version,
         copyright=copyright,
+        outputs=outputs,
     )
 
 
@@ -152,6 +276,9 @@ def from_spark_live(
     verify_atol: float = 1e-4,
     verify_rtol: float = 1e-4,
     random_state: Optional[int] = None,
+    outputs: Optional[list[str]] = None,
+    time_zone: Optional[str] = None,
+    ansi: Optional[bool] = None,
 ) -> omle.OMLEModel:
     """Convert an in-memory fitted PySpark ML object to OMLE.
 
@@ -207,6 +334,15 @@ def from_spark_live(
     random_state:
         Seed for random row selection from ``X``.  ``None`` uses the first N
         rows; an integer seeds a reproducible draw.
+    time_zone:
+        The time zone timestamps are read in where the model runs, ``"UTC"``
+        or a fixed offset such as ``"+08:00"``. By default Spark's session
+        time zone (``spark.sql.session.timeZone``), when it is one of those;
+        a zone with daylight saving is not, and a statement that reads a
+        timestamp as a calendar date and time is then refused.
+    ansi:
+        Whether Spark's ANSI mode is on where the model runs (see
+        ``from_spark``). By default the session's ``spark.sql.ansi.enabled``.
     """
     if n_features < 0 and dataset is not None:
         n_features = _infer_n_features(model, dataset)
@@ -214,6 +350,12 @@ def from_spark_live(
     save_path = os.path.join(tmp, "model")
     try:
         model.save(save_path)
+        zone, session = _given_zone(time_zone), None
+        if zone is None:
+            from ._sql_dates import spec_zone
+            session = _session_time_zone(model, dataset)
+            zone = spec_zone(session)
+            session = None if zone is not None else session
         omle_model = _from_spark(
             save_path,
             feature_names=feature_names,
@@ -223,8 +365,13 @@ def from_spark_live(
             model_name=model_name,
             model_version=model_version,
             copyright=copyright,
+            outputs=outputs,
             column_types=None if dataset is None else {
                 f.name: f.dataType.simpleString() for f in dataset.schema.fields},
+            sql_names=None if dataset is None else _sql_expression_names(model, dataset),
+            time_zone=zone,
+            session_zone=session,
+            ansi=_session_ansi(model, dataset) if ansi is None else ansi,
         )
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -282,6 +429,21 @@ def _in_rule_order(node, output: str, baskets, spark_rows) -> list:
     return out
 
 
+def _temporal_as_numbers(frame):
+    """frame with its DATE columns as days since 1970-01-01 and TIMESTAMP
+    columns as milliseconds since the epoch (doubles; a null stays null)."""
+    from pyspark.sql import functions as F
+    from pyspark.sql.types import DateType, TimestampType
+    conv = {}
+    for f in frame.schema.fields:
+        if isinstance(f.dataType, DateType):
+            conv[f.name] = F.datediff(frame[f.name], F.lit("1970-01-01").cast("date")) \
+                .cast("double")
+        elif isinstance(f.dataType, TimestampType):
+            conv[f.name] = F.unix_millis(frame[f.name]).cast("double")
+    return frame.withColumns(conv) if conv else frame
+
+
 def _attach_auxiliary(
     spark_model,
     omle_model: omle.OMLEModel,
@@ -320,6 +482,10 @@ def _attach_auxiliary(
             dataset = dataset.withColumns({
                 col: F.coalesce(dataset[col], F.lit(missing)) for col in cols
             })
+
+    # DATE and TIMESTAMP columns as the format's numbers, computed by Spark:
+    # collected, a timestamp would come back in Python's local time zone.
+    dataset = _temporal_as_numbers(dataset)
 
     # Build the feature input for make_auxiliary_data.
     # Per-column inputs (feature_cols provided): pass a pandas DataFrame.
@@ -405,7 +571,7 @@ def _attach_auxiliary(
     # Run Spark predictions.
     if len(X_in) == 0:
         raise ValueError("No input rows available for model examples")
-    transformed_pd = spark_model.transform(reference_dataset).toPandas()
+    transformed_pd = _temporal_as_numbers(spark_model.transform(reference_dataset)).toPandas()
 
     # Map Spark output columns → OMLE output spec names.
     output_map = {}

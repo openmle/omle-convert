@@ -18,9 +18,11 @@ If your change adds an operator or alters an operator's contract, it belongs in
 | Repository | Owns |
 |---|---|
 | [omle](https://github.com/openmle/omle) | Format, registries, validation, Python SDK |
-| [omle-runtime](https://github.com/openmle/omle-runtime) | C++ inference runtime |
-| [omle-viewer](https://github.com/openmle/omle-viewer) | Interactive DAG viewer |
-| [omle.js](https://github.com/openmle/omle.js) | TypeScript loader and execution engine |
+| [omle-runtime](https://github.com/openmle/omle-runtime) | C++ inference runtime, Python/Java bindings |
+| [omle-spark](https://github.com/openmle/omle-spark) | Spark ML transformer that scores OMLE models, from Scala or PySpark |
+| [omle-server](https://github.com/openmle/omle-server) | REST and gRPC inference server built on omle-runtime |
+| [omle-viewer](https://github.com/openmle/omle-viewer) | Interactive DAG viewer, and [omle.js](https://github.com/openmle/omle-viewer/tree/main/omle.js), the TypeScript loader and execution engine it is built on |
+| [omle-models](https://github.com/openmle/omle-models) | Example models in the OMLE format, the notebooks that export them, and links to open each in the viewer |
 
 ## Getting started
 
